@@ -223,7 +223,7 @@ public class SignUtil {
 
     public static void main(String[] args) {
         String appSecret = "as_xxxxxxxxxxxxxxxx";
-        String appKey = "ak_1234567890abcdef";
+        String appKey = "ak_1234567890abcdef"; // gitleaks:allow
         String path = "/open/v1/product/shop/shop/get_shop_list";
         long timestamp = System.currentTimeMillis() / 1000;
         String bodyJson = "{\"platform\":\"pddkjChoice\",\"site\":\"PDDKJCHOICE\",\"pageNo\":1,\"pageSize\":100}";

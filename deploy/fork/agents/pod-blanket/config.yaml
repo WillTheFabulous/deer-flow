@@ -1,0 +1,15 @@
+# pod-blanket —— POD 毛毯设计流水线操作员（Fork，custom agent，共享布局）
+# 源文件在 deploy/fork/agents/pod-blanket/，安装时复制到 backend/.deer-flow/agents/pod-blanket/（见 DEPLOYMENT.md「角色与人设」）。
+# 模型阶段由引擎调用 gpt-6.1-sol，这里的对话 / 编排用默认模型。
+# 不设 skills 白名单：部署开着 sandbox.allow_host_bash，上游会拒绝运行带白名单的人设
+# （cannot enforce per-Agent skill filesystem isolation，飞书里只显示 No response）；只用 pod-blanket 由 SOUL.md 约束。
+# 不委派子代理：方案要求首版顺序执行。
+name: pod-blanket
+display_name: POD 毛毯设计
+description: "POD 毛毯设计流水线操作员：参考图拆解（判断哪些字段能变）→ 每个可变字段策划一个裂变方向（小变化只改一处、大变化改主题 / 构图 / 画法，画法字段小 / 大变化各一个）→ 人工挑选 → 出图（小变化只做图生图）→ 质检 → 人工选款。"
+tool_groups:
+  - bash
+  - file:read
+  - file:write
+allowed_subagents: []
+memory_enabled: false

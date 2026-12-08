@@ -8,6 +8,7 @@
 - 做了什么：分三个提交推到 `origin/main`（公开仓库）：pod-blanket 技能；fork 代码（网关插件 / 飞书渠道 / 网页端 UI / 运维脚本 / compose / 部署配置）；文档（memory-bank / feature-plans / DEPLOYMENT）。推送前给文档和测试里的成员 QQ 邮箱、飞书 open_id、「POD 推送」群 chat_id 打码（11 处）；`pod_cards.py`、`test_channels_fork_pod.py` 按 ruff 格式化（网关热重载一次）。
 - 不入库：`.pod-*` 三方合并副本（约 1.2G）和循环软链 `backend/packages/packages`（写在 `.git/info/exclude`）、`docs/` 两份模型消费账单 xlsx、根目录妙手 API 文档 PDF。
 - 验证：`ruff check` / `ruff format --check` 全过；`test_weekly_books.py` 17 过（宿主机）；`test_channels_fork_pod.py` 156 过（一次性容器，跑法见 systemPatterns §8 运维）。
+- CI（`b8b6381f`）：Lint Check 转绿。Memory Bank Guard 红是 gitleaks 误报（妙手文档 Java 示例 `ak_1234567890abcdef`，11-02 起就红），已加 `gitleaks:allow`。Unit Tests 从 11-02 的 1 个分片红变成 4 个：已确认 `deploy/fork/agents/pod-blanket/config.yaml` 被通配 `config.yaml` 忽略、从没入库，`test_fork_personas.py` 2 个用例因此失败，已 `git add -f`；其余失败要登录 GitHub 看日志，未定位。Skill Review 与 11-02 同一步骤红；Replay E2E 因改了 `services.py` 首次触发，契约层过、渲染层挂在 Playwright 安装。
 
 ### 2026-12-07 POD 网页端：前端恢复 + 飞书 POD 推送与功能网页复现（`feature-plans/pod-web-console`）
 
@@ -1229,6 +1230,7 @@
 
 ## 待办 TODO
 
+- （2026-12-08）fork CI 的 Unit Tests 除 `test_fork_personas` 外还有失败（4 个分片都红），日志要登录 GitHub 才能看：看 Actions 里各分片失败的用例，分清 fork 引入还是环境问题；Replay E2E 渲染层挂在 `npx playwright install chromium --with-deps`，下次同步上游后复核。
 - （2026-12-07 从 activeContext 外迁）11-19 后台长重试（20:50 上线）：盯第一次真实接手（doctor「后台长重试」、`auto_retries`、事件 `job_retry` / `auto_retry_gave_up`）和出图任务重开后的出图量；S574 改用原图的图生图会不会被拒（见 progress.md 11-19 两条）。
 - （2026-12-07 从 activeContext 外迁）周表格续本（11-23 16:05 上线，18:17 改成批建行）：3,640 条候选约 19:15 写完（每小时约 3,300 行），之后核对 W47 续 2 的「11-20 周五（续）」/ 11-21 / 11-22 张数、`table sync` 回到十几分钟；W48 约周四续本时看 `doctor` 用量（见 `feature-plans/pod-weekly-books/progress.md`）。
 - pod-blanket 二次大变化：2026-11-19 起后台长重试（`batch.auto_retry` 的 derive 一类）会接手 72 小时内线路类失败的；窗口外的存量（11-12 王小雪 S296 / S302 / S305 的 B565 / B553 / B581，连接断开失败）仍要手动 `podctl plan --derive-from B547 / B538 / B545`，用户没要求补。
