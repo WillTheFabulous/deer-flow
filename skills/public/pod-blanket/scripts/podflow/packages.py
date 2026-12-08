@@ -121,13 +121,14 @@ def _groups(
 
 
 def _pictures(ctx: Ctx, set_ids: list[str]) -> dict[str, list[str]]:
-    """每套套图的内容（指纹用）：每张图的版本与路径，再接交付清单的顺序与文件名。"""
+    """每套套图的内容（指纹用）：每张图的版本与路径，再接交付清单的顺序与文件名。mooya 改过字的图案（role pattern，
+    2026-11-09 起才拉）不进交付包、不算：之后才拉回来也不让已打好的包、下载确认作废。"""
     pictures: dict[str, list[str]] = defaultdict(list)
     for i in range(0, len(set_ids), labels.BATCH):
         chunk = set_ids[i : i + labels.BATCH]
         for row in ctx.db.q(
             "SELECT set_id, image_id, rev, path FROM scene_images"
-            f" WHERE set_id IN ({_marks(chunk)}) ORDER BY set_id, image_id",
+            f" WHERE set_id IN ({_marks(chunk)}) AND role <> 'pattern' ORDER BY set_id, image_id",
             tuple(chunk),
         ):
             pictures[row["set_id"]].append(

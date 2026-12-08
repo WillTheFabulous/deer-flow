@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import random
 import re
 import time
 from collections import Counter
@@ -22,6 +23,7 @@ from ..util import dumps, loads, now_iso, sha256_bytes, utcnow
 from .common import (
     GEN_MODES,
     MODE_LABELS,
+    QC_OBSERVE,
     QC_OFF_REASON,
     StageError,
     asset_bytes,
@@ -35,9 +37,12 @@ from .common import (
     slot_mode,
     variant_modes,
     qc_enabled,
+    qc_observe_only,
+    qc_sample_rate,
     variant_view,
     vision_image,
 )
+from . import locks
 from .profile import reference_profile
 
 GEN_STEPS = frozenset({"T01", "T01R"})
@@ -58,6 +63,14 @@ def backlog_count(ctx: Ctx) -> int:
             BACKLOG_TYPES,
         )
     )
+
+
+def review_backlog_limit(ctx: Ctx) -> int | None:
+    """待审积压上限。正整数是上限；0 表示新出图全部停。false / null 表示不设上限。"""
+    raw = ctx.setting("batch.review_backlog_limit", 50)
+    if raw is False or raw is None:
+        return None
+    return int(raw)
 
 
 def target_ratio(ctx: Ctx) -> tuple[str, float]:
@@ -287,6 +300,13 @@ def _validate_p06(prompt_keys: list[str], modes: list[str]):
                         f"{key}/{family} 出现了对象编号或单元编号 {ids}：生图模型不认识编号，"
                         "换成画面上看得见的说法（物种、颜色、位置），可以用 reference_profile 里的 en 或改动里的 unit_en"
                     )
+                # 提示词正文是英文；出现汉字只会是照抄了参考图里的中文字或原文，生图模型会照着画出来（2026-11-25）
+                han = "".join(dict.fromkeys(locks.HAN.findall(str(text))))
+                if han:
+                    errors.append(
+                        f"{key}/{family} 出现了汉字「{han[:12]}」：提示词正文只写英文，参考图里的中文字照 changed_fields "
+                        "写成换成的英文（用位置和 unit_en 点名那段文字），不写原来的汉字和拼音"
+                    )
         for family, text in (result.get("prompts") or {}).items():
             hits = sorted(
                 {
@@ -386,6 +406,12 @@ def _job_slots(ctx: Ctx, job_id: str) -> list[dict[str, Any]]:
     ]
 
 
+def _variant_plan(ctx: Ctx, variant_id: str) -> dict[str, Any]:
+    """方向落库时的原始 plan。gen_mode 与 DNA 提示词只在这里，variant_view 只挑给 P06 看的字段。"""
+    row = ctx.db.q1("SELECT plan_json FROM variants WHERE variant_id = ?", (variant_id,))
+    return loads(row["plan_json"], {}) if row else {}
+
+
 def sync_slots(
     ctx: Ctx,
     job: dict[str, Any],
@@ -395,20 +421,23 @@ def sync_slots(
     """出图前按当前配置与参考图授权核对槽位，返回 (本任务的出图方式, 说明)。
 
     放在 S06 而不只在裂变时建：裂变后才改了出图方式、生图模型或授权的任务，都按开始出图时的配置来。
-    目标是 fanout_slots(这个方向的出图方式，再按授权过滤)：小变化按 small_change_modes（缺省只做图生图），
-    其余按 image_generation.modes；缺的补上，不在目标里、还没发过请求的删掉；
-    发过请求或出过图的槽位保留（退役模型在发请求时换成接替模型）。
+    目标是 fanout_slots(这个方向的出图方式，再按授权过滤)：方向写了 gen_mode 只出这一种，
+    小变化按 small_change_modes（缺省只做图生图），其余按 image_generation.modes；缺的补上，
+    不在目标里、还没发过请求的删掉；发过请求或出过图的槽位保留（退役模型在发请求时换成接替模型）。
+    `plan` 要传方向的原始 plan（`_variant_plan`），variant_view 不带 gen_mode。
     """
     if plan is None:
-        row = ctx.db.q1(
-            "SELECT plan_json FROM variants WHERE variant_id = ?", (job["variant_id"],)
-        )
-        plan = loads(row["plan_json"], {}) if row else {}
+        plan = _variant_plan(ctx, job["variant_id"])
     modes = variant_modes(ctx, plan)
     notes = []
     if "i2i" in modes and seed["rights_status"] == "restricted":
         modes = [m for m in modes if m != "i2i"]
         notes.append(f"参考图 {seed['seed_id']} 授权受限：本任务不做图生图")
+        small = plan.get("task_type") == "small" or plan.get("kind") == "small"
+        if not modes and plan.get("gen_mode") == "i2i" and not small:
+            # 抽签定了图生图、之后授权才改成受限的方向改出文生图（策划时就受限的已经抽成文生图）
+            modes = ["t2i"]
+            notes.append("这个方向改出文生图")
     wanted = fanout_slots(ctx, modes)
     wanted_ids = {slot_id for slot_id, _, _ in wanted}
     slots = _job_slots(ctx, job["job_id"])
@@ -449,15 +478,90 @@ def reference_traits(fam: dict[str, Any]) -> dict[str, Any] | None:
     return ((fam.get("spec") or {}).get("variation") or {}).get("traits")
 
 
+def _dna_render_spec(
+    ctx: Ctx,
+    job: dict[str, Any],
+    variant: dict[str, Any],
+    dna: dict[str, Any],
+    seed: dict[str, Any],
+    modes: list[str],
+    notes: list[str],
+) -> None:
+    """Pattern DNA：策划时已有 mooya 编译好的 prompt（原始 plan 的 `dna`），跳过 P06 直接进 T01。"""
+    prompt = str(dna.get("prompt") or "").strip()
+    if not prompt:
+        raise StageError(f"{job['job_id']} 是 Pattern DNA 方向，但没有编译好的提示词")
+    use_i2i = "i2i" in modes
+    base_asset = base_asset_id(variant)
+    input_ref = base_asset or f"seed:{seed['seed_id']}"
+    # mooya 按 sunburst（gpt 家族）编的提示词；槽位里还有别的家族时同一句照用，T01 按家族取不到会报缺提示词
+    families = sorted(
+        {
+            imagegen.model_family(imagegen.current_model(ctx, budget.base_model(s["model"])))
+            for s in _job_slots(ctx, job["job_id"])
+        }
+    ) or ["gpt"]
+    prompts = {f: prompt for f in families} if "t2i" in modes else {}
+    i2i_prompts = {f: prompt for f in families} if use_i2i else {}
+    fam_key = "gpt" if "gpt" in families else families[0]
+    spec = {
+        "variant_id": variant["variant_id"],
+        "output_level": "preview",
+        "reference_asset_ids": [input_ref] if use_i2i else [],
+        "positive_prompt": prompt,
+        "prompts": prompts,
+        "i2i_prompts": i2i_prompts,
+        "dna": {
+            "similarity_level": dna.get("similarity_level"),
+            "generation_mode": dna.get("generation_mode"),
+            "fallback": bool(dna.get("fallback")),
+        },
+    }
+    notes = list(notes) + [
+        f"Pattern DNA · {dna.get('similarity_level')} · {dna.get('generation_mode')}（跳过 P06）"
+    ]
+    render = {
+        "result": spec,
+        "modes": modes,
+        "prompts": prompts,
+        "i2i_prompts": i2i_prompts,
+        "reference_seed_id": seed["seed_id"] if use_i2i else None,
+        "input_asset_id": base_asset if use_i2i else None,
+        "final_prompt": prompts.get(fam_key)
+        or next(iter(prompts.values()), "")
+        or i2i_prompts.get(fam_key)
+        or next(iter(i2i_prompts.values()), ""),
+        "notes": notes,
+        "model": None,
+        "prompt_version": "pattern-dna",
+        "call_ids": [],
+    }
+    with ctx.db.tx() as conn:
+        conn.execute(
+            "UPDATE jobs SET render_spec_json = ?, stage = 'T01', updated_at = ? WHERE job_id = ?",
+            (dumps(render), now_iso(), job["job_id"]),
+        )
+        log_event(
+            conn,
+            job["job_id"],
+            "render_spec_saved",
+            {"prompt_version": "pattern-dna", "dna": True},
+        )
+
+
 def step_s06(ctx: Ctx, job: dict[str, Any]) -> None:
     variant = variant_view(ctx, job["variant_id"])
     fam = get_family(ctx, variant["family_id"], variant["family_version"])
     seed = get_seed(ctx, fam["seed_id"])
-    modes, notes = sync_slots(ctx, job, seed, variant)
+    plan = _variant_plan(ctx, job["variant_id"])
+    modes, notes = sync_slots(ctx, job, seed, plan)
     if not modes:
         if variant.get("task_type") == "small":
             raise StageError("小变化只做图生图，参考图授权受限不能做：这个方向出不了图")
         raise StageError("本任务没有可出图的槽位：图生图因授权受限撤掉了，又没开文生图")
+    if variant.get("kind") == "dna" or variant.get("task_type") == "dna":
+        _dna_render_spec(ctx, job, variant, plan.get("dna") or {}, seed, modes, notes)
+        return
     use_i2i = "i2i" in modes
     # -edit 槽位和原模型共用一套提示词：P06 只看原模型（退役的按接替模型算）
     capabilities = generator_capabilities(
@@ -517,6 +621,7 @@ def step_s06(ctx: Ctx, job: dict[str, Any]) -> None:
         images={"reference_image": reference},
         extra_validate=_validate_p06(capabilities["prompt_keys"], modes),
         normalize=_normalize_p06(variant),
+        skip_extra_when_blocked=True,
     )
     notes += out.notes
     if out.envelope.get("status") in ("blocked", "failed"):
@@ -974,6 +1079,20 @@ def qc_asset(
             f"{c.get('criterion') or '检查项'}：{c.get('reason') or c.get('verdict')}"
             for c in doubts
         ] or [override or "质检判定需要人工确认"]
+    if qc_observe_only(ctx):
+        # 只记不修（qc.observe_only）：判了修复 / 淘汰 / 存疑的照常进选款，结论与 fail 项写进卡片给人看
+        qc["mode"] = QC_OBSERVE
+        qc["observed_decision"] = decision
+        if decision != "pass":
+            qc["flagged"] = True
+            qc["flags"] = [
+                f"{c.get('criterion') or '检查项'}：{c.get('reason') or c.get('verdict')}"
+                for c in failed_checks
+            ] or list(qc.get("flags") or []) or [override or "质检判定需要人工确认"]
+            if decision == "repair":
+                qc["observed_repair"] = list(result.get("repair_instructions") or [])
+            decision = "pass"
+            qc["decision"] = decision
     status = {
         "pass": "qc_pass",
         "repair": "repair_pending",
@@ -1028,6 +1147,16 @@ def _qc_unchecked(
     )
 
 
+def qc_sampled(ctx: Ctx, job_id: str, kind: str | None) -> tuple[bool, float]:
+    """这个任务抽没抽中质检（qc.sample）：按任务号做种子，同一个任务每次算都一样；返回 (抽中, 这类的抽样率)。"""
+    rate = qc_sample_rate(ctx, kind)
+    if rate >= 1:
+        return True, rate
+    if rate <= 0:
+        return False, rate
+    return random.Random(f"qc:{job_id}").random() < rate, rate
+
+
 def step_s07(ctx: Ctx, job: dict[str, Any]) -> None:
     pending = _assets(ctx, job["job_id"], "generated")
     if not qc_enabled(ctx):
@@ -1038,6 +1167,18 @@ def step_s07(ctx: Ctx, job: dict[str, Any]) -> None:
                 _qc_unchecked(ctx, asset, QC_OFF_REASON, checks)
         return
     variant = variant_view(ctx, job["variant_id"])
+    sampled, rate = qc_sampled(
+        ctx, job["job_id"], variant.get("kind") or variant.get("task_type")
+    )
+    if not sampled:
+        # 质检抽样（qc.sample）没抽中：同质检暂停，只做文件检查、标「未经质检」
+        label = variant.get("kind") or variant.get("task_type") or "未知类型"
+        reason = f"质检抽样未抽中（qc.sample.{label} = {rate:g}），没有自动核对"
+        for asset in pending:
+            checks = _file_ok(ctx, asset)
+            if checks is not None:
+                _qc_unchecked(ctx, asset, reason, checks)
+        return
     fam = get_family(ctx, variant["family_id"], variant["family_version"])
     reference = None
     if pending and variant.get("task_type") == "small":
@@ -1421,6 +1562,11 @@ def step_s10(ctx: Ctx, job: dict[str, Any]) -> None:
                     "qc_unchecked": qc.get("reason")
                     if qc.get("decision") == "unchecked"
                     else None,
+                    # 质检只记不修（qc.observe_only）时模型原本的判定（repair / reject / needs_review）
+                    "qc_observed": qc.get("observed_decision")
+                    if qc.get("mode") == QC_OBSERVE
+                    and qc.get("observed_decision") not in (None, "pass")
+                    else None,
                     "fixed_from": qc.get("fixed_from"),
                     "fix_note": qc.get("human_fix"),
                     "fix_failed": qc.get("fix_failed"),
@@ -1446,12 +1592,12 @@ STEPS: dict[str, Callable[[Ctx, dict[str, Any]], None]] = {
 
 
 def _retry_s06(ctx: Ctx, job_id: str, exc: llm.StageOutputInvalid) -> bool:
-    """P06 几次重答都没过：同一个任务（最近一次重出之后）按 llm.s06_job_retries 放回队列，下次新开对话重写。"""
+    """P06 几次重答都没过：同一个任务（最近一次重出 / 线路恢复后重出之后）按 llm.s06_job_retries 放回队列，下次新开对话重写。"""
     limit = int(ctx.setting("llm.s06_job_retries", 1))
     used = int(
         ctx.db.scalar(
             "SELECT COUNT(*) FROM events WHERE scope = ? AND event = 's06_output_retry' AND event_id >"
-            " COALESCE((SELECT MAX(event_id) FROM events WHERE scope = ? AND event = 'job_redo'), 0)",
+            " COALESCE((SELECT MAX(event_id) FROM events WHERE scope = ? AND event IN ('job_redo', 'job_retry')), 0)",
             (job_id, job_id),
         )
         or 0
@@ -1538,8 +1684,10 @@ def advance_job(
             is_human_fix(a) for a in _assets(ctx, job_id, "repair_pending")
         )
         if step in GEN_STEPS and not human_fixes_only:
-            limit = int(ctx.setting("batch.review_backlog_limit", 50))
-            if not allow_generation or backlog_count(ctx) >= limit:
+            limit = review_backlog_limit(ctx)
+            if not allow_generation or (
+                limit is not None and backlog_count(ctx) >= limit
+            ):
                 state.release_job(
                     ctx.db,
                     job_id,

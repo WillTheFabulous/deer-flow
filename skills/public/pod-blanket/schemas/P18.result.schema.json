@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "P18 裂变方向合理性复核 result",
+  "type": "object",
+  "required": ["reviews"],
+  "properties": {
+    "reviews": {
+      "type": "array",
+      "description": "directions 里每个方向一条",
+      "items": {
+        "type": "object",
+        "required": ["slot_id", "verdict"],
+        "properties": {
+          "slot_id": {"type": "string", "description": "照抄 directions 的 slot_id"},
+          "verdict": {"enum": ["pass", "rewrite", "drop"], "description": "pass = 语义成立；rewrite = 有冲突、这个槽位里改得过来；drop = 构思站不住"},
+          "issues": {"type": ["array", "null"], "items": {"type": "string"}, "description": "rewrite / drop 时逐条写清冲突：哪个单元或哪段文字、和什么冲突"},
+          "fix": {"type": ["string", "null"], "description": "rewrite 写怎么改；drop 写换成什么样的构思才成立"}
+        }
+      }
+    }
+  }
+}

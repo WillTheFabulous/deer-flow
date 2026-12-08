@@ -17,7 +17,17 @@ from __future__ import annotations
 from collections import Counter
 from typing import Any
 
-from . import bg, directions, listing, packages, report, scenes, shelf, state
+from . import (
+    analyze_queue,
+    bg,
+    directions,
+    listing,
+    packages,
+    report,
+    scenes,
+    shelf,
+    state,
+)
 from .context import Ctx
 from .stages.common import StageError
 from .stages.job import step_for
@@ -46,6 +56,7 @@ STATUSES: dict[str, tuple[str, int]] = {
     "picking": ("待你挑选", 0),
     "start_needed": ("等你开始出图", 0),
     "blocked": ("暂停中", 0),
+    "analyze_queued": ("排队拆解", 1),
     "analyzing": ("拆解中", 1),
     "planning": ("策划中", 1),
     "paused": ("已暂停", 1),
@@ -178,6 +189,8 @@ def _snapshot(ctx: Ctx) -> dict[str, Any]:
         "trial_active": report.trial_window(ctx)["active"],
         "paused": db.get_meta("paused") == "1",
         "last_bg": last_bg,
+        # 排队拆解的参考图 → 排第几（analyze_queue.py）
+        "analyze_queue": analyze_queue.positions(ctx),
         # 套图进度（参考图 → 选中几款、出完 / 在出 / 还差几款）；没开套图时为 None，任务只有五步
         "scenes": scenes.seed_counts(ctx) if scenes.enabled(ctx) else None,
         # 每个参考图最近一套套图结束的时间（「套图完成（10-26 15:30）」用）
@@ -408,6 +421,14 @@ def _seed_task(snap: dict[str, Any], seed: dict[str, Any]) -> dict[str, Any]:
     elif analyzing:
         status, first = "analyzing", _step("analyze", "current", "拆解中")
         now = [_bg_text(analyzing)]
+    elif seed_id in snap["analyze_queue"]:
+        ahead = snap["analyze_queue"][seed_id] - 1
+        status, first = "analyze_queued", _step("analyze", "current", "排队拆解")
+        now = [
+            f"排队拆解：前面还有 {ahead} 张，轮到会自动开始"
+            if ahead
+            else "排队拆解：下一个就轮到它"
+        ]
     elif last and last["status"] == "failed":
         status, first = "analyze_failed", _step("analyze", "failed", "拆解失败")
         error = _bg_error(last)

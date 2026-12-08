@@ -264,6 +264,19 @@ def variant_view(ctx: Ctx, variant_id: str) -> dict[str, Any]:
                 "style_fit",
             )
         },
+        # 2026-11-06 起 P05 写的构思与联动合理性自查；带 coverage 的方向另有 unchanged（覆盖池里有意不改的单元）；
+        # 2026-11-19 起主题叙事方向另有 theme_fit（带主题的单元 / 配色换成了什么，或为什么兼容）
+        **{
+            k: plan[k]
+            for k in (
+                "concept",
+                "coherence_checks",
+                "unchanged",
+                "coverage",
+                "theme_fit",
+            )
+            if plan.get(k)
+        },
         "style_scope": style_scope(plan.get("changed_fields")),
     }
     if plan.get("task_type") == fields.SMALL:
@@ -274,15 +287,57 @@ def variant_view(ctx: Ctx, variant_id: str) -> dict[str, Any]:
             k: plan["base"].get(k)
             for k in ("variant_id", "asset_id", "title", "changes")
         }
+    if plan.get("originalize"):
+        # 既有角色单元（S02K）：必须是原创主体；in_base 的已经在底图里换好了。reason chinese_text 的是中文字改英文（S02H）
+        view["originalize"] = plan["originalize"]
+    if plan.get("no_chinese_text"):
+        # 参考图印花里有中文字（S02H）：成品不能有汉字，P06 把中文字换成英文、避免项加上汉字
+        view["no_chinese_text"] = True
     return view
 
 
 QC_OFF_REASON = "质检已暂停（qc.enabled: false），没有自动核对"
+# 质检抽样（qc.sample，2026-11-06）：按方向类型抽一部分出图跑 P07，其余照「未经质检」进选款
+QC_SAMPLE_KINDS = ("small", "big", "combo", "derived")
+QC_OBSERVE = "observe"
 
 
 def qc_enabled(ctx: Ctx) -> bool:
     """质检开关：关掉时新图不调 P07、不自动修复，标「未经质检」直接进选款；质检代码保留，改回 true 就恢复。"""
     return bool(ctx.setting("qc.enabled", True))
+
+
+def qc_sample_rates(ctx: Ctx) -> dict[str, float] | None:
+    """qc.sample：{方向类型: 抽样率 0–1}（small / big / combo / derived）；没配或为空时 None = 全部质检。
+    写了的类型按比例抽，没写的类型不抽（0）。"""
+    raw = ctx.setting("qc.sample")
+    if raw in (None, {}, False):
+        return None
+    if not isinstance(raw, dict):
+        raise ConfigError(f"qc.sample 要写成 {{small: 0.3}} 这样的字典，现在是 {raw!r}")
+    unknown = sorted(set(raw) - set(QC_SAMPLE_KINDS))
+    if unknown:
+        raise ConfigError(f"qc.sample 只认 {list(QC_SAMPLE_KINDS)}，不认识 {unknown}")
+    out: dict[str, float] = {}
+    for kind, rate in raw.items():
+        if isinstance(rate, bool) or not isinstance(rate, (int, float)) or not 0 <= rate <= 1:
+            raise ConfigError(f"qc.sample.{kind} 要在 0–1 之间，现在是 {rate!r}")
+        out[kind] = float(rate)
+    return out
+
+
+def qc_sample_rate(ctx: Ctx, kind: str | None) -> float:
+    """这类方向的质检抽样率：没配抽样时 1（全部质检）。"""
+    rates = qc_sample_rates(ctx)
+    if rates is None:
+        return 1.0
+    return rates.get(kind or "", 0.0)
+
+
+def qc_observe_only(ctx: Ctx) -> bool:
+    """qc.observe_only（缺省 false）：抽中的图跑 P07 只记结论（observed_decision、存疑项写进卡片），
+    不自动修复、不淘汰，状态照常进选款；看一两周误判率再决定开修复。"""
+    return bool(ctx.setting("qc.observe_only", False))
 
 
 INTAKE_OFF_NOTE = "接入确认已冻结（intake.review: false），不停下等人确认"
@@ -317,9 +372,23 @@ def small_change_modes(ctx: Ctx) -> list[str]:
 
 
 def variant_modes(ctx: Ctx, plan: dict[str, Any] | None) -> list[str]:
-    """这个方向的出图方式：小变化按 small_change_modes，大变化与梳理前的方向按 image_generation.modes。"""
-    if (plan or {}).get("task_type") == "small":
+    """这个方向的出图方式。
+
+    - 方向落库时写了 gen_mode（每方向只出 1 张）→ 只用它；
+    - 小变化按 small_change_modes；
+    - 旧方向（没有 gen_mode）仍按 image_generation.modes（可能双开），以免在跑任务被砍半。
+    """
+    plan = plan or {}
+    gen = plan.get("gen_mode")
+    if gen in GEN_MODES:
+        return [gen]
+    if plan.get("task_type") == "small" or plan.get("kind") == "small":
         return small_change_modes(ctx)
+    if plan.get("kind") == "dna" or plan.get("task_type") == "dna":
+        # DNA 条目应在策划时写好 gen_mode；兜底按 generation_mode 推断
+        dna = plan.get("dna") or {}
+        mode = dna.get("generation_mode") or ""
+        return ["i2i"] if "plus" in mode else ["t2i"]
     return generation_modes(ctx)
 
 
@@ -327,34 +396,56 @@ def slot_mode(slot_id: str) -> str:
     return "i2i" if slot_id.endswith(I2I_SLOT_SUFFIX) else "t2i"
 
 
+def _fanout_items(ctx: Ctx) -> list[tuple[str, int, tuple[str, ...]]]:
+    """启用的 fanout 条目：(模型, n, 这个模型出的出图方式)。条目写了 modes 就只出这几种，没写是两种都出。"""
+    items: list[tuple[str, int, tuple[str, ...]]] = []
+    for item in ctx.setting("image_generation.fanout", []) or []:
+        if not item.get("enabled", True):
+            continue
+        model = item["model"]
+        if model.endswith(EDIT_SUFFIX):
+            raise ConfigError(
+                f"image_generation.fanout 不要直接写 {model}：-edit 模型只做图生图，"
+                "由 image_generation.i2i_edit 按原模型自动加"
+            )
+        raw = item.get("modes")
+        if raw is None:
+            modes = GEN_MODES
+        else:
+            unknown = [m for m in raw if m not in GEN_MODES]
+            if unknown or not raw:
+                raise ConfigError(
+                    f"image_generation.fanout 里 {model} 的 modes 只能取 {list(GEN_MODES)} 里的一种或两种，"
+                    f"现在是 {raw}"
+                )
+            modes = tuple(m for m in GEN_MODES if m in raw)
+        items.append((model, int(item.get("n", 1)), modes))
+    return items
+
+
 def fanout_models(ctx: Ctx) -> list[str]:
-    """启用的生图模型（去重、保持配置顺序，不含 -edit）。"""
-    return list(dict.fromkeys(model for _, model, _ in fanout_slots(ctx, ["t2i"])))
+    """启用的生图模型（去重、保持配置顺序，不含 -edit；只出一种出图方式的模型也算）。"""
+    return list(dict.fromkeys(model for model, _, _ in _fanout_items(ctx)))
 
 
 def fanout_slots(
     ctx: Ctx, modes: list[str] | None = None
 ) -> list[tuple[str, str, str]]:
-    """(slot_id, model, mode)：每个启用的模型按 n 展开，每种出图方式各一份。
+    """(slot_id, model, mode)：每个启用的模型按 n 展开，它出的每种出图方式各一份。
 
     文生图槽位编号是 model#k，与加入图生图之前建的任务一致；图生图是 model#k@i2i；
     开着 image_generation.i2i_edit 时图生图另有一份 model-edit#k@i2i，排在原模型的图生图后面
-    （并发不够时先出原模型的）。
+    （并发不够时先出原模型的）。fanout 条目写了 modes 时只出那几种（如图生图另用一个模型）。
     """
     edit = bool(ctx.setting("image_generation.i2i_edit", False))
+    items = _fanout_items(ctx)
     slots: list[tuple[str, str, str]] = []
     for mode in generation_modes(ctx) if modes is None else modes:
         edits: list[tuple[str, str, str]] = []
-        for item in ctx.setting("image_generation.fanout", []) or []:
-            if not item.get("enabled", True):
+        for model, n, item_modes in items:
+            if mode not in item_modes:
                 continue
-            model = item["model"]
-            if model.endswith(EDIT_SUFFIX):
-                raise ConfigError(
-                    f"image_generation.fanout 不要直接写 {model}：-edit 模型只做图生图，"
-                    "由 image_generation.i2i_edit 按原模型自动加"
-                )
-            for k in range(1, int(item.get("n", 1)) + 1):
+            for k in range(1, n + 1):
                 if mode != "i2i":
                     slots.append((f"{model}#{k}", model, mode))
                     continue

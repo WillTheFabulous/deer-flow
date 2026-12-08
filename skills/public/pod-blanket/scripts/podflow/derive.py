@@ -9,10 +9,12 @@
   任务没归档、流水线没暂停；kick()：有 due、没有 kind=derive 的后台在跑时拉起 `plan --derive-due`（单实例），
   巡检（cli._auto_tick）和出图 worker 的反馈循环都调。
 - run_due() 逐个认领（先插记录行，插不进说明别的进程认领了）→ plan_derived → 开着方向自动确认时全部确认、开始出图。
+- pending_seeds() / typical_round()：排队卡估预计用（2026-11-23）——哪些参考图之后还会来一轮、每轮一般几个方向。
 """
 
 from __future__ import annotations
 
+import statistics
 from typing import Any
 
 from . import bg, directions
@@ -39,29 +41,50 @@ def _archived(ctx: Ctx) -> set[str]:
     return shelf.archived_families(ctx)
 
 
-def _small_jobs(ctx: Ctx, batch_id: str) -> list[str]:
-    """原批次里小变化任务的状态（没建任务的候选不算）。"""
-    statuses = []
+def _small_statuses(ctx: Ctx, batch_ids: list[str]) -> dict[str, list[str]]:
+    """这些原批次里小变化任务的状态（没建任务的候选不算），一次查完。"""
+    out: dict[str, list[str]] = {}
+    if not batch_ids:
+        return out
     for row in ctx.db.q(
-        "SELECT v.plan_json, j.status FROM variants v JOIN jobs j ON j.variant_id = v.variant_id"
-        " WHERE v.batch_id = ?",
-        (batch_id,),
+        "SELECT v.batch_id, v.plan_json, j.status FROM variants v JOIN jobs j ON j.variant_id = v.variant_id"
+        f" WHERE v.batch_id IN ({','.join('?' for _ in batch_ids)})",
+        tuple(batch_ids),
     ):
         if (loads(row["plan_json"], {}) or {}).get("kind") == SMALL:
-            statuses.append(row["status"])
-    return statuses
+            out.setdefault(row["batch_id"], []).append(row["status"])
+    return out
 
 
-def due(ctx: Ctx) -> list[str]:
-    """该自动派生二次大变化的原批次（按批次号）。开关关着、暂停时为空。"""
+def _small_jobs(ctx: Ctx, batch_id: str) -> list[str]:
+    """原批次里小变化任务的状态（没建任务的候选不算）。"""
+    return _small_statuses(ctx, [batch_id]).get(batch_id, [])
+
+
+def _sources(ctx: Ctx, seed_ids: list[str] | None = None) -> list[dict[str, Any]]:
+    """还会自动派生的原批次（按批次号）：开着派生、没暂停，原批次在 SOURCE_STATUSES、按换主体规则策划、本身不是二次批次、
+    任务没归档、还没有派生记录。seed_ids 给了只看这些参考图的。每行 {batch_id, family_id, seed_id}。"""
     if not enabled(ctx) or ctx.db.get_meta("paused") == "1":
         return []
     marks = ",".join("?" for _ in SOURCE_STATUSES)
+    params: list[Any] = list(SOURCE_STATUSES)
+    scope = ""
+    if seed_ids is not None:
+        if not seed_ids:
+            return []
+        scope = (
+            " AND b.family_id IN (SELECT DISTINCT family_id FROM families"
+            f" WHERE seed_id IN ({','.join('?' for _ in seed_ids)}))"
+        )
+        params += seed_ids
     rows = ctx.db.q(
-        f"SELECT b.batch_id, b.family_id, b.plan_json FROM batches b WHERE b.status IN ({marks})"
+        "SELECT b.batch_id, b.family_id, b.plan_json,"
+        " (SELECT f.seed_id FROM families f WHERE f.family_id = b.family_id"
+        " AND f.family_version = b.family_version) AS seed_id"
+        f" FROM batches b WHERE b.status IN ({marks})"
         " AND NOT EXISTS (SELECT 1 FROM derived_rounds d WHERE d.source_batch_id = b.batch_id)"
-        " ORDER BY b.batch_id",
-        SOURCE_STATUSES,
+        f"{scope} ORDER BY b.batch_id",
+        tuple(params),
     )
     archived = _archived(ctx)
     out = []
@@ -71,12 +94,56 @@ def due(ctx: Ctx) -> list[str]:
             continue
         if row["family_id"] in archived:
             continue
+        out.append(
+            {
+                "batch_id": row["batch_id"],
+                "family_id": row["family_id"],
+                "seed_id": row["seed_id"],
+            }
+        )
+    return out
+
+
+def due(ctx: Ctx) -> list[str]:
+    """该自动派生二次大变化的原批次（按批次号）。开关关着、暂停时为空。"""
+    out = []
+    for row in _sources(ctx):
         statuses = _small_jobs(ctx, row["batch_id"])
         if not statuses or "complete" not in statuses:
             continue
         if all(s in ("complete", "failed") for s in statuses):
             out.append(row["batch_id"])
     return out
+
+
+def pending_seeds(ctx: Ctx, seed_ids: list[str]) -> set[str]:
+    """这些参考图里之后还会自动派生一轮二次大变化的：有还会派生的原批次，小变化任务有、且没有全部失败
+    （全失败的 due 永远不认领）。开关关着、暂停时为空。"""
+    out: set[str] = set()
+    ids = sorted(set(seed_ids))
+    for i in range(0, len(ids), 500):
+        rows = _sources(ctx, ids[i : i + 500])
+        small = _small_statuses(ctx, [r["batch_id"] for r in rows])
+        for row in rows:
+            statuses = small.get(row["batch_id"], [])
+            if row["seed_id"] and any(s != "failed" for s in statuses):
+                out.add(row["seed_id"])
+    return out
+
+
+def typical_round(ctx: Ctx, since: str) -> int:
+    """since 之后自动派生出的二次大变化每轮几个方向（中位）；没有记录时用 plan.derived.count。"""
+    counts = [
+        int(r["n"])
+        for r in ctx.db.q(
+            "SELECT d.batch_id, COUNT(j.job_id) AS n FROM derived_rounds d JOIN jobs j ON j.batch_id = d.batch_id"
+            " WHERE d.status = 'planned' AND d.updated_at >= ? GROUP BY d.batch_id",
+            (since,),
+        )
+    ]
+    if counts:
+        return max(1, round(statistics.median(counts)))
+    return derived_settings(ctx)["count"]
 
 
 def kick(ctx: Ctx) -> dict[str, Any] | None:

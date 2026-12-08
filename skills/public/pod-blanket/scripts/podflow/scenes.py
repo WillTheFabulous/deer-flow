@@ -3,8 +3,11 @@
 - 一款每出一次是一行 scene_sets（SS0001），拉回的图在 scene_images。场景图怎么出全由 mooya 决定（mooya.py）。
 - 入队 `enqueue`：「选款完成」时自动给这个任务里选中、已入库、还没出过套图的款入队（`after_accept`）；
   也可以手动 `podctl scenes start --seed S01 | --asset IMG…`（`--force` 连已出过的也重出）。
+  选中时在候选表勾了「2D 标签」的款（label2d.py）用 `mooya.preset_2d`（缺省 pod_blanket_2d，mooya 入包时给场景图加
+  「2D flat printing」），其余 `mooya.preset`；预设记在 scene_sets.preset，自愈 / 手动重出沿用记下的选择。
 - 推进 `sync`（后台 `podctl scenes sync`，租约 scenes_syncer，同一时刻只有一个进程）：同时最多
   `scenes.max_in_flight` 款在 mooya 上出图（停着等人工 / 已暂停的不算，刚停下时按任务发「套图等人工」卡片）；
+  排着的按 `scenes.queue_order` 交（缺省 day_person：先交更早那天上传的、同一天按人轮流，见 fair_order）；
   轮询进度，出完把原图拉回 assets/scenes/<款>/<套图>/，每款打一个套图压缩包放 OSS 给签名链接；
   同一轮出完的按任务合并发一张卡片。
 - 压缩包里是设计图 + mooya 交付清单里的文件（`delivery`，表 scene_files）：顺序和文件名就是 mooya 交付工作台
@@ -14,9 +17,11 @@
 - 留痕（2026-10-30）：入队、交给 mooya、mooya 那边状态变了、出完都记一条 trace；scene_set_flags 记交 mooya 时用的
   包名（货号或素材号）、mooya 白底图质检结果（`baseline`，没过时 mooya 用最高分那张接着出、带 fallback）、停下的时间、自愈次数。
 - 自愈（`scenes.auto_heal`，缺省开，只管定了店铺、还没进采集箱的款）：缺图（partial 过不了图位校验）先让 mooya 补缺图
-  （`regenerate_missing`，最多 HEAL_MISSING_MAX 次），mooya 没有这个端点或补完还缺就整套重出；没出成的整套重出
-  （两种重出合计每款最多 `scenes.auto_retry_failed` 次，缺省 1，requested_by = system:heal）；
-  暂停超过 `scenes.auto_resume_minutes`（缺省 120）让 mooya 接着跑（最多 HEAL_RESUME_MAX 次）。都不行进「POD 待办」。
+  （`regenerate_missing`，最多 HEAL_MISSING_MAX 次），mooya 没有这个端点或补完还缺就整套重出（每款最多
+  `scenes.auto_retry_failed` 次，缺省 1，requested_by = system:heal）；没出成的先马上整套重出 `auto_retry_failed` 次，
+  之后线路类失败（5xx、连不上、断开）按 batch.auto_retry 的节奏（long_retry）接着重出，从这一串失败的第一套出完起满
+  24 小时放弃（2026-11-19）；暂停超过 `scenes.auto_resume_minutes`（缺省 120）让 mooya 接着跑（最多 HEAL_RESUME_MAX 次）。
+  都不行进「POD 待办」。
   套图出完马上拉起上架（temu.kick），不等下一次巡检。
 """
 
@@ -34,7 +39,20 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from . import bg, feishu, feishu_table, images, labels, lease, mooya, store, table_registry, trace
+from . import (
+    bg,
+    fair_order,
+    feishu,
+    feishu_table,
+    images,
+    label2d,
+    labels,
+    lease,
+    mooya,
+    store,
+    table_registry,
+    trace,
+)
 from .context import Ctx
 from .db import log_event, next_id
 from .oss import OSSError
@@ -61,6 +79,8 @@ PARKED = ("waiting_human", "paused")
 BUSY = ("submitted", "running")
 OK_FINAL = ("done", "partial")
 FINAL = ("done", "partial", "failed", "cancelled")
+# 交 mooya 的先后（scenes.queue_order）：day_person = 先交更早那天上传的、同一天按人轮流；fifo = 按入队先后
+QUEUE_ORDERS = (fair_order.ORDER, "fifo")
 # mooya 的进行中状态 → 本地状态
 _LOCAL = {
     "queued": "submitted",
@@ -81,6 +101,8 @@ HEAL_RESUME_MAX = 2
 HEAL_BY = "system:heal"
 SCENE_DIR = "assets/scenes"
 EXPORT_DIR = "exports/scenes"
+# mooya 改过上传图里拼错的字时，图片清单多一张交付生产用的图案（不是场景图，不进交付包、指纹、张数）
+PATTERN_ROLE = "pattern"
 _UNSAFE_NAME = re.compile(r'[\\/:*?"<>|\s]+')
 _FAILURES = (feishu.FeishuError, store.StorageError, OSError, httpx.HTTPError, KeyError)
 _OSS_FAILURES = (OSSError, store.StorageError, httpx.HTTPError)
@@ -109,6 +131,44 @@ def get_set(ctx: Ctx, set_id: str) -> dict[str, Any]:
     if not row:
         raise StageError(f"没有套图 {set_id}")
     return dict(row)
+
+
+def _pattern_ready(ctx: Ctx, path: str) -> bool:
+    """mooya 改过字的那张已经能给人下（以 OSS 为准时要传上去了）。"""
+    if not store.oss_enabled(ctx):
+        return True
+    status = ctx.db.scalar("SELECT status FROM storage_objects WHERE path = ?", (path,))
+    return status == "uploaded"
+
+
+def pattern_paths(ctx: Ctx, asset_ids: list[str] | None = None) -> dict[str, str]:
+    """mooya 出套图时改过拼错的字的款：{asset_id: 改好的那张图案的存储路径}（asset_patterns，最近一次出完的套图带的；
+    还没传上 OSS 的不算）。"""
+    if asset_ids is None:
+        rows = list(ctx.db.q("SELECT asset_id, path FROM asset_patterns"))
+    else:
+        rows = []
+        ids = sorted(set(asset_ids))
+        for i in range(0, len(ids), 500):
+            chunk = ids[i : i + 500]
+            rows += list(
+                ctx.db.q(
+                    f"SELECT asset_id, path FROM asset_patterns WHERE asset_id IN ({_marks(chunk)})",
+                    tuple(chunk),
+                )
+            )
+    return {r["asset_id"]: r["path"] for r in rows if _pattern_ready(ctx, r["path"])}
+
+
+def pattern_path(ctx: Ctx, asset_id: str, fallback: str | None = None) -> str | None:
+    """这一款交付生产用的图案（「下载图案」签的文件）：mooya 改过字的那张（pattern_paths），否则就是这张裂变图
+    （fallback，缺省查 assets.path）。"""
+    found = pattern_paths(ctx, [asset_id]).get(asset_id)
+    if found:
+        return found
+    if fallback:
+        return fallback
+    return ctx.db.scalar("SELECT path FROM assets WHERE asset_id = ?", (asset_id,))
 
 
 def latest_sets(
@@ -216,7 +276,8 @@ def enqueue(
     force: bool = False,
     retry_failed: bool = True,
 ) -> dict[str, Any]:
-    """给选中的款入队出套图。正在出的不重复入队；出完过的要 force；没出成 / 停掉的看 retry_failed。"""
+    """给选中的款入队出套图。正在出的不重复入队；出完过的要 force；没出成 / 停掉的看 retry_failed。
+    选中时勾了「2D 标签」的款（label2d.wanted）用 mooya.preset_2d，其余用 mooya.preset；预设记在这一套上，交的时候照它交。"""
     if not enabled(ctx):
         raise StageError("scenes.enabled 为 false：套图没有打开")
     if not seed_id and not asset_ids:
@@ -240,7 +301,8 @@ def enqueue(
             skipped.append({"asset_id": asset["asset_id"], "reason": reason})
             continue
         queue.append(asset)
-    preset = str(ctx.setting("mooya.preset") or "pod_blanket")
+    preset_plain = str(ctx.setting("mooya.preset") or "pod_blanket")
+    labelled = label2d.wanted(ctx, [a["asset_id"] for a in queue])
     queued = []
     now = now_iso()
     with ctx.db.tx() as conn:
@@ -257,6 +319,8 @@ def enqueue(
                 skipped.append({"asset_id": asset["asset_id"], "reason": reason})
                 continue
             set_id = next_id(conn, "scene")
+            with_label = asset["asset_id"] in labelled
+            preset = label2d.preset(ctx) if with_label else preset_plain
             conn.execute(
                 "INSERT INTO scene_sets(set_id, asset_id, seed_id, status, preset, requested_by, created_at, updated_at)"
                 " VALUES(?, ?, ?, 'queued', ?, ?, ?, ?)",
@@ -271,6 +335,7 @@ def enqueue(
                     "seed_id": asset["seed_id"],
                     "by": by,
                     "force": force,
+                    "preset": preset,
                 },
             )
             trace.record(
@@ -281,13 +346,18 @@ def enqueue(
                 to="queued",
                 set_id=set_id,
                 actor=by,
-                payload={"force": force, "previous": current["set_id"] if current else None},
+                payload={
+                    "force": force,
+                    "previous": current["set_id"] if current else None,
+                    "label_2d": with_label,
+                },
             )
             queued.append(
                 {
                     "set_id": set_id,
                     "asset_id": asset["asset_id"],
                     "seed_id": asset["seed_id"],
+                    "label_2d": with_label,
                 }
             )
     return {"queued": queued, "skipped": skipped}
@@ -404,6 +474,52 @@ def _rows(ctx: Ctx, statuses: tuple[str, ...]) -> list[dict[str, Any]]:
             f"SELECT * FROM scene_sets WHERE status IN ({_marks(statuses)}) ORDER BY set_id",
             statuses,
         )
+    ]
+
+
+# ---------------------------------------------------------------- 交单顺序（2026-11-23，用户定）
+
+
+def queue_order(ctx: Ctx) -> str:
+    """排着的套图按什么顺序交 mooya（scenes.queue_order）：day_person（缺省）= 先交更早那天上传的、同一天按人轮流；
+    fifo = 按入队先后。写错了按 day_person。"""
+    order = str(ctx.setting("scenes.queue_order", fair_order.ORDER) or fair_order.ORDER)
+    return order if order in QUEUE_ORDERS else fair_order.ORDER
+
+
+def queue_items(ctx: Ctx, rows: list[dict[str, Any]]) -> list[fair_order.Item]:
+    """套图行拼成排队用的件（payload 是那一行）：按参考图的上传日、上传人。"""
+    seeds = fair_order.seed_rows(ctx.db, [r["seed_id"] for r in rows])
+    tz = str(ctx.setting("timezone", "Asia/Shanghai"))
+    return [
+        fair_order.item(
+            key=r["set_id"],
+            seed_id=r["seed_id"],
+            uploaded_at=(seeds.get(r["seed_id"]) or {}).get("uploaded_at"),
+            open_id=(seeds.get(r["seed_id"]) or {}).get("open_id"),
+            arrived=r["created_at"],
+            tz=tz,
+            payload=r,
+        )
+        for r in rows
+    ]
+
+
+def busy_by_person(ctx: Ctx, rows: list[dict[str, Any]] | None = None) -> Counter[str]:
+    """占着 mooya 出图名额的套图（submitted / running）按上传人数。"""
+    rows = _rows(ctx, BUSY) if rows is None else rows
+    return Counter(it.person for it in queue_items(ctx, rows))
+
+
+def submit_order(
+    ctx: Ctx, rows: list[dict[str, Any]], busy_rows: list[dict[str, Any]] | None = None
+) -> list[dict[str, Any]]:
+    """这一轮按什么先后交：day_person 时最早那天里在出最少的人先交（每交一套那个人加一），fifo 时按入队先后。"""
+    if queue_order(ctx) == "fifo" or len(rows) < 2:
+        return list(rows)
+    items = queue_items(ctx, rows)
+    return [
+        it.payload for it in fair_order.ordered(items, busy_by_person(ctx, busy_rows))
     ]
 
 
@@ -773,6 +889,86 @@ def _save_image(
         )
 
 
+def _sync_pattern(ctx: Ctx, row: dict[str, Any], items: list[dict[str, Any]]) -> str | None:
+    """mooya 出这一套时改过上传图里拼错的字（图片清单带 role pattern 的那张，2026-11-09）：记成这一款现在交付生产用的
+    图案（asset_patterns），「选中的款」「已上架的款」的「下载图案」传上 OSS 后照它重签；这一款最近的一套没带（没改字），
+    之前记的就删掉、换回裂变图。只认这一款最近的一套。返回 saved / cleared / None（没变）。"""
+    latest = latest_sets(ctx, [row["asset_id"]]).get(row["asset_id"])
+    if latest and latest["set_id"] != row["set_id"]:
+        return None
+    current = ctx.db.q1(
+        "SELECT set_id, path FROM asset_patterns WHERE asset_id = ?", (row["asset_id"],)
+    )
+    picture = None
+    if any(i.get("role") == PATTERN_ROLE for i in items):
+        picture = ctx.db.q1(
+            "SELECT image_id, rev, path FROM scene_images WHERE set_id = ? AND role = ?",
+            (row["set_id"], PATTERN_ROLE),
+        )
+    now = now_iso()
+    with ctx.db.tx() as conn:
+        if picture:
+            if current and current["path"] == picture["path"]:
+                return None
+            conn.execute(
+                "INSERT INTO asset_patterns(asset_id, set_id, image_id, rev, path, created_at, updated_at)"
+                " VALUES(?, ?, ?, ?, ?, ?, ?) ON CONFLICT(asset_id) DO UPDATE SET set_id = excluded.set_id,"
+                " image_id = excluded.image_id, rev = excluded.rev, path = excluded.path, updated_at = excluded.updated_at",
+                (row["asset_id"], row["set_id"], picture["image_id"], picture["rev"], picture["path"], now, now),
+            )
+            log_event(conn, row["asset_id"], "asset_pattern_saved", {"set_id": row["set_id"], "path": picture["path"]})
+            return "saved"
+        if not current:
+            return None
+        conn.execute("DELETE FROM asset_patterns WHERE asset_id = ?", (row["asset_id"],))
+        log_event(conn, row["asset_id"], "asset_pattern_cleared", {"set_id": row["set_id"], "was": current["path"]})
+    return "cleared"
+
+
+def backfill_patterns(ctx: Ctx, *, seed_id: str | None = None) -> dict[str, Any]:
+    """补拉 2026-11-09 之前出完的套图里 mooya 改过字的图案（`podctl scenes patterns`）：每款最近一次出完的那一套问一次
+    mooya，图片清单带 pattern 的只拉那一张（其余的图不重拉、交付包不重打）。可以重复跑（拉过的同一版本不再拉）。"""
+    rows = [
+        r
+        for r in latest_sets(ctx).values()
+        if r["status"] in OK_FINAL and r.get("mooya_job_id") and (not seed_id or r["seed_id"] == seed_id)
+    ]
+    out: dict[str, Any] = {"sets": len(rows), "saved": [], "cleared": [], "kept": 0, "errors": []}
+    with mooya.Pool(ctx) as pool:
+        for row in sorted(rows, key=set_order):
+            try:
+                api = pool.get(client_of(ctx, row["set_id"]))
+                job = api.status(row["mooya_job_id"])
+                items = [i for i in job.get("images") or [] if isinstance(i, dict) and i.get("role") == PATTERN_ROLE]
+                have = {
+                    r["image_id"]: r["rev"]
+                    for r in ctx.db.q(
+                        "SELECT image_id, rev FROM scene_images WHERE set_id = ? AND role = ?",
+                        (row["set_id"], PATTERN_ROLE),
+                    )
+                }
+                for item in items:
+                    if item.get("rev") and have.get(item["id"]) == item["rev"]:
+                        continue
+                    data, rev = api.image(row["mooya_job_id"], item["id"], variant=mooya.VARIANT_RAW)
+                    _save_image(ctx, row, item, data, rev)
+                done = _sync_pattern(ctx, row, items)
+            except (mooya.MooyaError, *_FAILURES) as exc:
+                out["errors"].append({"set_id": row["set_id"], "error": f"{type(exc).__name__}: {exc}"[:300]})
+                continue
+            if done == "saved":
+                out["saved"].append(row["asset_id"])
+            elif done == "cleared":
+                out["cleared"].append(row["asset_id"])
+            else:
+                out["kept"] += 1
+    if out["saved"] or out["cleared"]:
+        store.kick(ctx)
+        feishu_table.kick(ctx)
+    out["errors"] = out["errors"][:20]
+    return out
+
+
 def _delivery_files(job: dict[str, Any]) -> list[dict[str, Any]]:
     """mooya 给的交付清单（出完才有，老版本 mooya 没有这个字段）。"""
     delivery = job.get("delivery")
@@ -856,6 +1052,7 @@ def _collect(
         _save_image(ctx, row, item, data, rev)
     if files:
         _save_files(ctx, row["set_id"], files)
+    _sync_pattern(ctx, row, items)
     scenes = sum(1 for i in items if (i.get("role") or "scene") == "scene")
     status = job.get("status")
     if status == "failed":
@@ -959,15 +1156,16 @@ def _pass(ctx: Ctx, pool: mooya.Pool, out: dict[str, Any]) -> str:
                     )
             elif local not in PARKED and row["status"] in PARKED:
                 _save_flags(ctx, row["set_id"], row["asset_id"], parked_at=None)
-    busy = len(_rows(ctx, BUSY))
-    capacity = max(0, int(ctx.setting("scenes.max_in_flight", 2)) - busy)
+    busy_rows = _rows(ctx, BUSY)
+    capacity = max(0, int(ctx.setting("scenes.max_in_flight", 2)) - len(busy_rows))
     queued = _rows(ctx, ("queued",))
     # 选款时定了店铺、还没领到货号的款先领号（mooya 连不上就留着下一轮），领不到的这一轮不交
     waiting = stores.waiting_codes(ctx, [r["asset_id"] for r in queued])
     if waiting:
         stores.allocate_codes(ctx, asset_ids=sorted(waiting))
         waiting = stores.waiting_codes(ctx, sorted(waiting))
-    for row in [r for r in queued if r["asset_id"] not in waiting][:capacity]:
+    ready = [r for r in queued if r["asset_id"] not in waiting]
+    for row in submit_order(ctx, ready, busy_rows)[:capacity]:
         try:
             api = pool.get(mooya.submit_client(ctx))
             _submit(ctx, api, row)
@@ -1007,8 +1205,47 @@ def _heal_resubmits(ctx: Ctx, asset_id: str) -> int:
     )
 
 
+def _failure_streak(ctx: Ctx, asset_id: str) -> list[dict[str, Any]]:
+    """这一款最近一套出完（done / partial）之后的那一串套图，按交的先后；最近一套就出完了时为空。"""
+    rows = [
+        dict(r)
+        for r in ctx.db.q(
+            "SELECT set_id, status, requested_by, created_at, updated_at, finished_at FROM scene_sets"
+            " WHERE asset_id = ? ORDER BY created_at, set_id",
+            (asset_id,),
+        )
+    ]
+    last_ok = max(
+        (i for i, r in enumerate(rows) if r["status"] in OK_FINAL), default=-1
+    )
+    return rows[last_ok + 1 :]
+
+
+def _resubmit_failed(ctx: Ctx, row: dict[str, Any], immediate: int) -> bool:
+    """没出成的这一款该不该再整套重出：这一串里先马上重出 immediate 次；之后线路类失败按 batch.auto_retry 的节奏，
+    从这一串第一套出完起满 give_up_hours 不再重出。"""
+    from . import long_retry  # 节奏模块很轻，和上面几处一样用时导入
+
+    streak = _failure_streak(ctx, row["asset_id"])
+    resubmits = sum(1 for r in streak if r["requested_by"] == HEAL_BY)
+    if resubmits < immediate:
+        return True
+    conf = long_retry.settings_or_defaults(ctx)
+    if not conf["enabled"] or not long_retry.line_failure(row.get("last_error") or ""):
+        return False
+    first = streak[0] if streak else row
+    when = long_retry.next_at(
+        conf,
+        first_failed=parse_iso(first.get("finished_at") or first["updated_at"])
+        or utcnow(),
+        last_failed=parse_iso(row.get("finished_at") or row["updated_at"]) or utcnow(),
+        attempts=resubmits - immediate,
+    )
+    return when is not None and utcnow() >= when
+
+
 def _heal_plan(ctx: Ctx, row: dict[str, Any]) -> str | None:
-    """这一款最近一套要怎么自愈：regenerate_missing / resubmit / resume；不用（或次数用完了）为 None。"""
+    """这一款最近一套要怎么自愈：regenerate_missing / resubmit / resume；不用（或次数用完了、还没到点）为 None。"""
     from . import temu_assets  # 上架素材依赖本模块，用时再导入
 
     heal = _flags(ctx, row["set_id"]).get("heal") or {}
@@ -1024,7 +1261,7 @@ def _heal_plan(ctx: Ctx, row: dict[str, Any]) -> str | None:
             return mooya.ACTION_REGENERATE_MISSING
         return "resubmit" if can_resubmit else None
     if row["status"] == "failed":
-        return "resubmit" if can_resubmit else None
+        return "resubmit" if _resubmit_failed(ctx, row, retry_limit) else None
     if row["status"] == "paused":
         parked = parse_iso(_flags(ctx, row["set_id"]).get("parked_at") or row["updated_at"])
         minutes = float(ctx.setting("scenes.auto_resume_minutes", 120) or 0)
@@ -1289,7 +1526,7 @@ def zip_entries(ctx: Ctx, row: dict[str, Any]) -> list[tuple[str, str]]:
     pictures = [
         dict(r)
         for r in ctx.db.q(
-            "SELECT * FROM scene_images WHERE set_id = ?"
+            "SELECT * FROM scene_images WHERE set_id = ? AND role <> 'pattern'"
             " ORDER BY CASE role WHEN 'baseline' THEN 0 ELSE 1 END, idx, image_id",
             (row["set_id"],),
         )
@@ -1387,7 +1624,7 @@ def _notify_finished(
 ) -> list[dict[str, Any]]:
     """把出完、还没通知的套图按任务合并发卡片（发不出也记已通知，免得反复刷）。
     archived 是这一轮刚自动归档的任务：卡片上写明已归档，带「调出」按钮。
-    精简通知（notify.style: brief）时只给没出成的发红卡，出完的进待办「待下载」和状态总结，照样记已通知。"""
+    精简通知（notify.style: brief）时不发卡片（没出成的写进动销报告），照样记已通知。"""
     from . import digest, notify  # 通知依赖视图模块，放到用时再导入
 
     brief = digest.enabled(ctx)
@@ -1467,7 +1704,7 @@ def parked_card(ctx: Ctx, seed_id: str, sets: list[dict[str, Any]]) -> dict[str,
 
 def _notify_parked(ctx: Ctx, set_ids: list[str]) -> list[dict[str, Any]]:
     """刚停下等人的款按任务合并发卡片（发不出也不重试，任务列表的「现在」一行照样写着）。
-    精简通知时不单独发：每小时的待办提醒里有「套图等人工」。"""
+    精简通知时不单独发。"""
     from . import digest, notify
 
     ids = list(dict.fromkeys(set_ids))
@@ -1514,7 +1751,7 @@ def scenes_card(
 ) -> dict[str, Any]:
     """一个任务这一轮出完的套图：几款出完、共几张，没出成的写原因，并排放前几款的第一张场景图；
     所在批次的交付包打好了就带上下载链接。archived：这个任务刚自动归档，写明在哪找、怎么调出。"""
-    from . import notify, packages, ui
+    from . import notify, packages, table_links, ui
 
     counts = {
         r["set_id"]: int(
@@ -1600,7 +1837,8 @@ def scenes_card(
         if key:
             pictures.append((key, names[row["asset_id"]]["label"]))
     links: list[tuple[str, str, str]] = []
-    table_url = feishu_table.table_url(ctx)
+    # 卡片推给收通知的那个人：「打开选款表」按他给链接
+    table_url = table_links.selection_url(ctx, table_links.notify_viewer(ctx))
     if table_url:
         links.append(("打开选款表", table_url, "primary"))
     links += [
@@ -1692,6 +1930,7 @@ def status(ctx: Ctx, seed_id: str | None = None) -> dict[str, Any]:
         "enabled": enabled(ctx),
         "base_url": ctx.setting("mooya.base_url"),
         "preset": ctx.setting("mooya.preset"),
+        "preset_2d": label2d.preset(ctx),
         "counts": dict(Counter(r["status"] for r in items)),
         "seeds": {k: v for k, v in per_seed.items() if not seed_id or k == seed_id},
         "sets": [
@@ -1703,6 +1942,7 @@ def status(ctx: Ctx, seed_id: str | None = None) -> dict[str, Any]:
                 "task": names[r["asset_id"]]["task"],
                 "status": r["status"],
                 "status_label": STATUS_LABELS[r["status"]],
+                "label_2d": r.get("preset") == label2d.preset(ctx),
                 "step": r["step_label"],
                 "mooya_job_id": r["mooya_job_id"],
                 "progress": f"{r['actual'] or 0}/{r['expected'] or 0}"

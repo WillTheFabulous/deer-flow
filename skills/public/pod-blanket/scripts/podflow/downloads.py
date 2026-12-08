@@ -596,8 +596,9 @@ def ensure_columns(
     return {"fields_added": added} if added else {}
 
 
-def has_work(ctx: Ctx, info: dict[str, Any] | None = None) -> bool:
-    """「选中的款」还要补列，或者有行的排序 / 勾和该有的不一样（失败满上限的不再试）。"""
+def has_work(ctx: Ctx, info: dict[str, Any] | None = None, *, memo: dict[str, bool] | None = None) -> bool:
+    """「选中的款」还要补列，或者有行的排序 / 勾和该有的不一样（失败满上限的不再试）。
+    行的比对不看传进来的是哪一份：同一轮对每一份都问时传同一个 memo，只算一次（见 temu.has_table_work）。"""
     info = info if info is not None else feishu_table.base(ctx)
     if (
         not enabled(ctx)
@@ -607,7 +608,11 @@ def has_work(ctx: Ctx, info: dict[str, Any] | None = None) -> bool:
         return False
     if not ready(info):
         return True
-    return bool(_changes(_layout(ctx, items(ctx)), _cache(ctx)))
+    if memo is None:
+        return bool(_changes(_layout(ctx, items(ctx)), _cache(ctx)))
+    if "downloads" not in memo:
+        memo["downloads"] = bool(_changes(_layout(ctx, items(ctx)), _cache(ctx)))
+    return memo["downloads"]
 
 
 def sync_table(

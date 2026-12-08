@@ -5,22 +5,31 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import os
 import uuid
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from . import (
+    analyze_queue,
+    auto_retry,
     budget,
     candidate_stores,
     config as cfgmod,
     digest,
     directions,
+    dna_backfill,
+    fair_order,
     feishu_table,
+    fields,
     http,
     images,
+    label2d,
     llm,
+    memguard,
     mooya,
+    orders_watch,
     packages,
     prompts,
     scenes,
@@ -30,6 +39,7 @@ from . import (
     subjects,
 )
 from .context import Ctx
+from .stages.job import review_backlog_limit
 from .stages.common import (
     MODE_LABELS,
     StageError,
@@ -37,10 +47,13 @@ from .stages.common import (
     generation_modes,
     intake_review_enabled,
     qc_enabled,
+    qc_observe_only,
+    qc_sample_rates,
     small_change_modes,
 )
+from .stages import locks as locksmod
 from .stages import plan as planmod
-from .stages.profile import describe_enabled
+from .stages.profile import SALIENCE_SHORT, describe_enabled
 from .util import parse_iso
 
 STAGES = [
@@ -56,7 +69,18 @@ STAGES = [
     "P13",
     "P14",
     "P15",
+    "P17",
 ]
+# 领取 / 交单顺序的一句话（batch.queue_order、scenes.queue_order）
+_ORDER_TEXT = {
+    fair_order.ORDER: "选款里的修改最先，其余先出更早那天上传的、同一天按人轮流（在出最少的人先领）",
+    "fair": "修改优先、按任务轮流",
+    "fifo": "先来先到",
+}
+_SCENE_ORDER_TEXT = {
+    fair_order.ORDER: "先交更早那天上传的、同一天按人轮流（在出最少的人先交）",
+    "fifo": "按入队先后",
+}
 
 
 def _check(
@@ -65,21 +89,68 @@ def _check(
     return {"check": name, "ok": ok, "level": "ok" if ok else level, "detail": detail}
 
 
-def _round_images_text(ctx: Ctx, modes: list[str], small_modes: list[str]) -> str:
-    """一轮策划默认出多少张图：小变化个数 × 小变化槽位 + 大变化个数 × 大变化槽位（开着二次大变化时再加它的）。"""
-    try:
-        small = int(ctx.setting("plan.small_count", 12)) * len(
-            fanout_slots(ctx, small_modes)
+# 图案提取被拒的参考图最多列几张
+_SKIPS_SHOWN = 6
+
+
+def _pattern_skip_check(ctx: Ctx) -> dict[str, Any]:
+    """S01P 被出图模型拒绝、拆解改用原图的参考图（只提示：这些图的图生图也用原图，可能还会被拒）。"""
+    ids = [
+        r["seed_id"]
+        for r in ctx.db.q(
+            "SELECT seed_id FROM seed_pattern_skips ORDER BY created_at DESC, seed_id"
         )
-        big_slots = len(fanout_slots(ctx, modes))
-        big = int(ctx.setting("plan.big_count", 8)) * big_slots
+    ]
+    if not ids:
+        return _check("图案提取被拒、改用原图的参考图（S01P）", True, "没有")
+    shown = "、".join(ids[:_SKIPS_SHOWN])
+    more = f" 等 {len(ids)} 张" if len(ids) > _SKIPS_SHOWN else ""
+    return _check(
+        "图案提取被拒、改用原图的参考图（S01P）",
+        True,
+        f"{shown}{more}：出图模型拒绝提取（安全审核等），拆解和图生图用原图；"
+        "要再试 podctl seed extract S…（可带 --hint）",
+    )
+
+
+def _round_images_text(ctx: Ctx, modes: list[str], small_modes: list[str]) -> str:
+    """一轮策划默认出多少张图。
+
+    2026-11-13 起 plan.mode_ratio 有值时每个方向只出 1 张（策划写 gen_mode）；估算按方向数：小 + 大 + DNA + 二次。
+    mode_ratio 写成 null（回退）仍按 fanout 槽位乘。
+    """
+    try:
+        from . import dna as dnamod
+
+        dna = dnamod.dna_settings(ctx)
+        single_mode = dnamod.mode_ratio(ctx) is not None
+        small_n = int(ctx.setting("plan.small_count", 12))
+        big_n = int(ctx.setting("plan.big_count", 8))
         derived = planmod.derived_settings(ctx)
+        dna_n = dna["count"] if dna else 0
+        if single_mode:
+            small = small_n
+            big = big_n
+            extra = derived["count"] if derived["enabled"] else 0
+            total = small + big + dna_n + extra
+            bits = [f"含 DNA {dna_n}"] if dna_n else []
+            if extra:
+                bits.append(f"二次大变化约 {extra}")
+            suffix = f"（{'，'.join(bits)}）" if bits else ""
+            return f"，一轮默认约 {total} 张图{suffix}"
+        small = small_n * len(fanout_slots(ctx, small_modes))
+        big_slots = len(fanout_slots(ctx, modes))
+        big = big_n * big_slots
         extra = derived["count"] * big_slots if derived["enabled"] else 0
+        # DNA 方向自带出图方式，不随 mode_ratio：每个模型出一种
+        dna_imgs = dna_n * len(fanout_slots(ctx, ["t2i"]))
     except (TypeError, ValueError, cfgmod.ConfigError):
         return ""
+    bits = [f"含 DNA {dna_imgs} 张"] if dna_imgs else []
     if extra:
-        return f"，一轮默认约 {small + big + extra} 张图（含二次大变化约 {extra} 张）"
-    return f"，一轮默认约 {small + big} 张图"
+        bits.append(f"含二次大变化约 {extra} 张")
+    suffix = f"（{'，'.join(bits)}）" if bits else ""
+    return f"，一轮默认约 {small + big + extra + dna_imgs} 张图{suffix}"
 
 
 def _storage_checks(ctx: Ctx) -> list[dict[str, Any]]:
@@ -118,7 +189,20 @@ def _scene_checks(ctx: Ctx) -> list[dict[str, Any]]:
     """套图打开时：mooya 机器调用接口连得上、令牌对、预设在；没有卡住的 mooya 配置错误。"""
     if not scenes.enabled(ctx):
         return [_check("套图（scenes.enabled）", True, "关着，不出套图")]
-    checks = []
+    written = str(ctx.setting("scenes.queue_order", fair_order.ORDER) or "")
+    checks = [
+        _check(
+            "套图交单顺序（scenes.queue_order）",
+            written in scenes.QUEUE_ORDERS,
+            f"{scenes.queue_order(ctx)}：{_SCENE_ORDER_TEXT[scenes.queue_order(ctx)]}"
+            + (
+                ""
+                if written in scenes.QUEUE_ORDERS
+                else f"（写的是 {written!r}，按 day_person）"
+            ),
+            level="warn",
+        )
+    ]
     preset = str(ctx.setting("mooya.preset") or "")
     try:
         # 交新套图用的客户端（mooya.submit_client）；查以前套图的其余客户端另列一项
@@ -137,6 +221,15 @@ def _scene_checks(ctx: Ctx) -> list[dict[str, Any]]:
                     "tenant": health.get("tenant"),
                     "presets": presets,
                 },
+                level="warn",
+            )
+        )
+        # 候选表勾了「2D 标签」的款交这个预设：mooya 没有它，这些款交套图会被 400 打回
+        checks.append(
+            _check(
+                "mooya 有「2D 标签」套图预设（mooya.preset_2d）",
+                label2d.preset(ctx) in presets,
+                {"preset_2d": label2d.preset(ctx), "presets": presets},
                 level="warn",
             )
         )
@@ -165,7 +258,12 @@ def _scene_checks(ctx: Ctx) -> list[dict[str, Any]]:
             )
         except mooya.MooyaError as exc:
             checks.append(
-                _check(f"mooya 客户端 {name}（查以前交的套图）连得上", False, str(exc), level="warn")
+                _check(
+                    f"mooya 客户端 {name}（查以前交的套图）连得上",
+                    False,
+                    str(exc),
+                    level="warn",
+                )
             )
     error = scenes.status(ctx)["service_error"]
     checks.append(
@@ -193,6 +291,107 @@ def _scene_checks(ctx: Ctx) -> list[dict[str, Any]]:
             )
         )
     return checks
+
+
+def _pattern_checks(ctx: Ctx) -> list[dict[str, Any]]:
+    """「下载图案」转 JPG（pattern_jpg）、动销后的规格图案包（temu.listed.sizes）：开着时要有 OSS，规格图要开「已上架的款」。"""
+    from . import listed_table, pattern_jpg, size_packs, store  # 依赖表格模块，放到用时再导入
+
+    checks: list[dict[str, Any]] = []
+    if pattern_jpg.enabled(ctx):
+        row = ctx.db.q1("SELECT COUNT(*) AS n FROM pattern_jpgs")
+        checks.append(
+            _check(
+                "下载图案转 JPG（pattern_jpg）",
+                store.oss_enabled(ctx),
+                f"质量 {pattern_jpg.quality(ctx)}，已转 {int(row['n'] or 0) if row else 0} 张"
+                if store.oss_enabled(ctx)
+                else "没开 OSS：转好的 JPG 只在本机，表里签不出链接",
+                level="warn",
+            )
+        )
+    if size_packs.enabled(ctx):
+        ready = store.oss_enabled(ctx) and listed_table.enabled(ctx)
+        checks.append(
+            _check(
+                "规格图案（temu.listed.sizes）",
+                ready,
+                f"新动销后出 3:4 / 4:5 / 5:6，卡片最多等 {size_packs.wait_minutes(ctx)} 分钟"
+                if ready
+                else "要开 OSS 和「已上架的款」（temu.listed.enabled）：不然包签不出链接、表里没有地方放",
+                level="warn",
+            )
+        )
+        checks.append(_size_engine_check(ctx))
+        checks.append(_size_bleed_check(ctx))
+        checks += _size_reconcile_checks(ctx)
+    return checks
+
+
+def _size_engine_check(ctx: Ctx) -> dict[str, Any]:
+    """规格图怎么改比例（temu.listed.sizes.engine）：叠线逐档裁切要能连上 mooya（交套图那个客户端的令牌）。"""
+    from . import mooya, size_packs  # 依赖表格模块，放到用时再导入
+
+    name = "规格图做法（temu.listed.sizes.engine）"
+    try:
+        used = size_packs.engine(ctx)
+    except StageError as exc:
+        return _check(name, False, str(exc), level="error")
+    if used != size_packs.ENGINE_LINES:
+        return _check(
+            name, True, "P17：整款判一次拉伸还是裁切，三张同一种做法", level="warn"
+        )
+    try:
+        mooya.Client(ctx, client=mooya.submit_client(ctx)).close()
+    except mooya.MooyaError as exc:
+        return _check(name, False, f"叠线逐档裁切要连 mooya：{exc}", level="error")
+    return _check(
+        name,
+        True,
+        f"叠线逐档裁切（mooya /crop-line-fit，客户端 {mooya.submit_client(ctx)}，三张都拉到精确比例；"
+        f"等判档最多 {size_packs.fit_timeout(ctx):g} 秒）",
+        level="warn",
+    )
+
+
+def _size_bleed_check(ctx: Ctx) -> dict[str, Any]:
+    """规格图 / 定制成图的设计出血（temu.listed.sizes.bleed_cm）：写错报错，0 = 不加。"""
+    from . import bleed  # 和规格图一起，放到用时再导入
+
+    name = "设计出血（temu.listed.sizes.bleed_cm）"
+    try:
+        value = bleed.cm(ctx)
+    except StageError as exc:
+        return _check(name, False, str(exc), level="error")
+    if not value:
+        return _check(name, True, "不加出血：规格图三张（3:4 / 4:5 / 5:6），定制成图按订单比例", level="warn")
+    return _check(
+        name,
+        True,
+        f"四边各加 {value:g} cm（边框沿法线拉开）；规格图四张 30x40 / 40x50 / 50x60 / 60x80，定制成图同样加",
+        level="warn",
+    )
+
+
+def _size_reconcile_checks(ctx: Ctx) -> list[dict[str, Any]]:
+    """规格图对账（temu.listed.sizes.since）：配了才有这一行；有首单却没有可用规格图的款列几个出来。"""
+    from . import size_packs  # 依赖表格模块，放到用时再导入
+
+    name = "规格图对账（temu.listed.sizes.since）"
+    try:
+        since = size_packs.reconcile_since(ctx)
+    except StageError as exc:
+        return [_check(name, False, str(exc))]
+    if since is None:
+        return []
+    lacking = size_packs.missing(ctx)
+    detail = (
+        f"首单在 {since.isoformat(timespec='seconds')} 之后的款都有规格图（或在做）"
+        if not lacking
+        else f"{len(lacking)} 款有首单却没有可用规格图：{'、'.join(lacking[:8])}"
+        "（巡检每 10 分钟补；podctl temu listed sizes --reconcile --dry-run 看会补哪些）"
+    )
+    return [_check(name, not lacking, detail, level="warn")]
 
 
 def _temu_checks(ctx: Ctx, *, probe: bool = False) -> list[dict[str, Any]]:
@@ -244,7 +443,10 @@ def _temu_checks(ctx: Ctx, *, probe: bool = False) -> list[dict[str, Any]]:
             f"缺：{'、'.join(no_brand)}（样板克隆带不进品牌，不配就上成没有品牌的商品；"
             "编号是妙手店铺模式详情里的 brandId，在妙手选好品牌、保存后读回来）"
             if no_brand
-            else "、".join(f"{s['column']}：{s['brand'] or '品牌'} {s['brand_id']}" for s in info["stores"]),
+            else "、".join(
+                f"{s['column']}：{s['brand'] or '品牌'} {s['brand_id']}"
+                for s in info["stores"]
+            ),
             level="warn",
         )
     )
@@ -262,7 +464,9 @@ def _temu_checks(ctx: Ctx, *, probe: bool = False) -> list[dict[str, Any]]:
     auto = sorted(temu.auto_stores(ctx))
     if ctx.setting("temu.auto.enabled", False):
         columns = {s.key: s.column for s in stores.all_stores(ctx)}
-        unknown = sorted({str(k) for k in ctx.setting("temu.auto.stores") or []} - set(columns))
+        unknown = sorted(
+            {str(k) for k in ctx.setting("temu.auto.stores") or []} - set(columns)
+        )
         no_brand_auto = [columns[k] for k in auto if not stores.get(ctx, k).brand_id]
         checks.append(
             _check(
@@ -275,18 +479,37 @@ def _temu_checks(ctx: Ctx, *, probe: bool = False) -> list[dict[str, Any]]:
                         f"程序确认上架 {'开' if ctx.setting('temu.auto.confirm', True) else '关'}，"
                         f"自动发布 {'开' if ctx.setting('temu.auto.publish', True) else '关'}"
                     ]
-                    + ([f"temu.auto.stores 里不认识：{'、'.join(unknown)}"] if unknown else [])
-                    + ([f"没配品牌的店全自动不发布：{'、'.join(no_brand_auto)}"] if no_brand_auto else [])
+                    + (
+                        [f"temu.auto.stores 里不认识：{'、'.join(unknown)}"]
+                        if unknown
+                        else []
+                    )
+                    + (
+                        [f"没配品牌的店全自动不发布：{'、'.join(no_brand_auto)}"]
+                        if no_brand_auto
+                        else []
+                    )
                 ),
                 level="error" if no_brand_auto else "warn",
             )
         )
     else:
-        checks.append(_check("全自动上架（temu.auto）", True, "关着：勾店铺后照旧要人点按钮、勾「确认上架」"))
-    from . import mooya_listing, temu_open  # Temu 官方接口 / mooya 上架都依赖上架模块，放到用时再导入
+        checks.append(
+            _check(
+                "全自动上架（temu.auto）",
+                True,
+                "关着：勾店铺后照旧要人点按钮、勾「确认上架」",
+            )
+        )
+    from . import (
+        mooya_listing,
+        temu_open,
+    )  # Temu 官方接口 / mooya 上架都依赖上架模块，放到用时再导入
 
     checks += temu_open.doctor_checks(ctx)
-    checks += mooya_listing.doctor_checks(ctx) if probe or mooya_listing.enabled(ctx) else []
+    checks += (
+        mooya_listing.doctor_checks(ctx) if probe or mooya_listing.enabled(ctx) else []
+    )
     checks.append(
         _check(
             "上架要开 OSS 和上架状态（storage.backend: oss、listing.enabled）",
@@ -400,9 +623,13 @@ def _temu_checks(ctx: Ctx, *, probe: bool = False) -> list[dict[str, Any]]:
                 "「已上架的款」读 mooya 底账（temu.listed.source: mooya）",
                 bool(listed.get("pulled_at")) and not listed.get("not_pushed"),
                 (
-                    [f"拉底账的客户端：{'、'.join(listed_table.ledger_clients(ctx))}；上次拉 {listed.get('pulled_at') or '还没拉过'}"]
+                    [
+                        f"拉底账的客户端：{'、'.join(listed_table.ledger_clients(ctx))}；上次拉 {listed.get('pulled_at') or '还没拉过'}"
+                    ]
                     + (
-                        [f"本机上的、还没推给 mooya：{'、'.join(listed['not_pushed'][:10])}"]
+                        [
+                            f"本机上的、还没推给 mooya：{'、'.join(listed['not_pushed'][:10])}"
+                        ]
                         if listed.get("not_pushed")
                         else []
                     )
@@ -414,19 +641,32 @@ def _temu_checks(ctx: Ctx, *, probe: bool = False) -> list[dict[str, Any]]:
     if crafted:
         tpl = crafted.get("template") or {}
         if crafted["ready"]:
-            how: str | list[str] = f"{len(crafted['books'])} 本周表格、{crafted['days']} 天"
+            how: str | list[str] = (
+                f"{len(crafted['books'])} 本周表格、{crafted['days']} 天"
+            )
         elif tpl.get("ready"):
-            how = [f"模板 {tpl.get('url')}：先在「看图」里设好封面效果，再 podctl temu listed crafted lock（锁上之前精作款的行不写）"]
+            how = [
+                f"模板 {tpl.get('url')}：先在「看图」里设好封面效果，再 podctl temu listed crafted lock（锁上之前精作款的行不写）"
+            ]
         else:
-            how = [tpl.get("error") or "还没建模板：podctl temu listed crafted template"]
+            how = [
+                tpl.get("error") or "还没建模板：podctl temu listed crafted template"
+            ]
         checks.append(
-            _check("精作款周表格（temu.listed.crafted）模板建好、锁上了", bool(crafted["ready"]), how, level="warn")
+            _check(
+                "精作款周表格（temu.listed.crafted）模板建好、锁上了",
+                bool(crafted["ready"]),
+                how,
+                level="warn",
+            )
         )
         checks.append(
             _check(
                 "精作款都从「已上架的款」迁过去了",
                 not crafted["not_migrated"],
-                [f"还有 {crafted['not_migrated']} 条在「已上架的款」里：podctl temu listed crafted migrate --dry-run 看过再迁"]
+                [
+                    f"还有 {crafted['not_migrated']} 条在「已上架的款」里：podctl temu listed crafted migrate --dry-run 看过再迁"
+                ]
                 if crafted["not_migrated"]
                 else f"{crafted['rows']} 条，已写进精作款 {crafted['written']} 条",
                 level="warn",
@@ -513,7 +753,16 @@ def _shelf_checks(ctx: Ctx, table: dict[str, Any]) -> list[dict[str, Any]]:
         )
     checks.extend(_template_checks(ctx))
     checks.extend(_weekly_checks(ctx))
+    checks.extend(_dashboard_checks(ctx))
     return checks
+
+
+def _dashboard_checks(ctx: Ctx) -> list[dict[str, Any]]:
+    """每日仪表盘（dashboard.enabled）：选款表和知识库配好、今天刷过、没有报错（缺仪表盘权限照实说）、旧看板表迁完、
+    任务都有上传人。"""
+    from . import dashboard  # 看板依赖表格模块，放到用时再导入
+
+    return dashboard.doctor_checks(ctx)
 
 
 def _weekly_checks(ctx: Ctx) -> list[dict[str, Any]]:
@@ -527,8 +776,9 @@ def _weekly_checks(ctx: Ctx) -> list[dict[str, Any]]:
     locked = bool(tpl.get("ready") and tpl.get("locked_at"))
     if locked:
         detail = (
-            f"模板表格：{tpl['url']}（编辑者只读；画册的封面效果在它里面设：候选表模板的「全部画册」「已选中」「待选」、"
-            "另两张模板的「看图」，以后的周表格照它）"
+            f"模板表格：{tpl['url']}（封面只在这本改：候选表模板的「全部画册」「已选中」「待选」「N店已选」、"
+            "另两张模板的「看图」。周表格「模板」文件夹是程序副本，编辑者只读；"
+            "根目录的改动从下一本周表格生效）"
         )
     elif tpl.get("ready"):
         detail = (
@@ -545,10 +795,27 @@ def _weekly_checks(ctx: Ctx) -> list[dict[str, Any]]:
         f"{b['book_id']} 事件订阅：{(b.get('events') or {}).get('error')}"
         for b in state["books"]
         if (b.get("events") or {}).get("error")
+    ] + [
+        f"{b['book_id']} 模板副本还没锁上：{b.get('templates_lock_error')}"
+        for b in state["books"]
+        if b.get("templates_lock_error")
+    ] + [
+        f"{b['book_id']} 编辑权限：{b.get('editor_grant_error')}"
+        for b in state["books"]
+        if b.get("editor_grant_error")
+    ] + [
+        f"{b['book_id']} 可编辑协作者：{b.get('share_edit_error')}"
+        for b in state["books"]
+        if b.get("share_edit_error")
     ]
     current = books.current_book(ctx) or {}
     return [
-        _check("每周选款表的模板表格建好并锁上了（table.weekly）", locked, detail, level="warn"),
+        _check(
+            "每周选款表的模板表格建好并锁上了（table.weekly）",
+            locked,
+            detail,
+            level="warn",
+        ),
         _check(
             "每周选款表各天的文件夹、各本周表格的事件订阅正常",
             not problems,
@@ -557,6 +824,74 @@ def _weekly_checks(ctx: Ctx) -> list[dict[str, Any]]:
             else f"这一周：{current.get('url') or '还没建（这周第一张表要建时再建）'}",
             level="warn",
         ),
+        *_capacity_checks(ctx, state),
+        *_uploader_checks(state),
+    ]
+
+
+def _capacity_checks(ctx: Ctx, state: dict[str, Any]) -> list[dict[str, Any]]:
+    """这一周各本周表格用了多少块和文件夹（单本上限 table.book_limits，剩下的不够新的一天就续一本）；写满时在那本里建了
+    一半放下的文件夹（空的）要人在飞书里删。"""
+    from . import books, feishu  # 每周选款表依赖表格模块，放到用时再导入
+
+    week = books.this_week(ctx)
+    have = [
+        b for b in books.parts(ctx, week) if b.get("app_token") and b.get("templates")
+    ]
+    if not have:
+        return []
+    limit = books.limits(ctx)
+    name = "这一周的周表格用量（单本块数 / 文件夹上限，快满了新的一天自动续一本）"
+    try:
+        with feishu.Client(ctx) as api:
+            used = [(info, books.usage(api, info["app_token"])) for info in have]
+    except Exception as exc:  # noqa: BLE001
+        return [_check(name, False, f"块接口读不到用量：{exc}", level="warn")]
+    detail = "；".join(
+        f"{info['book_id']}{'（已满）' if books.is_full(info) else ''}："
+        f"块 {n['blocks']}/{limit['blocks']}、文件夹 {n['folders']}/{limit['folders']}"
+        for info, n in used
+    )
+    # 这一周和上一周的就够了：更早的人早该看到过
+    since = (books.week_monday(week) - dt.timedelta(days=7)).isoformat()
+    left = [
+        f"{d['day']}（{a.get('book_id')}）"
+        for d in state["days"]
+        if d["day"] >= since
+        for a in d.get("abandoned") or []
+    ]
+    if left:
+        detail += f"；写满时留下的空文件夹要人在飞书里删：{'、'.join(left)}"
+    return [_check(name, True, detail)]
+
+
+def _uploader_checks(state: dict[str, Any]) -> list[dict[str, Any]]:
+    """候选表按上传人分文件夹（table.uploader_folders）：认出来的上传人都取到了飞书姓名。"""
+    people = state.get("uploaders") or {}
+    if not people.get("enabled"):
+        return []
+    missing = [p for p in people.get("people") or [] if not p.get("name")]
+    named = [p["name"] for p in people.get("people") or [] if p.get("name")]
+    if missing:
+        detail = "；".join(
+            f"{p['open_id'][-6:]}（{p['seeds']} 个任务）：{p.get('error') or '下一次表格同步时取'}"
+            for p in missing
+        )
+    else:
+        detail = (
+            f"上传人：{'、'.join(named)}"
+            if named
+            else "还没有认出上传人的任务（2026-11-03 起从飞书上传登记的才有）"
+        )
+    if people.get("unknown_seeds"):
+        detail += f"；{people['unknown_seeds']} 个任务认不出是谁传的（会话表 {people.get('store')} 里没找到），候选表放当天文件夹"
+    return [
+        _check(
+            "候选表按上传人分文件夹：上传人的飞书姓名都取到了（table.uploader_folders）",
+            not missing,
+            detail,
+            level="warn",
+        )
     ]
 
 
@@ -573,11 +908,11 @@ def _template_checks(ctx: Ctx) -> list[dict[str, Any]]:
     if problem:
         detail = problem
     elif template.get("ready"):
-        detail = (
-            f"模板：{template.get('url')}（画册「全部画册」「已选中」「待选」的封面效果、卡片样式在它里面设，新表照它）"
-        )
+        detail = f"模板：{template.get('url')}（画册「全部画册」「已选中」「待选」「N店已选」的封面效果、卡片样式在它里面设，新表照它）"
         if template.get("recreated_at"):
-            detail += f"；{template['recreated_at']} 重建过，要在它的三个画册重新设一次封面效果"
+            detail += (
+                f"；{template['recreated_at']} 重建过，要在它的画册里重新设一次封面效果"
+            )
     else:
         detail = "下一次表格同步时建好 / 跟上当前版本"
     return [
@@ -616,14 +951,7 @@ def run(ctx: Ctx, *, probe: bool = False) -> dict[str, Any]:
             level="warn",
         )
     )
-    checks.append(
-        _check(
-            "质检开着（qc.enabled）",
-            qc_enabled(ctx),
-            "质检已暂停：新图不调 P07、不自动修复，标「未经质检」直接进选款；要恢复就把 qc.enabled 改回 true",
-            level="warn",
-        )
-    )
+    checks.append(_qc_check(ctx))
     checks.append(
         _check(
             "参考图接入确认开着（intake.review）",
@@ -662,7 +990,15 @@ def run(ctx: Ctx, *, probe: bool = False) -> dict[str, Any]:
                 level="warn",
             )
         )
+    if ctx.setting("pattern_extract.enabled", True):
+        checks.append(_pattern_skip_check(ctx))
     checks.extend(digest.doctor_checks(ctx))
+    checks.extend(orders_watch.doctor_checks(ctx))
+    checks.extend(memguard.doctor_checks(ctx))
+    checks.extend(analyze_queue.doctor_checks(ctx))
+    checks.extend(auto_retry.doctor_checks(ctx))
+    checks.extend(dna_backfill.doctor_checks(ctx))
+    checks.extend(_pattern_checks(ctx))
     checks.extend(_temu_checks(ctx, probe=probe))
 
     for pid in ["G00", *STAGES, "P00", "P09", "P10"]:
@@ -752,6 +1088,10 @@ def run(ctx: Ctx, *, probe: bool = False) -> dict[str, Any]:
         checks.append(_check(plan_name, False, str(exc)))
     checks.extend(_unit_checks(ctx))
     checks.extend(_swap_checks(ctx))
+    checks.extend(_richness_checks(ctx))
+    checks.extend(_coverage_checks(ctx))
+    checks.extend(_coherence_checks(ctx))
+    checks.extend(_locks_checks(ctx))
     try:
         fanout = fanout_slots(ctx, list(dict.fromkeys(modes + small_modes)))
         checks.append(
@@ -762,6 +1102,23 @@ def run(ctx: Ctx, *, probe: bool = False) -> dict[str, Any]:
     except cfgmod.ConfigError as exc:
         fanout = []
         checks.append(_check("生图 fanout 至少启用一个模型", False, str(exc)))
+    if fanout:
+        # fanout 条目可以只出一种出图方式；用到的每种都要有模型，不然那种方向一张图都出不了。
+        # DNA 两条链路分别是文生图 / 图生图，所以两种都算用到
+        used = list(dict.fromkeys(modes + small_modes + ["t2i", "i2i"]))
+        bare = [m for m in used if not fanout_slots(ctx, [m])]
+        checks.append(
+            _check(
+                "每种出图方式都有生图模型（image_generation.fanout 的 modes）",
+                not bare,
+                "缺 " + "、".join(MODE_LABELS[m] for m in bare)
+                if bare
+                else "；".join(
+                    f"{MODE_LABELS[m]}：{'、'.join(model for _, model, _ in fanout_slots(ctx, [m]))}"
+                    for m in used
+                ),
+            )
+        )
     if directions.auto_confirm_enabled(ctx):
         checks.append(
             _check(
@@ -769,7 +1126,12 @@ def run(ctx: Ctx, *, probe: bool = False) -> dict[str, Any]:
                 False,
                 "方向自动确认开着：每轮策划出的方向全部确认、直接出图（系列一并认可）"
                 + _round_images_text(ctx, modes, small_modes)
-                + "；预算关着时只受待审积压上限约束，要恢复人工挑选就改回 false",
+                + (
+                    "；待选不设上限，积压不再停出图"
+                    if review_backlog_limit(ctx) is None
+                    else "；预算关着时只受待审积压上限约束"
+                )
+                + "，要恢复人工挑选就改回 false",
                 level="warn",
             )
         )
@@ -1054,6 +1416,193 @@ def _swap_checks(ctx: Ctx) -> list[dict[str, Any]]:
     return checks
 
 
+def _level_part(level: str, s: dict[str, Any]) -> str:
+    """「主体少：小变化 8 · 大变化 33（单字段大改 18）· 二次大变化 21（每个底图 3 次）」。"""
+    derived = s["derived"]
+    text = (
+        f"{fields.RICHNESS_LABELS[level]}：小变化 {s['small_count']} · 大变化 {s['big_count']}"
+        f"（单字段大改 {s['big_single_count']}）"
+    )
+    if derived["enabled"]:
+        text += f" · 二次大变化 {derived['count']}（每个底图 {derived['per_parent']} 次）"
+    return text
+
+
+def _richness_checks(ctx: Ctx) -> list[dict[str, Any]]:
+    """画面丰富度分档（plan.richness / plan.by_richness）、增删元素（plan.elements）、配色基调清单（plan.palette）、
+    小变化的加 / 删分组（plan.small_quota）与四类权重（plan.focus_weights）：各档合并后的数量与配额都要合法。"""
+    name = (
+        "画面丰富度、增删元素、配色基调与权重"
+        "（plan.richness / by_richness / elements / palette / small_quota / focus_weights）"
+    )
+    try:
+        sparse_max, rich_min = subjects.richness_thresholds(ctx)
+        levels = {level: planmod.level_settings(ctx, level) for level in fields.RICHNESS_LEVELS}
+    except cfgmod.ConfigError as exc:
+        return [_check(name, False, str(exc))]
+    parts = []
+    if subjects.richness_enabled(ctx):
+        parts.append(
+            f"按画面丰富度分档：可见单元不超过 {sparse_max} 个算主体少、不少于 {rich_min} 个算丰富"
+        )
+        parts += [
+            _level_part(level, s)
+            for level, s in levels.items()
+            if level == fields.NORMAL or s["overridden"]
+        ]
+    else:
+        parts.append("不按画面丰富度分档（每张图都按适中）")
+    if planmod.elements_enabled(ctx):
+        parts.append(
+            "增删元素开着：加元素 / 加背景给主体少与适中的图，删元素只给丰富的图"
+            + ("" if subjects.richness_enabled(ctx) else "（分档关着，删元素不会出现）")
+        )
+    else:
+        parts.append("增删元素关着")
+    parts.append(
+        "整体配色也进单字段大改，改配色的处按配色基调清单各分一种不重复的"
+        if planmod.palette_enabled(ctx)
+        else "配色基调清单关着（整体配色只进小变化与三处组合）"
+    )
+    weights = levels[fields.NORMAL]["focus_weights"]
+    if weights:
+        parts.append(
+            "随机挑选加权："
+            + "、".join(f"{planmod.QUOTA_LABELS[k]} ×{v:g}" for k, v in weights.items())
+        )
+    small = levels[fields.NORMAL]["small"]
+    extra = {k: v for k, v in small.items() if k != "swap"}
+    if extra:
+        parts.append(
+            "小变化另分："
+            + "、".join(f"{planmod.SMALL_QUOTA_LABELS[k]} {v:.0%}" for k, v in extra.items())
+        )
+    return [_check(name, True, "；".join(parts))]
+
+
+def _qc_check(ctx: Ctx) -> dict[str, Any]:
+    """质检（qc.enabled / qc.sample / qc.observe_only）：关着 warn；开着写清抽样与只记不修的模式。"""
+    name = "质检（qc.enabled / sample / observe_only）"
+    if not qc_enabled(ctx):
+        return _check(
+            name,
+            False,
+            "质检已暂停：新图不调 P07、不自动修复，标「未经质检」直接进选款；要恢复就把 qc.enabled 改回 true",
+            level="warn",
+        )
+    try:
+        rates = qc_sample_rates(ctx)
+    except cfgmod.ConfigError as exc:
+        return _check(name, False, str(exc))
+    parts = []
+    if rates is None:
+        parts.append("全部出图都质检")
+    else:
+        drawn = "、".join(
+            f"{planmod.KIND_LABELS.get(k, k)} {v:.0%}" for k, v in rates.items() if v > 0
+        )
+        parts.append(f"抽样质检：{drawn or '一类都不抽'}；没列的类型标「未经质检」进选款")
+    parts.append(
+        "只记不修：判了修复 / 淘汰的照常进选款，选款卡标「质检抽检」"
+        if qc_observe_only(ctx)
+        else "判了修复的自动修复、淘汰的淘汰"
+    )
+    return _check(name, True, "；".join(parts))
+
+
+def _coverage_checks(ctx: Ctx) -> list[dict[str, Any]]:
+    """覆盖改动（plan.coverage）与 P05 附图（plan.p05_image）：配置合法；关着时提示小变化只改锚点。"""
+    name = "覆盖改动与 P05 附图（plan.coverage / plan.p05_image）"
+    try:
+        settings = planmod.coverage_settings(ctx)
+    except cfgmod.ConfigError as exc:
+        return [_check(name, False, str(exc))]
+    parts = []
+    if settings:
+        kinds = " / ".join(planmod.KIND_LABELS[k] for k in settings["kinds"])
+        grades = " / ".join(SALIENCE_SHORT.get(s, s) for s in settings["salience"])
+        parts.append(
+            f"{kinds}带覆盖改动：其余{grades}档单元各改至少一处，"
+            f"至少改到 {settings['min_ratio']:.0%}，带 coverage 的槽位每次 P05 写 {settings['per_call']} 个"
+        )
+    else:
+        parts.append("覆盖改动关着：小变化只改两处锚点、三处组合只改三处")
+    parts.append(
+        "P05 看图策划（附参考图 / 底图）"
+        if planmod.p05_image_enabled(ctx)
+        else "P05 不附图，只按画面档案写"
+    )
+    return [_check(name, True, "；".join(parts))]
+
+
+# 画面档案还没标主题绑定的参考图最多列几张
+_UNTAGGED_SHOWN = 6
+
+
+def _coherence_checks(ctx: Ctx) -> list[dict[str, Any]]:
+    """裂变合理性（2026-11-19）：主题叙事槽位的主题绑定、出图前的合理性复核（P18，plan.coherence_review）与
+    二次大变化底图检查（P19，plan.derived.base_check）。配置写错报 error；复核关着 warn（只靠 P05 自查）。"""
+    name = (
+        "裂变合理性核对（主题绑定 / plan.coherence_review / plan.derived.base_check）"
+    )
+    try:
+        review = planmod.coherence_settings(ctx)
+    except cfgmod.ConfigError as exc:
+        return [_check(name, False, str(exc))]
+    parts = [
+        "主题叙事槽位按画面档案的 theme_tie 带 theme_bound，theme_fit 没写全的方向退回重写一次、仍不全丢弃"
+    ]
+    if review:
+        kinds = " / ".join(planmod.KIND_LABELS[k] for k in review["kinds"])
+        parts.append(f"出图前合理性复核（P18，{llm.stage_model(ctx, 'P18')}）：{kinds}")
+    else:
+        parts.append("出图前合理性复核（P18）关着：只靠 P05 自查")
+    parts.append(
+        "二次大变化底图先过合理性检查（P19）"
+        if planmod.base_check_enabled(ctx)
+        else "二次大变化底图不做合理性检查（P19 关着）"
+    )
+    untagged = subjects.missing_theme_tags(ctx)
+    if untagged:
+        shown = "、".join(untagged[:_UNTAGGED_SHOWN])
+        more = f" 等 {len(untagged)} 张" if len(untagged) > _UNTAGGED_SHOWN else ""
+        parts.append(
+            f"画面档案还没标主题绑定（11-19 前写的）：{shown}{more}——主题大改靠复核兜底，"
+            "要补用 podctl seed describe <S> --force"
+        )
+    return [_check(name, review is not None, "；".join(parts), level="warn")]
+
+
+def _locks_checks(ctx: Ctx) -> list[dict[str, Any]]:
+    """节日锁与中文字（2026-11-25，plan.fission_locks）：S02H（P20）识别的节日与中文字怎么约束裂变、识别过几份拆解。
+    配置写错报 error；两项都关着 warn。"""
+    name = "裂变节日锁与中文字（plan.fission_locks / S02H）"
+    try:
+        on = locksmod.settings(ctx)
+    except cfgmod.ConfigError as exc:
+        return [_check(name, False, str(exc))]
+    parts = [
+        "节日图每个方向都守住同一个节日（主题 / 叙事 / 季节只在节日里换）"
+        if on[locksmod.HOLIDAY]
+        else "节日锁关着：节日图的主题大改可以换成别的节日",
+        "印花里的中文字每个方向都换成英文、出图指令不许有汉字、DNA 带 english_text_only"
+        if on[locksmod.CHINESE]
+        else "中文字关着：小变化照输入图保留原文字",
+    ]
+    if any(on.values()):
+        row = ctx.db.q1(
+            "SELECT COUNT(*) AS n, SUM(CASE WHEN holiday_json IS NOT NULL THEN 1 ELSE 0 END) AS holidays,"
+            " SUM(CASE WHEN chinese_json <> '[]' THEN 1 ELSE 0 END) AS chinese,"
+            " SUM(CASE WHEN source = 'manual' THEN 1 ELSE 0 END) AS manual FROM fission_locks"
+        )
+        parts.append(
+            f"识别模型 {llm.stage_model(ctx, locksmod.LOCKS_PROMPT)}；已识别 {row['n'] or 0} 份拆解"
+            f"（节日图 {row['holidays'] or 0}、有中文字 {row['chinese'] or 0}、人改过 {row['manual'] or 0}），"
+            "没识别过的图在下一次策划前补"
+        )
+    return [_check(name, any(on.values()), "；".join(parts), level="warn")]
+
+
 # 出图 worker 连接数估算里，工位和生图名额之外的连接：主线程、心跳、批次反馈、巡检、表格 / OSS / 套图同步
 _WORKER_EXTRA_CONNECTIONS = 6
 
@@ -1081,12 +1630,18 @@ def _worker_checks(ctx: Ctx) -> list[dict[str, Any]]:
             f"LLM 名额 {values['batch.llm_concurrency']}",
         )
     ]
-    order = ctx.setting("batch.queue_order", "fair")
+    order = str(ctx.setting("batch.queue_order", fair_order.ORDER) or "")
+    used = order if order in state.QUEUE_ORDERS else fair_order.ORDER
     checks.append(
         _check(
             "领取顺序（batch.queue_order）",
             order in state.QUEUE_ORDERS,
-            f"{order}：fair = 修改优先、按任务轮流；fifo = 先来先到（写错了按 fair）",
+            f"{used}：{_ORDER_TEXT[used]}"
+            + (
+                ""
+                if order in state.QUEUE_ORDERS
+                else f"（写的是 {order!r}，按 day_person）"
+            ),
             level="warn",
         )
     )

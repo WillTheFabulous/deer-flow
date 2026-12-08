@@ -23,6 +23,7 @@ from podflow import (
     table_registry,
     week_migration,
 )
+from podflow.stages.seed import set_seed_name
 from podflow.util import loads
 from test_candidate_control import _action_id, _runs, _tick
 from test_candidates import _age_selection
@@ -55,6 +56,10 @@ def _weekly(home, seed_image, *, when: str = TUESDAY, weekly: bool = True, **set
 def _cli(capsys, *argv: str) -> tuple[int, dict]:
     code = cli.main(list(argv))
     return code, json.loads(capsys.readouterr().out)
+
+
+def _editor_rules(fake, app: str) -> dict:
+    return next(role["table_rule_map"] for role in fake.bitable_roles[app] if role["role_type"] == "editor")
 
 
 def _tables(fake, app: str) -> dict[str, str]:
@@ -244,8 +249,11 @@ def test_new_task_goes_into_its_upload_day(home, fake, seed_image, monkeypatch) 
     assert fake.wiki_titles[book["node_token"]] == "POD 选款表 W44（10.26–11.01）"
     assert waits[:2] == [2, 3] and fake.bitable_copying[book["app_token"]] == 0
     app = book["app_token"]
-    # 复制件带过来的高级权限关掉（周表格要人能改），三张模板表挪进「模板」文件夹，订阅了记录变更事件
-    assert fake.bitable_advanced[app] is False
+    # 高级权限留着：编辑者对三张模板表只读，当天的「选中的款」可编辑；模板表挪进「模板」文件夹
+    assert fake.bitable_advanced[app] is True and book.get("templates_locked_at")
+    week_rules = _editor_rules(fake, app)
+    for name in books.TEMPLATE_NAMES.values():
+        assert week_rules[name] == books.READ_ONLY_RULE
     folders = _folders(fake, app)
     assert folders[book["template_folder_id"]]["name"] == books.TEMPLATE_FOLDER
     for meta in book["templates"].values():
@@ -258,6 +266,7 @@ def test_new_task_goes_into_its_upload_day(home, fake, seed_image, monkeypatch) 
     archive = folders[day["archive_folder_id"]]
     assert archive["name"] == "10-27 已归档" and archive["parent_id"] == day["folder_id"]
     assert fake.bitable_tables[day["table_id"]]["name"] == "10-27 选中的款"
+    assert week_rules[day["table_name"]] == books.EDIT_RULE
     assert fake.bitable_parents[day["table_id"]] == day["folder_id"]
     assert table_registry.lookup(day["table_id"]) == app
     record = ctx.db.scalar(
@@ -277,6 +286,7 @@ def test_new_task_goes_into_its_upload_day(home, fake, seed_image, monkeypatch) 
     assert fake.bitable_parents[table["table_id"]] == day["folder_id"]
     assert table["url"].startswith(book["url"])
     assert _gallery(fake, table["table_id"])["cover_fit"] == "fit"
+    assert week_rules[copied["name"]] == books.EDIT_RULE
     rows = [
         r["record_id"]
         for r in ctx.db.q(
@@ -288,12 +298,17 @@ def test_new_task_goes_into_its_upload_day(home, fake, seed_image, monkeypatch) 
     assert candidates.view_ids(ctx, table["table_id"]) == book["templates"]["candidate"]["views"]
     assert set(book["templates"]["candidate"]["views"]) == {"all", "all_gallery", "picked", "pending"}
     assert candidates._views_pending(ctx) == []
-    # 三个画册的筛选模板里就是对的（全部画册 / 已选中 / 待选），封面效果跟着走
+    # 三个画册的筛选模板里就是对的（全部画册 / 已选中 / 待选：待选或原图案行），封面效果跟着走
     named = _named_views(fake, table["table_id"])
     assert list(named) == ["全部", "全部画册", "已选中", "待选"]
-    for view, count in (("全部画册", len(candidates.ALL_GALLERY_OPTIONS)), ("已选中", 1), ("待选", 1)):
+    for view, count in (("全部画册", len(candidates.ALL_GALLERY_OPTIONS)), ("待选", 2)):
         assert [c["operator"] for c in named[view]["property"]["filter_info"]["conditions"]] == ["is"] * count
         assert named[view]["cover_fit"] == "fit"
+    # 「已选中」按公式列「算已选」筛（视图版本 9，v3 筛选）；复制件里公式引用的是这张表自己
+    assert named["已选中"]["filter_v3"] == {"logic": "and", "conditions": [[candidates.PICK_FIELD, "==", "是"]]}
+    assert named["已选中"]["cover_fit"] == "fit"
+    pick = next(f for f in fake.bitable_tables[table["table_id"]]["fields"] if f["field_name"] == candidates.PICK_FIELD)
+    assert f"$table[{table['table_id']}]" in pick["property"]["formula_expression"]
     # 工作台的「选款表」：这一周的周表格，今天的文件夹建好了就打开今天的「选中的款」
     monkeypatch.setattr(books, "utcnow", lambda: dt.datetime(2026, 10, 27, 5, tzinfo=dt.timezone.utc))
     monkeypatch.setattr(feishu_table, "now_iso", lambda: "2026-10-27T05:00:00+00:00")
@@ -313,6 +328,48 @@ def test_new_task_goes_into_its_upload_day(home, fake, seed_image, monkeypatch) 
     assert status["days"] == [
         {"day": "2026-10-27", "book_id": "2026-W44", "table_id": day["table_id"], "error": None}
     ]
+
+
+def test_old_week_book_relocks_and_rename_keeps_edit(home, fake, seed_image) -> None:
+    """上线前的周表格高级权限是关的：下一次同步重新打开，模板表只读，其余表可编辑。候选表改名后新表名也可编辑。"""
+    ctx, _ = _weekly(home, seed_image)
+    _template_with_fit(ctx, fake)
+    feishu_table.sync(ctx)
+    candidates.sync(ctx)
+    book = books.book(ctx, "2026-W44")
+    app = book["app_token"]
+    table = candidates.table_info(ctx, "S01")
+    previous = fake.bitable_tables[table["table_id"]]["name"]
+    editor = next(role for role in fake.bitable_roles[app] if role["role_type"] == "editor")
+    # 装成 11-04 之前：复制件的高级权限关掉了，编辑者规则里只剩三张模板表
+    editor["table_rule_map"] = {name: dict(books.READ_ONLY_RULE) for name in books.TEMPLATE_NAMES.values()}
+    fake.bitable_advanced[app] = False
+    book.pop("templates_locked_at", None)
+    books.save_book(ctx, book)
+    # 补可编辑失败时把高级权限关回去，不让编辑者只剩三张只读模板表
+    fake.bitable_fail.add(("PUT", "/roles/"))
+    feishu_table.sync(ctx)
+    assert fake.bitable_advanced[app] is False
+    assert books.book(ctx, "2026-W44").get("templates_lock_error")
+    fake.bitable_fail.clear()
+    book = books.book(ctx, "2026-W44")
+    book.pop("templates_lock_failed_at", None)
+    books.save_book(ctx, book)
+
+    feishu_table.sync(ctx)
+    assert fake.bitable_advanced[app] is True
+    rules = _editor_rules(fake, app)
+    for name in books.TEMPLATE_NAMES.values():
+        assert rules[name] == books.READ_ONLY_RULE
+    assert rules[previous] == books.EDIT_RULE
+    day = books.day_info(ctx, "2026-10-27")
+    assert rules[day["table_name"]] == books.EDIT_RULE
+
+    set_seed_name(ctx, "S01", "森林伙伴")
+    out = candidates.sync(ctx)
+    new_name = fake.bitable_tables[table["table_id"]]["name"]
+    assert out["renamed"] == 1 and new_name != previous and "森林伙伴" in new_name
+    assert rules[new_name] == books.EDIT_RULE
 
 
 def test_old_tasks_stay_in_the_old_book(home, fake, seed_image) -> None:
@@ -670,3 +727,33 @@ def test_drop_scene_images_column_everywhere(home, fake, seed_image, capsys) -> 
     code, again = _cli(capsys, "maintenance", "drop-scene-images", "--by", BY)
     assert code == 0 and again["dropped"] == []
     assert [t["has_column"] for t in again["tables"]] == [False, False, False, False]
+
+
+def test_new_week_book_grants_share_edit(home, fake, seed_image) -> None:
+    """公开知识库加不了成员：配置里的人在新周表格复制后加成可编辑；飞书说已经是协作者也算加上。"""
+    open_id = "ou_0123456789abcdef0123456789abcdef"
+    ctx, _picked = _weekly(home, seed_image, **{"table.share_edit": [f"feishu:{open_id}"]})
+    feishu_table.sync(ctx)
+    book = books.book(ctx, "2026-W44")
+    assert book["share_edit"] == [open_id]
+    assert "share_edit_error" not in book
+    assert [m for m in fake.bitable_members if m["member_id"] == open_id] == [
+        {
+            "member_type": "openid",
+            "member_id": open_id,
+            "perm": "edit",
+            "type": "bitable",
+            "need_notification": "false",
+        }
+    ]
+    book.pop("share_edit")
+    books.save_book(ctx, book)
+    fake.member_exists = open_id
+    before = len(fake.bitable_members)
+    with feishu.Client(ctx) as api:
+        result = books.grant_share_edit(ctx, api, books.book(ctx, "2026-W44"))
+    assert result["error"] is None
+    assert books.book(ctx, "2026-W44")["share_edit"] == [open_id]
+    assert "share_edit_error" not in books.book(ctx, "2026-W44")
+    assert len(fake.bitable_members) == before
+    assert not books.share_edit_pending(books.book(ctx, "2026-W44"), books.share_edit_ids(ctx))

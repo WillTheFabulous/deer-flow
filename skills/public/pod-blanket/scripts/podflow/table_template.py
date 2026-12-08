@@ -1,9 +1,9 @@
-"""候选表模板：新候选表从一张模板表复制结构，只能在飞书界面里设的视图设置（画册「全部画册」「已选中」「待选」卡片的
-封面效果「适应」、卡片样式）跟着走——开放接口改不了这些（卡片接口只认 cover_field）。
+"""候选表模板：新候选表从一张模板表复制结构，只能在飞书界面里设的视图设置（画册「全部画册」「已选中」「待选」和每家店的
+「N店已选」卡片的封面效果「适应」、卡片样式）跟着走——开放接口改不了这些（卡片接口只认 cover_field）。
 
 - 模板「候选表模板（勿删）」：照新建候选表的方式建（`candidates.create_fresh` + `prepare_new`：列、店铺列、默认视图：
-  表格「全部」、画册「全部画册」「已选中」「待选」），没有记录，放在「模板」文件夹里。人在它的三个画册里设好封面效果，
-  以后的新表都照它（升级视图版本时已有画册依次改名挪位置、设过的封面效果跟着视图走，最后新建的「待选」要再设一次）。记在 meta
+  表格「全部」、画册「全部画册」「已选中」「待选」「N店已选」），没有记录，放在「模板」文件夹里。人在它的画册里设好封面
+  效果，以后的新表都照它（升级视图版本时已有画册依次改名挪位置、设过的封面效果跟着视图走，新建的画册要再设一次）。记在 meta
   candidates.template：{app_token, table_id, name, views, folder_id, in_folder, fields_version, package, stores,
   views_version, created_at, recreated_at, copies, last_copy_at, unmoved, last_fallback, lost_at, error, failed_at}。
 - 跟上版本：代码给候选表加了列（`candidates.FIELDS_VERSION`）、开了交付包、店铺配置多了店（`candidate_stores`
@@ -313,17 +313,26 @@ def copy(
 
 
 def candidate_boards(ids: dict[str, str]) -> list[tuple[str, str | None]]:
-    """候选表（和候选表模板）要人在飞书里设封面效果的画册：[(视图名, 视图 id)]，最后一个是「待选」。视图版本 6 是
-    「全部画册」「已选中」「待选」，版本 5 没有「全部画册」，再之前是「看图」。"""
+    """候选表（和候选表模板）要人在飞书里设封面效果的画册：[(视图名, 视图 id)]。视图版本 6 是「全部画册」「已选中」
+    「待选」，版本 7 后面再接每家店的「N店已选」；版本 5 没有「全部画册」，再之前是「看图」。"""
     if "picked" not in ids:
         return [(views.GALLERY_VIEW, ids.get("gallery"))]
-    boards = [
+    boards: list[tuple[str, str | None]] = [
         (views.PICKED_VIEW, ids.get("picked")),
         (views.PENDING_VIEW, ids.get("pending")),
     ]
     if "all_gallery" in ids:
         boards.insert(0, (views.ALL_GALLERY_VIEW, ids.get("all_gallery")))
+    boards += [
+        (views.store_board_name(column), view_id)
+        for column, view_id in views.store_boards(ids).items()
+    ]
     return boards
+
+
+def _opening_board(boards: list[tuple[str, str | None]]) -> str | None:
+    """模板链接打开哪个画册：「待选」，没升级的是「看图」。"""
+    return next((v for name, v in boards if name == views.PENDING_VIEW), boards[0][1])
 
 
 def status(ctx: Ctx) -> dict[str, Any]:
@@ -341,7 +350,7 @@ def status(ctx: Ctx) -> dict[str, Any]:
             url=views.link(
                 info.get("url"),
                 table_id=found["table_id"],
-                view_id=boards[-1][1],
+                view_id=_opening_board(boards),
             ),
             created_at=found.get("created_at"),
             copies=int(found.get("copies") or 0),
@@ -381,7 +390,7 @@ def _tables(api: feishu.Client, info: dict[str, Any]) -> dict[str, str]:
 
 def galleries(ctx: Ctx, api: feishu.Client) -> dict[str, Any]:
     """所有画册的直达链接（封面效果只能在飞书里改，改的时候一个个点开）：候选表模板和各任务候选表的「全部画册」「已选中」
-    「待选」（还没升级的少几个，每项带 view），「选中的款」「已上架的款」的「看图」；每周选款表另有模板表格的三张模板表
+    「待选」「N店已选」（还没升级的少几个，每项带 view），「选中的款」「已上架的款」的「看图」；每周选款表另有模板表格的三张模板表
     （周表格都从它复制）、每天的「选中的款」。库里有、飞书里已经没有的候选表列在 missing。"""
     from . import books, listed_table  # 都依赖表格模块，放到用时再导入
 

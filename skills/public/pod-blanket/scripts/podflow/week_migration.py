@@ -28,7 +28,7 @@ from typing import Any
 
 import httpx
 
-from . import books, candidates, feishu, feishu_table, lease, listing, store, table_registry, views
+from . import books, candidates, feishu, feishu_table, label2d, lease, listing, store, table_registry, views
 from .context import Ctx
 from .db import log_event
 from .stages.common import StageError
@@ -40,7 +40,7 @@ _PAGE = 500
 _FAILURES = (feishu.FeishuError, store.StorageError, OSError, httpx.HTTPError, KeyError)
 
 # 候选表里人填的列（「选中」只搬还在待选的行：定了的由同步照选款结论写）
-CANDIDATE_HUMAN = (candidates.REASON_FIELD, candidates.NOTE_FIELD)
+CANDIDATE_HUMAN = (candidates.REASON_FIELD, candidates.NOTE_FIELD, label2d.FIELD)
 # 「选中的款」里人填的列（上架状态三列程序只在建行时写「待上架」，之后归人）
 SELECTED_HUMAN = (
     "备注",
@@ -340,14 +340,15 @@ def _selected_known(ctx: Ctx) -> set[str]:
         + feishu_table.LISTING_FIELDS
         + feishu_table.DOWNLOAD_FIELDS
         + extra
-    }
+    } | {feishu_table.OLD_PATTERN_FIELD}
 
 
 def _candidate_known(ctx: Ctx) -> set[str]:
-    """候选表里程序建的列（不算人加的；改名前的「状态」也算）。"""
+    """候选表里程序建的列（不算人加的；改名前的「状态」、公式列「算已选」也算）。"""
     return {f["field_name"] for f in candidates.table_fields(ctx)} | {
         candidates.PACKAGE_FIELD,
         candidates.OLD_STATE_FIELD,
+        candidates.PICK_FIELD,
     }
 
 

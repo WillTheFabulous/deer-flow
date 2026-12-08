@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import datetime as dt
+
 import pytest
 
 from conftest import reopen, set_config
@@ -21,6 +23,7 @@ from podflow import (
     temu,
     trace,
 )
+from podflow.util import iso, now_iso, utcnow
 from podflow.worker import Worker
 from test_candidates import _age_selection
 from test_pipeline import bootstrap
@@ -208,6 +211,38 @@ def test_grace_window_waits_and_withdrawn_tick_is_dropped(
         (drop,),
     )
     assert withdrawn["to_state"] == "withdrawn"
+
+
+def test_grace_window_records_the_tick_moment(home, fake, seed_image) -> None:
+    """犹豫期满才定为选中，选中时刻记人勾的那一刻（2026-11-10：本地 23:58 勾、00:03 定下来的算前一天）。"""
+    ctx = _candidates(home, fake, seed_image, grace=5)
+    asset_id = _pending_asset(ctx)
+    assert _tick(ctx, fake, _record(ctx, asset_id), COL3)["stores"]["pending"] == [asset_id]
+    ticked = "2026-11-09T15:58:00+00:00"
+    with ctx.db.tx() as conn:
+        conn.execute(
+            "UPDATE store_tick_pending SET first_seen_at = ?, due_at = '2000-01-01T00:00:00Z'",
+            (ticked,),
+        )
+    assert candidate_stores.process_pending(ctx)["selected"] == [asset_id]
+    (row,) = stores.rows(ctx, asset_ids=[asset_id])
+    assert row["chosen_at"] == ticked and row["created_at"] > ticked
+
+
+def test_poll_dates_a_missed_tick_by_the_record_edit_time(home, fake, seed_image) -> None:
+    """事件漏掉、巡检补上的勾：选中时刻按这一行的最后修改时间（不晚于现在），不按巡检那一刻。"""
+    ctx = _candidates(home, fake, seed_image)
+    asset_id = _pending_asset(ctx)
+    record = _record(ctx, asset_id)
+    fake.bitable_records[record][COL3] = True
+    fake.bitable_modifiers[record] = "ou_picker"
+    fake.bitable_modified_at[record] = 1794239880000
+    with ctx.db.tx() as conn:
+        ctx.db.del_meta(conn, candidate_stores.TICKS_META)
+    assert candidate_stores.poll(ctx)["chosen"] == {asset_id: ["s3"]}
+    (row,) = stores.rows(ctx, asset_ids=[asset_id])
+    assert row["chosen_at"] == "2026-11-09T15:58:00+00:00"
+    assert stores.chosen_moment("2999-01-01T00:00:00+00:00") < "2999"
 
 
 def test_grace_window_defaults_to_five_minutes(home, fake) -> None:
@@ -456,6 +491,83 @@ def test_partial_scenes_resubmitted_when_mooya_has_no_actions(
         ctx.db.scalar("SELECT COUNT(*) FROM scene_sets WHERE asset_id = ?", (asset_id,))
         == 2
     )
+
+
+# 线上 11-15 的原话：flare 额度不足（403 包在 500 里）
+QUOTA = (
+    'pattern_pipeline_baseline 生图失败: HTTP 500: {"error":{"message":"litellm.APIConnectionError: 所有调用池均失败(2次尝试):'
+    ' L0:anyaigc25_flare(anyaigc25_flare:image_2_5)=HTTP 403: {\\"error\\":{\\"message\\":\\"user quota is not enough'
+)
+
+
+def _scene_sets(ctx, asset_id: str) -> list[dict]:
+    return [
+        dict(r)
+        for r in ctx.db.q(
+            "SELECT set_id, status, requested_by FROM scene_sets WHERE asset_id = ? ORDER BY created_at, set_id",
+            (asset_id,),
+        )
+    ]
+
+
+def test_failed_scenes_resubmitted_on_the_long_schedule(
+    home, fake, seed_image, monkeypatch
+) -> None:
+    """套图没出成：马上整套重出一次；之后线路类失败（mooya 出图时连接断开、5xx）按 batch.auto_retry 的节奏接着重出，
+    从这一串第一套出完起满 24 小时不再重出；额度不足这类不是线路问题的不再重出，关了 batch.auto_retry 也不再重出。"""
+    ctx = _candidates(home, fake, seed_image)
+    asset_id = _pending_asset(ctx)
+    _tick(ctx, fake, _record(ctx, asset_id), COL3)
+    fake.mooya_no_images = True
+    fake.mooya_error = "pattern_pipeline_baseline 生图失败: Server disconnected without sending a response."
+    fake.mooya_script = ["queued", "running", "failed"]
+    scenes.sync(ctx)
+    sets = _scene_sets(ctx, asset_id)
+    assert [s["status"] for s in sets] == ["failed", "failed"]
+    assert sets[1]["requested_by"] == scenes.HEAL_BY
+    # 马上重出的那套也没出成：15 分钟内不再重出
+    assert scenes.heal_targets(ctx) == []
+
+    def later(minutes: float) -> None:
+        monkeypatch.setattr(
+            scenes, "utcnow", lambda: utcnow() + dt.timedelta(minutes=minutes)
+        )
+
+    for minutes, count in ((14, 2), (16, 3), (58, 3), (61, 4)):
+        later(minutes)
+        scenes.sync(ctx)
+        assert len(_scene_sets(ctx, asset_id)) == count, minutes
+    assert {s["requested_by"] for s in _scene_sets(ctx, asset_id)[1:]} == {
+        scenes.HEAL_BY
+    }
+    # 最近一套 23 小时后才出完：下一次（2 小时后）已超出这一串第一套出完起 24 小时，不再重出
+    last = _scene_sets(ctx, asset_id)[-1]["set_id"]
+    with ctx.db.tx() as conn:
+        conn.execute(
+            "UPDATE scene_sets SET finished_at = ? WHERE set_id = ?",
+            (iso(utcnow() + dt.timedelta(hours=23)), last),
+        )
+    later(30 * 60)
+    assert scenes.heal_targets(ctx) == []
+    # 刚出完、到了点：线路类的该重出；额度不足的不重出；关了 batch.auto_retry 也不重出
+    with ctx.db.tx() as conn:
+        conn.execute(
+            "UPDATE scene_sets SET finished_at = ? WHERE set_id = ?", (now_iso(), last)
+        )
+    later(4 * 60)
+    assert [plan for _row, plan in scenes.heal_targets(ctx)] == ["resubmit"]
+    with ctx.db.tx() as conn:
+        conn.execute(
+            "UPDATE scene_sets SET last_error = ? WHERE set_id = ?", (QUOTA, last)
+        )
+    assert scenes.heal_targets(ctx) == []
+    with ctx.db.tx() as conn:
+        conn.execute(
+            "UPDATE scene_sets SET last_error = ? WHERE set_id = ?",
+            (fake.mooya_error, last),
+        )
+    set_config(home, "batch.auto_retry", False)
+    assert scenes.heal_targets(reopen(home)) == []
 
 
 def test_paused_scenes_are_resumed_after_a_while(home, fake, seed_image) -> None:

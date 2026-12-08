@@ -20,6 +20,7 @@ from podflow import (
     crafted,
     feishu,
     feishu_table,
+    label2d,
     listed_table,
     mooya_listing,
     scenes,
@@ -80,18 +81,19 @@ def test_new_stores_join_existing_candidate_tables_in_config_order(home, fake, s
     names = [f["field_name"] for f in fake.bitable_tables[table_id]["fields"]]
     assert {COL1, COL2} <= set(names)
     # 列是加在最后的，默认视图把四家店按配置顺序摆到缩略图后面，「选中」藏着
-    assert fake.visible_names(table_id, "全部")[:7] == [
+    assert fake.visible_names(table_id, "全部")[:8] == [
         "素材",
         "缩略图",
         COL1,
         COL2,
         COL3,
         COL4,
+        label2d.FIELD,
         candidate_stores.CODE_FIELD,
     ]
     assert candidates.CHECK_FIELD not in fake.visible_names(table_id, "全部")
     for board in ("全部画册", "已选中", "待选"):
-        assert fake.visible_names(table_id, board)[1:5] == [COL1, COL2, COL3, COL4]
+        assert fake.visible_names(table_id, board)[1:6] == [COL1, COL2, COL3, COL4, label2d.FIELD]
 
 
 def _four_auto(home, fake, seed_image):
@@ -182,16 +184,17 @@ def test_weekly_candidate_templates_get_new_store_columns(home, fake, seed_image
         assert found["stores"] == [COL1, COL2, COL3, COL4, candidate_stores.CODE_FIELD]
         names = [f["field_name"] for f in fake.bitable_tables[found["table_id"]]["fields"]]
         assert {COL1, COL2} <= set(names)
-        assert fake.visible_names(found["table_id"], "全部")[:7] == [
+        assert fake.visible_names(found["table_id"], "全部")[:8] == [
             "素材",
             "缩略图",
             COL1,
             COL2,
             COL3,
             COL4,
+            label2d.FIELD,
             candidate_stores.CODE_FIELD,
         ]
-        assert fake.visible_names(found["table_id"], "待选")[1:5] == [COL1, COL2, COL3, COL4]
+        assert fake.visible_names(found["table_id"], "待选")[1:6] == [COL1, COL2, COL3, COL4, label2d.FIELD]
     assert books._candidate_templates(ctx) == []
 
 

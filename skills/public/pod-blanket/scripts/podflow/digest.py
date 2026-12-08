@@ -1,16 +1,25 @@
-"""精简通知（notify.style: brief，2026-10-26）：飞书里只提醒待办、每天几次状态总结，其余做完回一行、出错发红卡。
+"""精简通知（notify.style: brief，2026-11-10）：飞书里只推动销，不再汇报每个任务怎么样了。
 
-- 待办（`todo_items`）三类：待挑选（还开着的选款，按任务）、待下载（打好、是最新内容、还没标已下载的批次交付包）、
-  套图等人工（mooya 那边停着等人的款）。只看没归档的任务（归档前打的旧交付包不算待下载）。
-- 待办提醒（`todo_card`）：有待办时每 notify.todo.interval_minutes 分钟一次，只在 notify.todo.active_hours 里发
-  （开始含、结束不含）；状态总结刚发过的那一个间隔里不再单独提醒；notify.todo.skip_unchanged 开着时和上次一样就不发。
-- 状态总结（`digest_view` / `digest_card`）：schedule.digest_at 的每个时刻一次（错过了补发最近的那一个），
-  四节：待你处理 / 待生成·进行中 / 今日已完成 / 异常；什么都没有时不发。工作台「日报」按钮、`report digest` 也给它。
-- 后台任务（`bg_finished`）：人发起的（拆解、策划、修订、提取图案、画面描述、选款完成、先出套图、修改）做完回一行；
-  要人接着处理的（自动确认没成功、没策划出方向）和失败发两行；程序自己推进的（出图、套图、同步）成功不发，
-  失败时同样的原因 notify.renotify_hours 内只发一次。套图没出成由 scenes 收尾时发红卡（`failed_sets_card`）。
-- 调度（`run_schedule`）：网关定时器每分钟的 `tick --auto` 调；发送时刻记在 meta（先记再发，发失败不重试）。
-  第一次打开时只记下最近一个总结时刻、不补发。
+- 新动销（`flush_first_sales`）：底账里某款的 `monitor.firstOrderAt` 从空变成有，且首单时间在
+  `notify.sales.fresh_hours`（缺省 36）小时以内。每款一张卡（店、首单、动销天数、件数，所在表格，图案缩略图，
+  规格图怎么做的，「下载图案」「规格图案」「打开表格」按钮），随后一条图案原图文件（JPG）、一个规格图案压缩包。
+  更早的历史回填不发。2026-11-11 起开着 temu.listed.sizes 时卡片先等规格图案包（size_packs，最多 wait_minutes），
+  等不到就先发卡片，包做好了单独补一张「规格图案｜货号」和压缩包。
+- 发给谁（2026-11-11）：`notify.sales.receivers` 里的每个人各收一份（按 open_id 发到他和机器人的单聊）；没配就是
+  `notify.feishu` 那一个。2026-11-20 起配了推送群（`notify.push_group`）就只发到群里一份（五个人共用，单聊只喂图、
+  查款），receivers 留着回退用。图片、文件只传一次，各人按 file_key 发。每款每人的发送进度记在 meta `sales_pending` 的
+  `to` 里：卡片没发出去下一分钟重来，文件、压缩包没发出去只补它们，一个人失败满 _FILE_TRIES 次不再给他发，
+  过了新鲜窗口整款丢掉。动销报告也逐人发。
+- 动销报告（`sales_view` / `digest_view`）：`schedule.digest_at` 的每个时刻一次（错过了补发最近的那一个）。
+  两节：上次报告以来第一次出单 / 今天还有单。两节都空则不发。工作台「日报」、`report digest`、brief 时的
+  `report daily` 都给它。
+- 不再发：每小时待办、人发起的事做完的一行、改图一行、失败红卡（出图 / 套图 / 上架）、异常提醒。
+  `report todo` 仍可手动看待办和上架要你看的。
+- 调度（`run_schedule`）：网关定时器每分钟的 `tick --auto` 调；先试着把没发完的新动销补发，再到点发报告。
+  报告时刻记在 meta（先记再发，发失败不重试）。第一次打开时只记下最近一个时刻、不补发。最后调每日销量
+  （`daily_sales.run_schedule`，2026-11-13；11-17 起等昨天的单在妙手里到齐再推「昨日销量」，最晚 10:00）
+  和停单提醒（`orders_watch.run_schedule`，2026-11-27：订单停了 / 恢复了在推送群说一声，补单入完账后补发更正卡与新动销汇总；
+  停单期间的首单 `fresh_first_sale` 不逐款推）。
 """
 
 from __future__ import annotations
@@ -22,10 +31,11 @@ from zoneinfo import ZoneInfo
 
 from . import (
     bg,
-    budget,
     candidates,
     feishu_table,
+    images,
     labels,
+    lease,
     notify,
     packages,
     scenes,
@@ -35,7 +45,6 @@ from . import (
 from .config import ConfigError
 from .context import Ctx
 from .stages.common import subject_label, task_label
-from .stages.job import backlog_count
 from .util import (
     canonical_json,
     clip,
@@ -59,18 +68,29 @@ SHOWN = 6
 # 卡片上最多几个「B… 已下载」按钮（再多就去任务列表点）
 DOWNLOAD_BUTTONS = 2
 # 程序自己推进的后台任务：成功不发；失败按原因去重
-AUTO_KINDS = frozenset({"worker", "scenes", "sync", "table", "controls", "temu", "ticks"})
-# 积压到上限的这个比例就在异常里提醒「快满了」
-BACKLOG_WARN_RATIO = 0.9
+AUTO_KINDS = frozenset(
+    {"worker", "scenes", "sync", "table", "controls", "temu", "ticks", "dashboard", "sizes", "patterns-jpg", "pull", "dna"}
+)
 META_DIGEST_SLOT = "last_digest_slot"
 META_TODO_AT = "last_todo_at"
 META_TODO_SIGNATURE = "last_todo_signature"
-META_ALERTS = "brief_alerts"
-# 记着的出错原因最多留几条（只为去重，旧的丢掉）
-_ALERTS_KEPT = 50
-QUIET = "精简通知：不单独发，写进状态总结"
+META_SALES_PENDING = "sales_pending"
+# 一款新动销的发送进度（记在 sales_pending 里，同一货号再进队时留着）：进队时间、各人的进度、传好的图片 / 文件 key
+_SALE_PROGRESS = ("queued_at", "to", "keys")
+# 2026-11-10 那一版只发一个人时的进度键（升级时丢掉，按新的逐人重发）
+_LEGACY_PROGRESS = ("card_sent", "file_done", "file_tries", "file_error")
+# 一个人的卡片、文件、压缩包读不到 / 下不来 / 发不出，累计最多试几次
+_FILE_TRIES = 10
+# notify.sales.receivers 每一项认的 id 类型（飞书 receive_id_type）
+RECEIVER_ID_TYPES = ("open_id", "chat_id", "user_id", "union_id", "email")
+# 发新动销的租约：拉底账和每分钟的定时器都会调 flush_first_sales，同一时刻只让一个进程在发
+SALES_LEASE = "digest.sales_push"
+SALES_LEASE_SECONDS = 600
+# 首单时间比现在超前这么多仍算「刚出单」（对账两边的时钟）
+_SALE_SKEW = dt.timedelta(minutes=5)
+DEFAULT_FRESH_HOURS = 36
+QUIET = "精简通知：不单独发，写进动销报告"
 _ERROR_CHARS = 90
-_NAME_CHARS = 60
 _FAILURE_HINTS = {
     "analyze": "在 POD 对话里说「{subject} 重新拆解」，或问原因",
     "revise": "在 POD 对话里重新说一遍修改意见，或问原因",
@@ -97,7 +117,7 @@ def style(ctx: Ctx) -> str:
 
 
 def enabled(ctx: Ctx) -> bool:
-    """notify.style 为 brief：只发待办提醒、状态总结、出错红卡和人发起的事的一行回执。"""
+    """notify.style 为 brief：只发新动销和每天几次动销报告，任务进度和失败红卡都不发。"""
     return style(ctx) == "brief"
 
 
@@ -109,7 +129,7 @@ def _hhmm(value: Any) -> tuple[int, int]:
 
 
 def digest_times(ctx: Ctx) -> list[tuple[int, int]]:
-    """状态总结的时刻（schedule.digest_at，按 timezone 的本地时间）；留空 = 不发总结。"""
+    """动销报告的时刻（schedule.digest_at，按 timezone 的本地时间）；留空 = 不发报告。"""
     raw = ctx.setting("schedule.digest_at", list(DEFAULT_DIGEST_AT))
     if raw in (None, "", []):
         return []
@@ -128,9 +148,7 @@ def todo_settings(ctx: Ctx) -> dict[str, Any]:
     try:
         interval = float(conf.get("interval_minutes", DEFAULT_INTERVAL_MINUTES) or 0)
     except (TypeError, ValueError) as exc:
-        raise ConfigError(
-            f"notify.todo.interval_minutes 要写分钟数：{conf.get('interval_minutes')!r}"
-        ) from exc
+        raise ConfigError(f"notify.todo.interval_minutes 要写分钟数：{conf.get('interval_minutes')!r}") from exc
     hours = conf.get("active_hours", DEFAULT_ACTIVE_HOURS)
     window = None
     if hours not in (None, ""):
@@ -142,9 +160,7 @@ def todo_settings(ctx: Ctx) -> dict[str, Any]:
     if kinds is None:
         kinds = list(TODO_KINDS)
     if not isinstance(kinds, list | tuple) or any(k not in TODO_KINDS for k in kinds):
-        raise ConfigError(
-            f"notify.todo.kinds 只能从 {list(TODO_KINDS)} 里挑：{kinds!r}"
-        )
+        raise ConfigError(f"notify.todo.kinds 只能从 {list(TODO_KINDS)} 里挑：{kinds!r}")
     return {
         "interval_minutes": max(0.0, interval),
         "active_hours": window,
@@ -166,26 +182,124 @@ def _in_window(local: dt.datetime, window: Any) -> bool:
     return now >= start or now < end
 
 
+def sales_settings(ctx: Ctx) -> dict[str, float]:
+    """动销推送（notify.sales）：新鲜首单的小时数（0 = 不马上推）。2026-11-09 那一版的 unsold_days 已不用，写着也不管。"""
+    conf = ctx.setting("notify.sales", {}) or {}
+    if not isinstance(conf, dict):
+        raise ConfigError(f"notify.sales 要写成一组设置：{conf!r}")
+    try:
+        fresh = float(conf.get("fresh_hours", DEFAULT_FRESH_HOURS) or 0)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"notify.sales.fresh_hours 要写小时数：{conf.get('fresh_hours')!r}") from exc
+    if fresh < 0:
+        raise ConfigError(f"notify.sales.fresh_hours 不能是负数：{fresh:g}")
+    return {"fresh_hours": fresh}
+
+
+def receivers(ctx: Ctx) -> list[dict[str, Any]]:
+    """新动销和动销报告发给谁：[{key, to: (receive_id_type, id) | None, name}]。配了推送群（notify.push_group）只有群这一个
+    （带 group: True）；否则是 notify.sales.receivers 的每个人，没配时是 notify.feishu 那一个（key default，to None）。"""
+    people = _people(ctx)
+    group = notify.push_group(ctx)
+    if group:
+        return [
+            {
+                "key": group["chat_id"],
+                "to": ("chat_id", group["chat_id"]),
+                "name": group["name"],
+                "group": True,
+            }
+        ]
+    return people or [{"key": "default", "to": None, "name": ""}]
+
+
+def receiver_open_ids(ctx: Ctx) -> list[str]:
+    """notify.sales.receivers 里按 open_id 写的人（建推送群时的默认成员）。"""
+    return [p["to"][1] for p in _people(ctx) if p["to"][0] == "open_id"]
+
+
+def _people(ctx: Ctx) -> list[dict[str, Any]]:
+    """notify.sales.receivers（2026-11-11）：每一项写 {name, open_id}（也认 chat_id 等，只写字符串当 open_id），重复的只留一个。
+    配了推送群时也照样核对，回退时直接能用。"""
+    raw = (ctx.setting("notify.sales", {}) or {}).get("receivers") or []
+    if not isinstance(raw, list | tuple):
+        raise ConfigError(f"notify.sales.receivers 要写成列表：{raw!r}")
+    out: dict[str, dict[str, Any]] = {}
+    for item in raw:
+        entry = {"open_id": item} if isinstance(item, str) else item
+        if not isinstance(entry, dict):
+            raise ConfigError(f"notify.sales.receivers 里每一项写 {{name, open_id}}：{item!r}")
+        id_type = next((t for t in RECEIVER_ID_TYPES if str(entry.get(t) or "").strip()), None)
+        if id_type is None:
+            raise ConfigError(f"notify.sales.receivers 里这一项没有 open_id（或 chat_id）：{item!r}")
+        rid = str(entry[id_type]).strip()
+        out.setdefault(rid, {"key": rid, "to": (id_type, rid), "name": str(entry.get("name") or "").strip()})
+    return list(out.values())
+
+
+def _who_text(target: dict[str, Any]) -> str:
+    return target["name"] or (target["to"][1][:12] if target["to"] else "通知单聊")
+
+
 def settings_text(ctx: Ctx) -> str:
-    """doctor 和命令输出里的一句话：现在按什么节奏发。"""
+    """doctor 和命令输出里的一句话：现在按什么节奏发、发给谁。"""
+    from . import (
+        daily_sales,
+        queue_view,
+        size_packs,
+    )  # 规格图案依赖已上架的款、每日销量与排队依赖本模块，放到用时再导入
+
     times = digest_times(ctx)
-    todo = todo_settings(ctx)
-    digest_part = (
-        "状态总结 " + " / ".join(f"{h:02d}:{m:02d}" for h, m in times)
-        if times
-        else "不发状态总结"
+    sales = sales_settings(ctx)
+    digest_part = "动销报告 " + " / ".join(f"{h:02d}:{m:02d}" for h, m in times) if times else "不发动销报告"
+    extra = "图案原图、规格图案" if size_packs.enabled(ctx) else "图案原图"
+    fresh = (
+        f"第一次出单 {sales['fresh_hours']:g} 小时内马上推（带{extra}）" if sales["fresh_hours"] else "不马上推第一次出单"
     )
-    if todo["interval_minutes"] <= 0 or not todo["kinds"]:
-        todo_part = "不单独提醒待办"
+    targets = receivers(ctx)
+    if targets[0].get("group"):
+        who = f"发到推送群「{targets[0]['name']}」（大家共用，每条一份；单聊只回本人的请求）"
+    elif targets[0]["to"] is None:
+        who = "发到 notify.feishu 那个单聊"
     else:
-        window = todo["active_hours"]
-        span = (
-            f"{window[0][0]:02d}:{window[0][1]:02d}–{window[1][0]:02d}:{window[1][1]:02d}"
-            if window
-            else "全天"
+        who = f"发给 {'、'.join(_who_text(t) for t in targets)}（{len(targets)} 人，各收一份）"
+    daily = (
+        f"{daily_sales.settings_text(ctx)}；"
+        if daily_sales.settings(ctx)["enabled"]
+        else ""
+    )
+    queue = (
+        f"{queue_view.settings_text(ctx)}；"
+        if queue_view.report_settings(ctx)["enabled"]
+        else ""
+    )
+    return f"{digest_part}；{fresh}；{daily}{queue}{who}"
+
+
+GROUP_DESCRIPTION = "POD 机器人的主动推送：新动销、动销报告、每日销量。喂图、查款请在和机器人的单聊里发。"
+
+
+def group_welcome(ctx: Ctx) -> str:
+    """建推送群后发进群里的第一条：这个群收什么、喂图和查款去哪。按现在的设置写。"""
+    from . import daily_sales, size_packs  # 同 settings_text
+
+    extra = (
+        "卡片 + 图案原图 + 规格图压缩包"
+        if size_packs.enabled(ctx)
+        else "卡片 + 图案原图"
+    )
+    parts = [f"有款第一次出单时的「新动销」（{extra}）"]
+    times = digest_times(ctx)
+    if times:
+        parts.append(
+            f"每天 {' / '.join(f'{h:02d}:{m:02d}' for h, m in times)} 的动销报告"
         )
-        todo_part = f"有待办时每 {todo['interval_minutes']:g} 分钟提醒一次（{span}）"
-    return f"{digest_part}；{todo_part}"
+    if daily_sales.settings(ctx)["enabled"]:
+        parts.append("每天早上的昨日销量")
+    return (
+        f"这个群收 POD 机器人的主动推送：{'、'.join(parts)}。\n"
+        "喂图、查款、要规格图 / 销量，请在和机器人的单聊里发；群里发的消息机器人收不到。"
+    )
 
 
 # ---------------------------------------------------------------- 待办
@@ -212,17 +326,14 @@ def _parked(ctx: Ctx) -> list[dict[str, Any]]:
     rows = [
         dict(r)
         for r in ctx.db.q(
-            f"SELECT set_id, seed_id, asset_id, status, step_label, mooya_job_id FROM scene_sets"
-            f" WHERE status IN ({marks}) ORDER BY seed_id, set_id",
+            f"SELECT set_id, seed_id, asset_id, status, step_label, mooya_job_id FROM scene_sets WHERE status IN ({marks}) ORDER BY seed_id, set_id",
             scenes.PARKED,
         )
     ]
     if not rows:
         return []
     latest = scenes.latest_sets(ctx, [r["asset_id"] for r in rows])
-    rows = [
-        r for r in rows if latest.get(r["asset_id"], {}).get("set_id") == r["set_id"]
-    ]
+    rows = [r for r in rows if latest.get(r["asset_id"], {}).get("set_id") == r["set_id"]]
     names = labels.assets(ctx, [r["asset_id"] for r in rows])
     return [
         {
@@ -289,9 +400,7 @@ def todo_items(
         canonical_json(
             {
                 "pick": [[p["seed_id"], p["pending"]] for p in pick],
-                "download": [
-                    [d["seed_id"], d["batch_id"], d["items"]] for d in download
-                ],
+                "download": [[d["seed_id"], d["batch_id"], d["items"]] for d in download],
                 "parked": [p["set_id"] for p in parked],
                 "listing": [[x["asset_id"], x["store"], x["kind"]] for x in listing_items],
             }
@@ -316,7 +425,73 @@ def _listing_alerts(ctx: Ctx) -> list[dict[str, Any]]:
     except Exception:  # noqa: BLE001 - 上架那边出错不挡别的待办
         return []
     names = labels.assets(ctx, sorted({x["asset_id"] for x in items}))
-    return [{**x, "asset": (names.get(x["asset_id"]) or {}).get("label") or x["asset_id"]} for x in items]
+    out = [{**x, "asset": (names.get(x["asset_id"]) or {}).get("label") or x["asset_id"]} for x in items]
+    try:
+        out += store_alerts(ctx)
+    except Exception:  # noqa: BLE001 - 店铺信息读不出来不挡别的待办
+        pass
+    return out
+
+
+def store_alerts(ctx: Ctx, now: dt.datetime | None = None) -> list[dict[str, Any]]:
+    """店铺级的（mooya /temu/stores，拉底账时记下的）：妙手授权剩不到 temu.listed.auth_warn_days 天（缺省 14）；
+    订单同步开着、这家店有过订单、却 temu.listed.orders_quiet_days 天（缺省 3）没有新订单（订单 Token 可能被 Temu 回收）。
+    同一个妙手店铺在两个客户端各报一次的只算一条。"""
+    from . import listed_table  # 已上架的款依赖本模块的上游，放到用时再导入
+
+    if not listed_table.source_mooya(ctx):
+        return []
+    now = now or utcnow()
+    warn_days = float(ctx.setting("temu.listed.auth_warn_days", 14) or 0)
+    quiet_days = float(ctx.setting("temu.listed.orders_quiet_days", 3) or 0)
+    tz = ZoneInfo(str(ctx.setting("timezone", "Asia/Shanghai")))
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add(label: str, kind: str, text: str) -> None:
+        if (label, kind) in seen:
+            return
+        seen.add((label, kind))
+        out.append(
+            {
+                "asset_id": None,
+                "asset": "店铺",
+                "store": label,
+                "code": None,
+                "kind": kind,
+                "text": text[:120],
+            }
+        )
+
+    for by_key in listed_table.mooya_stores(ctx).values():
+        for spec in sorted(by_key.values(), key=lambda s: str(s.get("key") or "")):
+            label = str(spec.get("label") or spec.get("key") or "")
+            expires = parse_iso((spec.get("auth") or {}).get("expiresAt"))
+            if warn_days > 0 and expires and expires - now <= dt.timedelta(days=warn_days):
+                day = expires.astimezone(tz).strftime("%m-%d")
+                left = (expires - now).days
+                if expires <= now:
+                    add(
+                        label,
+                        "auth",
+                        f"妙手授权 {day} 已过期：去妙手「授权 → Temu 半托管」重新授权，不然上架和订单同步都停了",
+                    )
+                else:
+                    add(
+                        label,
+                        "auth",
+                        f"妙手授权 {day} 到期（还剩 {left} 天）：到期前去妙手「授权 → Temu 半托管」重新授权",
+                    )
+            orders = spec.get("orders") or {}
+            last = parse_iso(orders.get("lastOrderAt"))
+            if quiet_days > 0 and orders.get("enabled") and last and now - last >= dt.timedelta(days=quiet_days):
+                when = last.astimezone(tz).strftime("%m-%d %H:%M")
+                add(
+                    label,
+                    "orders",
+                    f"{(now - last).days} 天没有新订单（最近一单 {when}）：去妙手看这家店的订单 Token 是不是被回收了",
+                )
+    return out
 
 
 def _todo_lines(todo: dict[str, Any], *, bold: bool = True) -> list[str]:
@@ -329,46 +504,31 @@ def _todo_lines(todo: dict[str, Any], *, bold: bool = True) -> list[str]:
         total = sum(p["pending"] for p in pick)
         lines.append(head(f"待挑选 {len(pick)} 个任务 · {total} 张"))
         for p in pick[:SHOWN]:
-            state = (
-                f"还在出，剩 {p['unfinished']} 个方向" if p["unfinished"] else "已出完"
-            )
+            state = f"还在出，剩 {p['unfinished']} 个方向" if p["unfinished"] else "已出完"
             link = f" [候选表]({p['url']})" if p["url"] else ""
             lines.append(f"- {p['label']}：{p['pending']} 张（{state}）{link}")
         rest = pick[SHOWN:]
         if rest:
-            lines.append(
-                f"- 另 {len(rest)} 个任务共 {sum(p['pending'] for p in rest)} 张：在任务列表里看"
-            )
+            lines.append(f"- 另 {len(rest)} 个任务共 {sum(p['pending'] for p in rest)} 张：在任务列表里看")
     download = todo["download"]
     if download:
-        lines.append(
-            head(f"待下载 {len(download)} 个交付包")
-            + "（下载后点「已下载」，任务才会归档）"
-        )
+        lines.append(head(f"待下载 {len(download)} 个交付包") + "（下载后点「已下载」，任务才会归档）")
         for d in download[:SHOWN]:
             link = f" [下载]({d['url']})" if d["url"] else ""
             again = "，重打过，下载新包" if d["outdated"] else ""
-            lines.append(
-                f"- {d['label']} · {d['batch_id']}：{d['items']} 款 · {d['size']}{again}{link}"
-            )
+            lines.append(f"- {d['label']} · {d['batch_id']}：{d['items']} 款 · {d['size']}{again}{link}")
         if len(download) > SHOWN:
             lines.append(f"- 另 {len(download) - SHOWN} 个：在任务列表里看")
     parked = todo["parked"]
     if parked:
-        lines.append(
-            head(f"套图等人工 {len(parked)} 款")
-            + "（去 mooya「图案管线」处理，这边会自动接着拉）"
-        )
+        lines.append(head(f"套图等人工 {len(parked)} 款") + "（去 mooya「图案管线」处理，这边会自动接着拉）")
         for x in parked[:SHOWN]:
             lines.append(f"- {x['task']}：{x['asset']}（{x['step']}）")
         if len(parked) > SHOWN:
             lines.append(f"- 另 {len(parked) - SHOWN} 款：在任务列表里看")
     listing_items = todo.get("listing") or []
     if listing_items:
-        lines.append(
-            head(f"上架要你看 {len(listing_items)} 个")
-            + "（详情在「选中的款」的上架备注 / 当前环节；POD 对话问「IMG… 走到哪了」）"
-        )
+        lines.append(head(f"上架要你看 {len(listing_items)} 个") + "（详情在「选中的款」的上架备注 / 当前环节；POD 对话问「IMG… 走到哪了」）")
         for x in listing_items[:SHOWN]:
             code = f" {x['code']}" if x.get("code") else ""
             lines.append(f"- {x['asset']} {x['store']}{code}：{x['text']}")
@@ -422,334 +582,252 @@ def todo_card(view: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-# ---------------------------------------------------------------- 状态总结
+# ---------------------------------------------------------------- 动销报告
 
 
-def _working(ctx: Ctx, task_list: list[dict[str, Any]]) -> list[str]:
-    """待生成 / 进行中：每个在拆解、策划、出图的任务一行，最后合计在 mooya 出的套图（等人工的在待办里）。"""
-    lines: list[str] = []
-    scenes_running = 0
-    for task in task_list:
-        if task.get("archived"):
-            continue
-        counts = task.get("counts") or {}
-        status = task["status"]
-        label = _task_label(task)
-        scenes_running += max(
-            0,
-            int(counts.get("scenes_active") or 0)
-            - int(counts.get("scenes_parked") or 0),
-        )
-        if status == "analyzing":
-            lines.append(f"- {label}：拆解中")
-        elif status == "planning":
-            lines.append(f"- {label}：策划中")
-        elif status == "picking":
-            lines.append(
-                f"- {label}：{task.get('pending_batch') or ''} 的方向等你挑选（任务列表点「去挑选」）"
-            )
-        elif counts.get("jobs") and counts.get("jobs_done", 0) < counts["jobs"]:
-            text = f"- {label}：出图 {counts['jobs_done']}/{counts['jobs']} 个方向"
-            left = int(counts.get("images_unfinished") or 0)
-            if left:
-                text += f"，还要出约 {left} 张"
-            note = {
-                "queued": "排队",
-                "paused": "流水线暂停中",
-                "blocked": "有方向暂停，原因在任务列表",
-                "start_needed": "要点「开始出图」",
-            }.get(status)
-            if note:
-                text += f"（{note}）"
-            lines.append(text)
-    if len(lines) > SHOWN * 2:
-        rest = len(lines) - SHOWN * 2
-        lines = lines[: SHOWN * 2] + [f"- 另 {rest} 个任务：在任务列表里看"]
-    if scenes_running:
-        lines.append(f"- 套图：{scenes_running} 款在 mooya 出")
-    return lines
+def _parse_time(value: Any) -> dt.datetime | None:
+    """底账里的时间（UTC，末尾可能是 Z）→ 带时区的时刻。"""
+    if not isinstance(value, str) or not value:
+        return None
+    if value.endswith("Z"):
+        value = value[:-1] + "+00:00"
+    parsed = parse_iso(value)
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.UTC)
+    return parsed
 
 
-def _day_start(ctx: Ctx, now: dt.datetime) -> str:
-    local = _local(ctx, now)
-    return iso(local.replace(hour=0, minute=0, second=0, microsecond=0))
+def _day_text(value: float | int | None) -> str:
+    if value is None:
+        return ""
+    number = float(value)
+    return str(int(number)) if number == int(number) else f"{number:.1f}"
 
 
-def _scalar(ctx: Ctx, sql: str, params: tuple[Any, ...]) -> int:
-    return int(ctx.db.scalar(sql, params) or 0)
+def _clock(ctx: Ctx, when: dt.datetime | None) -> str:
+    if when is None:
+        return ""
+    return _local(ctx, when).strftime("%m-%d %H:%M")
 
 
-def _names(ctx: Ctx, seed_ids: list[str], limit: int = 4) -> str:
-    shown = "、".join(task_label(ctx, s) for s in seed_ids[:limit])
-    return shown + (f" 等 {len(seed_ids)} 个" if len(seed_ids) > limit else "")
+def _store_name(row: dict[str, Any]) -> str:
+    store = (row.get("ledger") or {}).get("store") or {}
+    if isinstance(store, dict):
+        return str(store.get("column") or store.get("label") or store.get("key") or row.get("store_key") or "")
+    return str(row.get("store_key") or "")
 
 
-def today_counts(ctx: Ctx, now: dt.datetime | None = None) -> dict[str, Any]:
-    """今天（按 timezone 的本地日界线）做完了什么：新任务、出图、选款、套图、交付包、下载、归档。"""
-    since = _day_start(ctx, now or utcnow())
-    seeds = [
-        r["seed_id"]
-        for r in ctx.db.q(
-            "SELECT seed_id FROM seeds WHERE created_at >= ? ORDER BY seed_id", (since,)
-        )
-    ]
-    decided = {
-        r[0]: r[1]
-        for r in ctx.db.q(
-            "SELECT decision, COUNT(*) FROM reviews WHERE subject_type = 'asset_selection'"
-            " AND status = 'decided' AND decided_at >= ? GROUP BY decision",
-            (since,),
-        )
-    }
-    sets = {
-        r[0]: r[1]
-        for r in ctx.db.q(
-            "SELECT status, COUNT(*) FROM scene_sets WHERE finished_at >= ? GROUP BY status",
-            (since,),
-        )
-    }
+def _who(code: str, store: str) -> str:
+    return f"{code} {store}".strip()
+
+
+def _sales_rows(ctx: Ctx) -> list[dict[str, Any]]:
+    """已镜像的底账行（mooya）。读不到就当没有，不挡报告。"""
+    from . import listed_table  # 已上架的款依赖本模块的上游，放到用时再导入
+
+    if not listed_table.source_mooya(ctx):
+        return []
     try:
-        downloads = _scalar(
-            ctx, "SELECT COUNT(*) FROM package_downloads WHERE marked_at >= ?", (since,)
-        )
-    except Exception:  # noqa: BLE001 - 没有「已下载」那张表的旧库
-        downloads = 0
-    return {
-        "since": since,
-        "seeds": seeds,
-        "images": _scalar(
-            ctx,
-            "SELECT COUNT(*) FROM assets WHERE created_at >= ? AND status != 'failed'",
-            (since,),
-        ),
-        "jobs_done": _scalar(
-            ctx,
-            "SELECT COUNT(*) FROM jobs WHERE status = 'complete' AND updated_at >= ?",
-            (since,),
-        ),
-        "jobs_failed": _scalar(
-            ctx,
-            "SELECT COUNT(*) FROM jobs WHERE status = 'failed' AND updated_at >= ?",
-            (since,),
-        ),
-        "batches_done": _scalar(
-            ctx,
-            "SELECT COUNT(*) FROM batches WHERE status = 'done' AND updated_at >= ?",
-            (since,),
-        ),
-        "approved": int(decided.get("approved") or 0),
-        "rejected": int(decided.get("rejected") or 0),
-        "accepted_tasks": _scalar(
-            ctx,
-            "SELECT COUNT(DISTINCT scope) FROM events WHERE event = 'selection_accepted' AND ts >= ?",
-            (since,),
-        ),
-        "scenes_done": int(sets.get("done") or 0) + int(sets.get("partial") or 0),
-        "scenes_failed": int(sets.get("failed") or 0),
-        "packages_built": _scalar(
-            ctx, "SELECT COUNT(*) FROM scene_packages WHERE built_at >= ?", (since,)
-        ),
-        "downloads": downloads,
-        "archived": _scalar(
-            ctx,
-            "SELECT COUNT(*) FROM seed_shelf WHERE state = 'archived' AND archived_at >= ?",
-            (since,),
-        ),
-        "temu_listed": _scalar(
-            ctx,
-            "SELECT COUNT(*) FROM store_listings WHERE state = 'listed' AND listed_at >= ?",
-            (since,),
-        ),
-    }
+        return listed_table.rows(ctx)
+    except Exception:  # noqa: BLE001 - 底账读不出来就这一节空着
+        return []
 
 
-def _today_lines(ctx: Ctx, today: dict[str, Any]) -> list[str]:
-    lines = []
-    if today["seeds"]:
-        lines.append(
-            f"- 新任务 {len(today['seeds'])} 个：{_names(ctx, today['seeds'])}"
-        )
-    if today["images"] or today["jobs_done"] or today["jobs_failed"]:
-        text = f"- 出图 {today['images']} 张 · 出完 {today['jobs_done']} 个方向"
-        if today["batches_done"]:
-            text += f"（{today['batches_done']} 批全部出完）"
-        if today["jobs_failed"]:
-            text += f"；{today['jobs_failed']} 个方向没出成"
-        lines.append(text)
-    if today["approved"] or today["rejected"]:
-        text = f"- 选款：选中 {today['approved']} 张 · 没选 {today['rejected']} 张"
-        if today["accepted_tasks"]:
-            text += f"（{today['accepted_tasks']} 个任务点了选款完成）"
-        lines.append(text)
-    parts = [
-        f"{label} {today[key]} {unit}"
-        for key, label, unit in (
-            ("scenes_done", "套图出完", "款"),
-            ("scenes_failed", "套图没出成", "款"),
-            ("packages_built", "交付包打好", "个"),
-            ("downloads", "标已下载", "个"),
-            ("temu_listed", "上架 Temu", "个（款 × 店）"),
-        )
-        if today.get(key)
-    ]
-    if parts:
-        lines.append("- " + " · ".join(parts))
-    if today["archived"]:
-        lines.append(f"- 归档 {today['archived']} 个任务")
-    return lines
+def _previous_digest_at(ctx: Ctx, now: dt.datetime) -> dt.datetime | None:
+    """now 之前最近一个总结时刻（UTC）。今天还没到第一个时刻时是昨天的最后一个。"""
+    times = digest_times(ctx)
+    if not times:
+        return None
+    local = _local(ctx, now).replace(second=0, microsecond=0)
+    best: dt.datetime | None = None
+    for delta in (0, 1):
+        day = local - dt.timedelta(days=delta)
+        for hour, minute in times:
+            slot = day.replace(hour=hour, minute=minute)
+            if slot < local and (best is None or slot > best):
+                best = slot
+    return best.astimezone(dt.UTC) if best else None
 
 
-def _listing_counts(ctx: Ctx) -> dict[str, int]:
-    """Temu 上架（开着时）：标题写好等确认上架的款、没上成的款、在上的店铺行。"""
-    from . import stores, temu  # 上架模块依赖很多模块，放到用时再导入
-
-    if not stores.enabled(ctx):
-        return {}
-    rows = stores.rows(ctx)
-    ready = {
-        r["asset_id"]
-        for r in rows
-        if r["state"] == temu.STATE_CHOSEN
-        and not temu.auto_confirm_on(ctx, r["store_key"])
-        and not temu.held(ctx, r["asset_id"])
-        and temu.blocker(ctx, r) is None
-    }
-    return {
-        "ready": len(ready),
-        "held": len({r["asset_id"] for r in rows if r["state"] == temu.STATE_CHOSEN and temu.held(ctx, r["asset_id"])}),
-        "in_box": sum(
-            1 for r in rows if r["state"] == temu.STATE_BOX and temu.mode_for(ctx, r["store_key"]) == temu.MODE_BOX
-        ),
-    }
+def _parse_slot(ctx: Ctx, text: str | None) -> dt.datetime | None:
+    """meta 里的「2026-11-09 15:00」→ UTC。第一次打开记下的「… 开始」不是时刻。"""
+    if not text or text.endswith("开始"):
+        return None
+    match = re.fullmatch(r"(\d{4}-\d{2}-\d{2}) (\d{2}):(\d{2})", text.strip())
+    if not match:
+        return None
+    local = dt.datetime(
+        int(match[1][:4]),
+        int(match[1][5:7]),
+        int(match[1][8:10]),
+        int(match[2]),
+        int(match[3]),
+        tzinfo=ZoneInfo(str(ctx.setting("timezone", "Asia/Shanghai"))),
+    )
+    return local.astimezone(dt.UTC)
 
 
-def _listing_todo(ctx: Ctx) -> list[str]:
-    """状态总结里上架这一路要人做的（没上成、卡住的在待办「上架要你看」里，这里不重复）。"""
-    counts = _listing_counts(ctx)
-    lines = []
-    if counts.get("ready"):
-        lines.append(f"- 待确认上架 {counts['ready']} 款：标题写好了，在「选中的款」看过后勾「确认上架」")
-    if counts.get("held"):
-        lines.append(f"- 暂停上架 {counts['held']} 款：在「选中的款」再勾「确认上架」就接着上")
-    if counts.get("in_box"):
-        lines.append(f"- 妙手采集箱里 {counts['in_box']} 个等发布：在妙手里检查后点发布")
-    return lines
+def _slot_since(ctx: Ctx, recorded: str | None, now: dt.datetime) -> dt.datetime | None:
+    """这一张报告从什么时候算起：上一张记下的时刻；记的不是时刻就退回「现在之前最近一个」。"""
+    return _parse_slot(ctx, recorded) or _previous_digest_at(ctx, now)
 
 
-def _alerts(ctx: Ctx, task_list: list[dict[str, Any]]) -> list[str]:
-    """只写现在的、要人管的异常（不报历史上失败过几次）。"""
-    from . import temu  # 上架模块依赖很多模块，放到用时再导入
-
-    out: list[str] = []
-    listing_error = temu.status(ctx)["service_error"] if temu.enabled(ctx) else None
-    if listing_error:
-        out.append(f"- 妙手开放平台出错：{clip(listing_error, 60)}（上架先停着，修好后自动接着上）")
-    if ctx.db.get_meta("paused") == "1":
-        reason = ctx.db.get_meta("pause_reason")
-        out.append(
-            "- 流水线已暂停"
-            + (f"：{clip(reason, 40)}" if reason else "")
-            + "（工作台点「恢复」）"
-        )
-    limit = int(ctx.setting("batch.review_backlog_limit", 50) or 0)
-    backlog = backlog_count(ctx)
-    if limit and backlog >= limit:
-        out.append(
-            f"- 待审积压 {backlog}/{limit} 已满：新的图停出，选款处理一些后自动接着出"
-        )
-    elif limit and backlog >= limit * BACKLOG_WARN_RATIO:
-        out.append(f"- 待审积压 {backlog}/{limit} 快满了：满了会停出新图")
-    service = loads(ctx.db.get_meta(scenes.SERVICE_ERROR_META_KEY), {}) or {}
-    if service.get("error") and scenes.enabled(ctx):
-        out.append(
-            f"- mooya 套图接口出错：{clip(service['error'], 60)}（套图先停着，修好后自动接着出）"
-        )
-    unknown = int(budget.summary(ctx.db, ctx.cfg).get("unknown_calls") or 0)
-    if unknown:
-        out.append(f"- {unknown} 个调用结果未知，要对账（在 POD 对话里说「对账」）")
-    for task in task_list:
-        if task.get("archived"):
+def _classify_sales(ctx: Ctx, now: dt.datetime, since: dt.datetime | None) -> dict[str, list[dict[str, Any]]]:
+    """新动销（since 之后的首单）、今天还有单（今天有单、但不是这段新动销）。"""
+    local = _local(ctx, now)
+    day_start = local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(dt.UTC)
+    latest = now + _SALE_SKEW
+    first: list[dict[str, Any]] = []
+    repeat: list[dict[str, Any]] = []
+    for row in _sales_rows(ctx):
+        monitor = (row.get("ledger") or {}).get("monitor") or {}
+        if not isinstance(monitor, dict):
             continue
-        if task["status"] == "analyze_failed":
-            out.append(
-                f"- {_task_label(task)} 拆解失败"
-                + (f"：{clip(task.get('error'), 40)}" if task.get("error") else "")
-                + f"（在 POD 对话里说「{task['seed_id']} 重新拆解」）"
-            )
-    return out
+        first_at = _parse_time(monitor.get("firstOrderAt"))
+        last_at = _parse_time(monitor.get("lastOrderAt"))
+        item = {
+            "code": str(row.get("code") or ""),
+            "store": _store_name(row),
+            "firstOrderAt": monitor.get("firstOrderAt"),
+            "lastOrderAt": monitor.get("lastOrderAt"),
+            "saleDays": monitor.get("firstSaleDays"),
+            "units": monitor.get("unitsTotal"),
+        }
+        if first_at and since and since <= first_at <= latest:
+            first.append(item)
+        elif last_at and day_start <= last_at <= latest:
+            repeat.append(item)
+    return {"first": first, "repeat": repeat}
 
 
-def digest_view(ctx: Ctx, now: dt.datetime | None = None) -> dict[str, Any]:
-    """状态总结：待你处理 / 待生成·进行中 / 今日已完成 / 异常（`report digest`、工作台「日报」按钮、定时推送共用）。"""
+def _first_line(ctx: Ctx, item: dict[str, Any]) -> str:
+    bits = [f"首单 {_clock(ctx, _parse_time(item.get('firstOrderAt')))}"]
+    days = _day_text(item.get("saleDays"))
+    if days:
+        bits.append(f"动销 {days} 天")
+    if item.get("units") is not None:
+        bits.append(f"{int(item['units'])} 件")
+    return f"- {_who(item['code'], item['store'])}：" + "，".join(bit for bit in bits if bit.strip("， "))
+
+
+def _repeat_line(ctx: Ctx, item: dict[str, Any]) -> str:
+    bits = [f"最近一单 {_clock(ctx, _parse_time(item.get('lastOrderAt')))}"]
+    if item.get("units") is not None:
+        bits.append(f"累计 {int(item['units'])} 件")
+    return f"- {_who(item['code'], item['store'])}：" + "，".join(bits)
+
+
+def _section(title: str, lines: list[str], *, more: int = 0) -> list[str]:
+    body = lines[:SHOWN]
+    if more > 0 or len(lines) > SHOWN:
+        rest = more or len(lines) - SHOWN
+        body.append(f"- 另 {rest} 款")
+    return [title, *body]
+
+
+def sales_view(ctx: Ctx, now: dt.datetime | None = None, *, since: dt.datetime | None = None) -> dict[str, Any]:
+    """动销报告：新动销 / 今天还有单。since 是上一张报告的时刻，不传就用现在之前最近一个总结时刻。"""
     now = now or utcnow()
     local = _local(ctx, now)
-    task_list = tasks.summaries(ctx)
-    todo = todo_items(ctx, task_list=task_list)
-    working = _working(ctx, task_list)
-    today = today_counts(ctx, now)
-    today_lines = _today_lines(ctx, today)
-    alerts = _alerts(ctx, task_list)
+    if since is None:
+        since = _previous_digest_at(ctx, now)
+    classified = _classify_sales(ctx, now, since)
     lines: list[str] = []
-    todo_lines = _todo_lines(todo, bold=False) + _listing_todo(ctx)
-    if todo_lines:
-        lines += ["**待你处理**", *todo_lines]
-    else:
-        lines.append("**待你处理**：没有")
-    lines += ["", "**待生成 / 进行中**", *(working or ["- 没有在出的图"])]
-    lines += [
-        "",
-        f"**今日已完成**（{local:%m-%d} 00:00 起）",
-        *(today_lines or ["- 还没有"]),
-    ]
-    if alerts:
-        lines += ["", "**异常**", *alerts]
+    if classified["first"]:
+        start = _local(ctx, since).strftime("%H:%M") if since else ""
+        head = "**新动销**" + (f"（自 {start} 起）" if start else "")
+        lines += _section(head, [_first_line(ctx, item) for item in classified["first"]])
+    if classified["repeat"]:
+        if lines:
+            lines.append("")
+        lines += _section("**今天还有单**", [_repeat_line(ctx, item) for item in classified["repeat"]])
+    empty = not (classified["first"] or classified["repeat"])
+    if empty:
+        lines = ["这段时间没有新的动销"]
     return {
-        "title": f"POD 状态总结｜{local:%m-%d %H:%M}",
+        "title": f"POD 动销｜{local:%m-%d %H:%M}",
         "lines": lines,
         "time": f"{local:%m-%d %H:%M}",
-        "todo": todo,
-        "working": working,
-        "today": today,
-        "alerts": alerts,
-        "empty": not (todo_lines or working or today_lines or alerts),
-        "level": "attention" if alerts else "normal",
+        "first": classified["first"],
+        "repeat": classified["repeat"],
+        "empty": empty,
+        "dashboard_url": _dashboard_url(ctx),
+        "since": iso(since) if since else None,
     }
+
+
+def digest_view(ctx: Ctx, now: dt.datetime | None = None, *, since: dt.datetime | None = None) -> dict[str, Any]:
+    """动销报告（`report digest`、工作台「日报」按钮、定时推送共用）。"""
+    return sales_view(ctx, now, since=since)
+
+
+def _dashboard_url(ctx: Ctx) -> str | None:
+    """今天的每日仪表盘（开着、建好了才有）。"""
+    from . import dashboard  # 看板依赖表格模块，放到用时再导入
+
+    try:
+        return dashboard.today_url(ctx)
+    except Exception:  # noqa: BLE001 - 链接拿不到就不放，不挡动销报告
+        return None
 
 
 def digest_card(view: dict[str, Any]) -> dict[str, Any]:
     return notify.pod_card(
         view["title"],
         view["lines"],
-        level=view.get("level", "normal"),
-        buttons=[
-            ("任务列表", {"action": ui.ACTION_TASKS}, "primary"),
-            *_download_buttons(view["todo"]),
-            ("打开工作台", {"action": notify.CARD_ACTION_DASHBOARD}, "default"),
-        ],
+        buttons=[("打开工作台", {"action": notify.CARD_ACTION_DASHBOARD}, "primary")],
+        links=([("今日仪表盘", view["dashboard_url"], "default")] if view.get("dashboard_url") else None),
     )
 
 
 # ---------------------------------------------------------------- 发送与调度
 
 
-def _send(ctx: Ctx, card: dict[str, Any]) -> dict[str, Any]:
+def _send(ctx: Ctx, card: dict[str, Any], *, to: tuple[str, str] | None = None) -> dict[str, Any]:
     fallback = "\n".join(
-        [card["header"]["title"]["content"], card["elements"][0]["content"]]
+        [card["header"]["title"]["content"], *(e["content"] for e in card["elements"][:1] if e.get("content"))]
     )
     try:
-        return notify.send_pod_card(ctx, card, fallback)
+        return notify.send_pod_card(ctx, card, fallback, to=to)
     except notify.NotifyError as exc:
         return {"sent": False, "error": str(exc)}
 
 
+def _send_all(ctx: Ctx, card: dict[str, Any]) -> dict[str, Any]:
+    """发给每个动销接收人（receivers）：{sent: 有人收到, receivers: 几个人收到, errors?}。"""
+    got = 0
+    errors = []
+    reason = None
+    for target in receivers(ctx):
+        result = _send(ctx, card, to=target["to"])
+        if result.get("sent"):
+            got += 1
+        elif result.get("error"):
+            errors.append({"to": _who_text(target), "error": result["error"][:200]})
+        else:
+            reason = result.get("reason")
+    out: dict[str, Any] = {"sent": bool(got), "receivers": got}
+    if errors:
+        out["errors"] = errors[:5]
+    if not got and reason:
+        out["reason"] = reason
+    return out
+
+
 def send_digest(
-    ctx: Ctx, now: dt.datetime | None = None, *, view: dict[str, Any] | None = None
+    ctx: Ctx,
+    now: dt.datetime | None = None,
+    *,
+    view: dict[str, Any] | None = None,
+    since: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """发一次状态总结（什么都没有时不发）；view 可传已算好的 digest_view。"""
-    view = view or digest_view(ctx, now)
+    """发一次动销报告（两节都空时不发），每个接收人一份；view 可传已算好的 digest_view。"""
+    view = view or digest_view(ctx, now, since=since)
     if view["empty"]:
-        return {"sent": False, "reason": "没有待办、在出的图和今天做完的事"}
-    return _send(ctx, digest_card(view))
+        return {"sent": False, "reason": "没有新的动销"}
+    return _send_all(ctx, digest_card(view))
 
 
 def send_todo(
@@ -769,10 +847,7 @@ def send_todo(
         return {"sent": False, "reason": "没有待办"}
     if not force:
         settings = settings or todo_settings(ctx)
-        if (
-            settings["skip_unchanged"]
-            and ctx.db.get_meta(META_TODO_SIGNATURE) == view["signature"]
-        ):
+        if settings["skip_unchanged"] and ctx.db.get_meta(META_TODO_SIGNATURE) == view["signature"]:
             return {"sent": False, "reason": "和上次提醒的一样"}
     sent = _send(ctx, todo_card(view))
     if sent.get("sent"):
@@ -784,32 +859,498 @@ def send_todo(
 def _latest_slot(ctx: Ctx, now: dt.datetime) -> str | None:
     """今天已经过了的最近一个总结时刻（「2026-10-26 15:00」）；今天还没到第一个时刻时为 None。"""
     local = _local(ctx, now)
-    past = [
-        (h, m) for h, m in digest_times(ctx) if (h, m) <= (local.hour, local.minute)
-    ]
+    past = [(h, m) for h, m in digest_times(ctx) if (h, m) <= (local.hour, local.minute)]
     if not past:
         return None
     h, m = max(past)
     return f"{local:%Y-%m-%d} {h:02d}:{m:02d}"
 
 
-def _todo_due(ctx: Ctx, now: dt.datetime, settings: dict[str, Any]) -> bool:
-    if settings["interval_minutes"] <= 0 or not settings["kinds"]:
+def fresh_first_sale(
+    ctx: Ctx,
+    old_ledger_json: str | None,
+    item: dict[str, Any],
+    now: dt.datetime | None = None,
+) -> dict[str, Any] | None:
+    """旧镜像没有首单、新底账有，且首单在新鲜窗口内：返回一条待推送。历史回填、已经有首单的，返回 None。"""
+    if not enabled(ctx):
+        return None
+    now = now or utcnow()
+    hours = sales_settings(ctx)["fresh_hours"]
+    if hours <= 0:
+        return None
+    old = loads(old_ledger_json, {}) or {}
+    old_monitor = old.get("monitor") if isinstance(old, dict) else None
+    if not isinstance(old_monitor, dict):
+        old_monitor = {}
+    new = item.get("monitor") or {}
+    if not isinstance(new, dict):
+        return None
+    new_at = new.get("firstOrderAt") or None
+    if not new_at or old_monitor.get("firstOrderAt"):
+        return None
+    when = _parse_time(new_at)
+    if when is None or now - when > dt.timedelta(hours=hours) or when > now + _SALE_SKEW:
+        return None
+    from . import orders_watch  # 停单提醒依赖本模块，用时再导入
+
+    if orders_watch.in_gap(ctx, when):
+        # 停单期间的单是补进来的：不逐款推，单回来后汇总成一张（规格图案包照样由 size_packs.reconcile 补做）
+        return None
+    store = item.get("store") or {}
+    label = ""
+    if isinstance(store, dict):
+        label = str(store.get("column") or store.get("label") or store.get("key") or "")
+    return {
+        "code": str(item.get("code") or ""),
+        "store": label,
+        "firstOrderAt": new_at,
+        "lastOrderAt": new.get("lastOrderAt"),
+        "saleDays": new.get("firstSaleDays"),
+        "units": new.get("unitsTotal"),
+    }
+
+
+def queue_first_sales(ctx: Ctx, events: list[dict[str, Any]]) -> None:
+    """记下要推的新动销（同一货号再来一次时更新数字，已经发过的进度留着，不重发），顺带把规格图案包排进队、拉起后台；
+    之前没做成、没有图案的包重新排（比如进底账前有人手动要过，记成了「不在已上架的款里」），卡片等这一次的结果。"""
+    from . import size_packs  # 规格图案依赖已上架的款，放到用时再导入
+
+    if not events:
+        return
+    pending = loads(ctx.db.get_meta(META_SALES_PENDING), []) or []
+    by_code = {str(item.get("code")): item for item in pending if item.get("code")}
+    now = iso(utcnow())
+    for event in events:
+        code = str(event.get("code") or "")
+        if not code:
+            continue
+        old = by_code.get(code) or {}
+        by_code[code] = {"queued_at": now, **event, **{k: old[k] for k in _SALE_PROGRESS if k in old}}
+    _save_sales(ctx, list(by_code.values()))
+    try:
+        if size_packs.enqueue(ctx, [str(e.get("code") or "") for e in events], retry_failed=True):
+            size_packs.kick(ctx)
+    except Exception:  # noqa: BLE001 - 排不进规格图案不挡推送；定时器每分钟还会补排、补拉
+        pass
+
+
+def _save_sales(ctx: Ctx, events: list[dict[str, Any]]) -> None:
+    with ctx.db.tx() as conn:
+        ctx.db.set_meta(conn, META_SALES_PENDING, dumps(events))
+
+
+def _sale_fresh(event: dict[str, Any], now: dt.datetime, hours: float) -> bool:
+    when = _parse_time(event.get("firstOrderAt"))
+    return bool(when and hours > 0 and now - when <= dt.timedelta(hours=hours) and when <= now + _SALE_SKEW)
+
+
+def _sale_detail(ctx: Ctx, event: dict[str, Any]) -> dict[str, Any]:
+    """推一款新动销要带的东西：图案原图的 JPG（pattern_jpg.file_for_row）、「下载图案」链接、所在表格（table_link）。
+    「下载图案」还没签到链接的先补签一次（精作款问 mooya，一次只问这一款）；JPG 当场做好了就把链接也换成 JPG。
+    哪样拿不到就空着，不挡推送。"""
+    from . import listed_table, pattern_jpg  # 已上架的款依赖本模块的上游，放到用时再导入
+
+    out: dict[str, Any] = {"pattern": None, "pattern_url": None, "no_pattern": False, "error": None, "table": None}
+    rows = listed_table.rows(ctx, code=event["code"])
+    if not rows:
+        return out
+    row = rows[0]
+
+    def resign() -> None:
+        nonlocal row
+        try:
+            listed_table.refresh_patterns(ctx, items=[row], limit=1)
+        except Exception as exc:  # noqa: BLE001 - 补签不成照样推，文件下一分钟再试
+            out["error"] = f"{type(exc).__name__}: {exc}"[:200]
+        row = (listed_table.rows(ctx, code=event["code"]) or [row])[0]
+
+    if (row.get("pattern") or {}).get("state") != "ok":
+        resign()
+    try:
+        out["pattern"] = pattern_jpg.file_for_row(ctx, row)
+    except Exception as exc:  # noqa: BLE001 - 读不到、下不来：卡片照发，文件下一分钟再试
+        out["error"] = f"{type(exc).__name__}: {exc}"[:200]
+    else:
+        if out["pattern"] is not None and pattern_jpg.enabled(ctx):
+            resign()
+    link = row.get("pattern") or {}
+    out["pattern_url"] = link.get("url") if link.get("state") == "ok" else None
+    out["no_pattern"] = link.get("state") == "none"
+    try:
+        out["table"] = listed_table.table_link(ctx, row)
+    except Exception:  # noqa: BLE001 - 表格链接拿不到就不放这个按钮
+        out["table"] = None
+    return out
+
+
+def _file_fits(pattern: dict[str, Any] | None) -> bool:
+    return bool(pattern and pattern.get("data") is not None and len(pattern["data"]) <= notify.FILE_MAX_BYTES)
+
+
+def _size_text(size: int) -> str:
+    return f"{size / 1024 / 1024:.1f}MB"
+
+
+def _pattern_thumb(ctx: Ctx, event: dict[str, Any], pattern: dict[str, Any] | None) -> list[tuple[str, str]] | None:
+    """卡片上的图案缩略图（传成飞书消息图片，image_key 记在这一款的 keys 里，各人、各次重试共用）；
+    没有原图、图打不开或上传失败时不放。"""
+    code = event["code"]
+    keys = event.setdefault("keys", {})
+    if keys.get("thumb"):
+        return [(keys["thumb"], f"图案 {code}")]
+    if not pattern or pattern.get("data") is None:
+        return None
+    try:
+        thumb = images.thumbnail_jpeg(pattern["data"])
+    except Exception:  # noqa: BLE001 - 图打不开就不放缩略图
+        return None
+    key = notify.upload_image(ctx, thumb, f"{code}.jpg")
+    if not key:
+        return None
+    keys["thumb"] = key
+    return [(key, f"图案 {code}")]
+
+
+def _pack_of(ctx: Ctx, event: dict[str, Any]) -> dict[str, Any] | None:
+    """这一款的规格图案包（size_packs 那一行；没开 temu.listed.sizes 时为 None）。开着却还没进队的补排进队。"""
+    from . import size_packs  # 规格图案依赖已上架的款，放到用时再导入
+
+    if not size_packs.enabled(ctx):
+        return None
+    pack = size_packs.get(ctx, event["code"])
+    if pack is None:
+        size_packs.enqueue(ctx, [event["code"]])
+        size_packs.kick(ctx)
+        pack = size_packs.get(ctx, event["code"]) or {"code": event["code"], "state": "queued"}
+    return pack
+
+
+def _pack_waiting(ctx: Ctx, event: dict[str, Any], pack: dict[str, Any] | None, now: dt.datetime) -> bool:
+    """卡片还要不要等规格图案包：包还在做、进队还不到 wait_minutes。"""
+    from . import size_packs  # 同上
+
+    if pack is None or pack.get("state") not in size_packs.PENDING_STATES:
         return False
-    if not _in_window(_local(ctx, now), settings["active_hours"]):
-        return False
-    last = parse_iso(ctx.db.get_meta(META_TODO_AT))
-    # 定时器每分钟一跳，留 30 秒余量，免得刚好差几秒被推迟一整轮
-    return not last or now - last >= dt.timedelta(
-        minutes=settings["interval_minutes"], seconds=-30
+    queued = parse_iso(event.get("queued_at"))
+    return queued is not None and now - queued < dt.timedelta(minutes=size_packs.wait_minutes(ctx))
+
+
+def _pack_lines(ctx: Ctx, pack: dict[str, Any] | None) -> list[str]:
+    """卡片上规格图那一两行：做好了写拉伸还是裁切、为什么；还在做、没做成各一句；没开、没有图案不写。"""
+    from . import size_packs  # 同上
+
+    state = (pack or {}).get("state")
+    if pack is None or state == "none":
+        return []
+    if state == "ok":
+        lines = [f"- 规格图（{size_packs.pack_label(pack)}）：{size_packs.method_text(pack)}"]
+        if int(pack.get("bytes") or 0) > notify.FILE_MAX_BYTES:
+            lines.append(f"- 规格图包 {_size_text(int(pack['bytes']))}，超过飞书文件上限不直接发，点「规格图案」下载")
+        return lines
+    if state == "gave_up":
+        return [
+            f"- 规格图没做成：{clip(pack.get('last_error') or '', 60)}"
+            f"（在 POD 对话里说「{pack.get('code')} 重做规格图」）"
+        ]
+    return ["- 规格图还在做，做好了单独发"]
+
+
+def _first_sale_card(
+    ctx: Ctx, event: dict[str, Any], detail: dict[str, Any], pack: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """一款新动销一张卡：店、首单、动销天数、件数，所在表格，图案缩略图，规格图怎么做的；
+    按钮「下载图案」「规格图案」「打开表格」「打开工作台」。"""
+    lines = [_first_line(ctx, event)]
+    table = detail.get("table")
+    if table:
+        lines.append(f"- 所在表格：{table[0]}")
+    pattern = detail.get("pattern")
+    if pattern and not _file_fits(pattern):
+        lines.append(f"- 图案原图 {_size_text(pattern['bytes'])}，超过飞书文件上限不直接发，点「下载图案」下载")
+    elif not pattern and detail.get("no_pattern"):
+        lines.append("- 这款对不上图案管线任务（回填的老款），没有图案")
+    elif not pattern:
+        lines.append("- 图案还没拿到，拿到后单独发原图")
+    lines += _pack_lines(ctx, pack)
+    links = []
+    if detail.get("pattern_url"):
+        links.append(("下载图案", detail["pattern_url"], "primary"))
+    if pack and pack.get("state") == "ok" and pack.get("url"):
+        links.append(("规格图案", pack["url"], "default"))
+    if table:
+        links.append(("打开表格", table[1], "default"))
+    return _card(
+        f"新动销｜{event['code']}",
+        lines,
+        buttons=[("打开工作台", {"action": notify.CARD_ACTION_DASHBOARD}, "default")],
+        links=links or None,
+        images=_pattern_thumb(ctx, event, pattern),
     )
 
 
+def _pack_card(ctx: Ctx, event: dict[str, Any], pack: dict[str, Any]) -> dict[str, Any]:
+    """新动销卡片发出去时规格图还没做好，做好（或没做成）后补的那张「规格图案｜货号」。"""
+    who = _who(event["code"], event.get("store") or "")
+    ok = pack.get("state") == "ok"
+    lines = [f"- {who} 的规格图{'做好了' if ok else '没做成'}", *_pack_lines(ctx, pack)]
+    if pack.get("state") == "none":
+        lines.append(f"- {clip(pack.get('last_error') or '这款没有图案', 80)}")
+    return _card(
+        f"规格图案｜{event['code']}",
+        lines,
+        buttons=[("打开工作台", {"action": notify.CARD_ACTION_DASHBOARD}, "default")],
+        links=[("规格图案", pack["url"], "primary")] if ok and pack.get("url") else None,
+    )
+
+
+def _pattern_payload(ctx: Ctx, event: dict[str, Any], detail: dict[str, Any]) -> dict[str, Any]:
+    """卡片后面那条图案原图（JPG）文件发什么：{key} 传好了（file_key 记在 keys 里，各人共用）；{done: 原因} 这一款不发
+    文件；{retry: 原因, counts: 算不算一次失败} 下一分钟再试。"""
+    keys = event.setdefault("keys", {})
+    if keys.get("file"):
+        return {"key": keys["file"]}
+    pattern = detail.get("pattern")
+    if pattern is None:
+        if detail.get("no_pattern"):
+            return {"done": "no_pattern"}
+        # 还没拿到图案（链接没签到、文件还没传好）不算失败，一直等到新鲜窗口过去；读不到、下不来才算一次
+        return {"retry": detail.get("error") or "图案还没拿到", "counts": bool(detail.get("error"))}
+    if not _file_fits(pattern):
+        return {"done": notify.TOO_LARGE}
+    try:
+        keys["file"] = notify.upload_file(ctx, pattern["data"], pattern["filename"])
+    except notify.NotifyError as exc:
+        return {"retry": str(exc)[:200], "counts": True}
+    return {"key": keys["file"]}
+
+
+def _zip_payload(ctx: Ctx, event: dict[str, Any], pack: dict[str, Any]) -> dict[str, Any]:
+    """规格图案压缩包发什么（口径同 _pattern_payload）：超过飞书文件上限的不发（卡片上有「规格图案」按钮）。"""
+    from . import size_packs  # 同上
+
+    keys = event.setdefault("keys", {})
+    if keys.get("pack") and keys.get("pack_path") == pack.get("path"):
+        return {"key": keys["pack"]}
+    if int(pack.get("bytes") or 0) > notify.FILE_MAX_BYTES:
+        return {"done": notify.TOO_LARGE}
+    try:
+        data = size_packs.read_zip(ctx, pack)
+        key = notify.upload_file(ctx, data, size_packs.zip_filename(event["code"]))
+    except Exception as exc:  # noqa: BLE001 - 读不回、传不上：下一分钟再试，算一次失败
+        return {"retry": f"{type(exc).__name__}: {exc}"[:200], "counts": True}
+    keys.update(pack=key, pack_path=pack.get("path"))
+    return {"key": key}
+
+
+def flush_first_sales(ctx: Ctx, now: dt.datetime | None = None) -> dict[str, Any]:
+    """把记下的新动销一款一款、一人一人发出去：卡片（开着规格图时先等包，最多 wait_minutes）→ 图案原图 JPG → 规格图案
+    压缩包（卡片发出时包还没好，好了先补一张卡）。哪一步没发出去下一分钟只补那一步，一个人失败满 _FILE_TRIES 次不再给他发；
+    过了新鲜窗口的丢掉。拉底账和定时器两个入口都会调，靠 SALES_LEASE 只让一个在发。"""
+    if not enabled(ctx):
+        return {"sent": False, "reason": "不是精简通知"}
+    if not (ctx.setting("notify.feishu", {}) or {}).get("enabled"):
+        return {"sent": False, "reason": "notify.feishu.enabled 为 false"}
+    if not loads(ctx.db.get_meta(META_SALES_PENDING), []):
+        return {"sent": False, "reason": "没有新动销"}
+    if not lease.take(ctx, SALES_LEASE, SALES_LEASE_SECONDS):
+        return {"sent": False, "reason": "另一个进程正在发新动销"}
+    try:
+        return _flush_sales(ctx, now or utcnow())
+    finally:
+        lease.drop(ctx, SALES_LEASE)
+
+
+def _sale_done(event: dict[str, Any], targets: list[dict[str, Any]]) -> bool:
+    progress = event.get("to") or {}
+    return all((progress.get(t["key"]) or {}).get("done") for t in targets)
+
+
+def _flush_sales(ctx: Ctx, now: dt.datetime) -> dict[str, Any]:
+    hours = sales_settings(ctx)["fresh_hours"]
+    targets = receivers(ctx)
+    events = [e for e in loads(ctx.db.get_meta(META_SALES_PENDING), []) or [] if _sale_fresh(e, now, hours)]
+    counts = {"cards": 0, "files": 0, "packs": 0}
+    errors: list[dict[str, Any]] = []
+
+    def save() -> None:
+        _save_sales(ctx, [e for e in events if not _sale_done(e, targets)])
+
+    save()
+    for event in events:
+        lease.take(ctx, SALES_LEASE, SALES_LEASE_SECONDS)
+        for key in _LEGACY_PROGRESS:
+            event.pop(key, None)
+        progress = event.setdefault("to", {})
+        todo = [t for t in targets if not (progress.get(t["key"]) or {}).get("done")]
+        if not todo:
+            continue
+        pack = _pack_of(ctx, event)
+        if not any(p.get("card") for p in progress.values()) and _pack_waiting(ctx, event, pack, now):
+            continue
+        # 这一款这一分钟各人共用的：详情（图案、链接、表格）、卡片、文件 key，用到才算
+        shared: dict[str, Any] = {}
+        for target in todo:
+            mine = progress.setdefault(target["key"], {})
+            result = _deliver(ctx, event, target, mine, pack, shared)
+            for name in counts:
+                counts[name] += result.get(name, 0)
+            if result.get("error"):
+                errors.append({"code": event["code"], "to": _who_text(target), "error": result["error"]})
+            save()
+    out: dict[str, Any] = {
+        "sent": bool(sum(counts.values())),
+        "count": counts["cards"],
+        "files": counts["files"],
+        "packs": counts["packs"],
+    }
+    if errors:
+        out["errors"] = errors[:5]
+    if not events:
+        out["reason"] = "没有新动销"
+    return out
+
+
+def _deliver(
+    ctx: Ctx,
+    event: dict[str, Any],
+    target: dict[str, Any],
+    mine: dict[str, Any],
+    pack: dict[str, Any] | None,
+    shared: dict[str, Any],
+) -> dict[str, Any]:
+    """给一个人发这一款还没发的：卡片 → 图案原图 → 规格图案（卡片发出时包还没好的，好了先补一张卡）。
+    mine 是这个人的进度：card（with_pack / no_pack）、file、follow、pack、fails、error、done。返回这一次发出去几样。"""
+    from . import size_packs  # 规格图案依赖已上架的款，放到用时再导入
+
+    out: dict[str, Any] = {}
+    to = target["to"]
+
+    def detail() -> dict[str, Any]:
+        if "detail" not in shared:
+            shared["detail"] = _sale_detail(ctx, event)
+        return shared["detail"]
+
+    def failed(error: str, counts: bool = True) -> dict[str, Any]:
+        mine["error"] = error[:200]
+        if counts:
+            mine["fails"] = int(mine.get("fails") or 0) + 1
+            if mine["fails"] >= _FILE_TRIES:
+                mine["done"] = "gave_up"
+        out["error"] = error[:200]
+        return out
+
+    if not mine.get("card"):
+        if "card" not in shared:
+            shared["card"] = _first_sale_card(ctx, event, detail(), pack)
+        sent = _send(ctx, shared["card"], to=to)
+        if not sent.get("sent"):
+            return failed(str(sent.get("error") or sent.get("reason") or "卡片没发出去"))
+        mine["card"] = "with_pack" if pack is None or pack.get("state") in size_packs.FINAL_STATES else "no_pack"
+        out["cards"] = 1
+    if not mine.get("file"):
+        if "file" not in shared:
+            shared["file"] = _pattern_payload(ctx, event, detail())
+        payload = shared["file"]
+        if "retry" in payload:
+            return failed(payload["retry"], payload["counts"])
+        if "done" in payload:
+            mine["file"] = payload["done"]
+        else:
+            try:
+                notify.send_file_key(ctx, payload["key"], to=to)
+            except notify.NotifyError as exc:
+                return failed(str(exc))
+            mine["file"] = "sent"
+            out["files"] = 1
+    if not mine.get("pack"):
+        state = (pack or {}).get("state")
+        if pack is None:
+            mine["pack"] = "skipped"
+        elif state in size_packs.PENDING_STATES:
+            # 包还在做：这个人先停在这一步，下一分钟再看
+            return out
+        else:
+            if mine.get("card") == "no_pack" and state in ("ok", "gave_up") and not mine.get("follow"):
+                if "pack_card" not in shared:
+                    shared["pack_card"] = _pack_card(ctx, event, pack)
+                sent = _send(ctx, shared["pack_card"], to=to)
+                if not sent.get("sent"):
+                    return failed(str(sent.get("error") or sent.get("reason") or "卡片没发出去"))
+                mine["follow"] = True
+            if state != "ok":
+                mine["pack"] = state
+            else:
+                if "zip" not in shared:
+                    shared["zip"] = _zip_payload(ctx, event, pack)
+                payload = shared["zip"]
+                if "retry" in payload:
+                    return failed(payload["retry"], payload["counts"])
+                if "done" in payload:
+                    mine["pack"] = payload["done"]
+                else:
+                    try:
+                        notify.send_file_key(ctx, payload["key"], to=to)
+                    except notify.NotifyError as exc:
+                        return failed(str(exc))
+                    mine["pack"] = "sent"
+                    out["packs"] = 1
+    if mine.get("card") and mine.get("file") and mine.get("pack"):
+        mine["done"] = True
+        mine.pop("error", None)
+    return out
+
+
+def send_pack(ctx: Ctx, code: str, targets: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """发一张「规格图案｜货号」和压缩包：人手动重出后发给每个接收人（`temu listed sizes <货号> --notify`）；
+    targets（receivers 那样的 [{key, to, name}]）给了就只发给这些人（对话框里谁要的发给谁）。没做成、没有图案的发说明。"""
+    from . import listed_table, size_packs  # 已上架的款、规格图案依赖本模块的上游，放到用时再导入
+
+    pack = size_packs.get(ctx, code)
+    if not pack or pack.get("state") not in ("ok", "gave_up", "none"):
+        return {"sent": False, "reason": "规格图案包还没做好"}
+    found = listed_table.rows(ctx, code=code)
+    event: dict[str, Any] = {"code": code, "store": _store_name(found[0]) if found else ""}
+    payload = _zip_payload(ctx, event, pack) if pack["state"] == "ok" else {"done": pack["state"]}
+    card = _pack_card(ctx, event, pack)
+    got = 0
+    errors = []
+    for target in receivers(ctx) if targets is None else targets:
+        sent = _send(ctx, card, to=target["to"])
+        if not sent.get("sent"):
+            errors.append({"to": _who_text(target), "error": str(sent.get("error") or sent.get("reason"))[:200]})
+            continue
+        got += 1
+        if "key" in payload:
+            try:
+                notify.send_file_key(ctx, payload["key"], to=target["to"])
+            except notify.NotifyError as exc:
+                errors.append({"to": _who_text(target), "error": str(exc)[:200]})
+    out: dict[str, Any] = {"sent": bool(got), "receivers": got}
+    if "retry" in payload:
+        out["zip_error"] = payload["retry"]
+    if errors:
+        out["errors"] = errors[:5]
+    return out
+
+
 def run_schedule(ctx: Ctx, now: dt.datetime | None = None) -> dict[str, Any]:
-    """网关定时器每分钟调一次（tick --auto，brief 时）：到了总结时刻发状态总结；
-    否则到了提醒间隔、在提醒时段里、有待办就发待办提醒。没到点返回空 dict。"""
+    """网关定时器每分钟调一次（tick --auto，brief 时）：先补发没发出去的新动销，再到了报告时刻发动销报告，最后看每日销量、
+    停单提醒和排队卡。没到点、也没有待发的新动销时返回空 dict。待办不再自动发。"""
     now = now or utcnow()
     out: dict[str, Any] = {}
+    try:
+        sales = flush_first_sales(ctx, now)
+    except Exception as exc:  # noqa: BLE001 - 补发失败不挡这一分钟的报告
+        out["sales_error"] = f"{type(exc).__name__}: {exc}"[:300]
+    else:
+        if sales.get("sent"):
+            out["sales"] = {
+                "sent": True,
+                "count": sales.get("count"),
+                "files": sales.get("files"),
+                "packs": sales.get("packs"),
+            }
     slot = _latest_slot(ctx, now)
     recorded = ctx.db.get_meta(META_DIGEST_SLOT)
     if recorded is None:
@@ -821,17 +1362,29 @@ def run_schedule(ctx: Ctx, now: dt.datetime | None = None) -> dict[str, Any]:
                 slot or f"{_local(ctx, now):%Y-%m-%d %H:%M} 开始",
             )
     elif slot and recorded != slot:
-        # 先记再发：发不出去也不在之后每分钟重试刷屏；总结里已经列了待办，这一个间隔里不再单独提醒
+        # 先记再发：发不出去也不在之后每分钟重试刷屏
+        since = _slot_since(ctx, recorded, now)
         with ctx.db.tx() as conn:
             ctx.db.set_meta(conn, META_DIGEST_SLOT, slot)
-            ctx.db.set_meta(conn, META_TODO_AT, iso(now))
-        out["digest"] = {"slot": slot, **send_digest(ctx, now)}
-        return out
-    settings = todo_settings(ctx)
-    if _todo_due(ctx, now, settings):
-        with ctx.db.tx() as conn:
-            ctx.db.set_meta(conn, META_TODO_AT, iso(now))
-        out["todo"] = send_todo(ctx, now, settings=settings)
+        out["digest"] = {"slot": slot, **send_digest(ctx, now, since=since)}
+    from . import (
+        daily_sales,
+        orders_watch,
+        queue_view,
+    )  # 每日销量、停单提醒、排队视图依赖本模块，放到用时再导入
+
+    try:
+        out.update(daily_sales.run_schedule(ctx, now))
+    except Exception as exc:  # noqa: BLE001 - 每日销量出错不挡别的推送
+        out["daily_sales_error"] = f"{type(exc).__name__}: {exc}"[:300]
+    try:
+        out.update(orders_watch.run_schedule(ctx, now))
+    except Exception as exc:  # noqa: BLE001 - 停单提醒出错不挡别的推送
+        out["orders_watch_error"] = f"{type(exc).__name__}: {exc}"[:300]
+    try:
+        out.update(queue_view.run_schedule(ctx, now))
+    except Exception as exc:  # noqa: BLE001 - 排队卡出错不挡别的推送
+        out["queue_report_error"] = f"{type(exc).__name__}: {exc}"[:300]
     return out
 
 
@@ -869,24 +1422,15 @@ def _card(
     )
 
 
-def _plan_card(
-    ctx: Ctx, plan: dict[str, Any], title: str, family: str | None, *, note: str = ""
-) -> dict[str, Any]:
+def _plan_card(ctx: Ctx, plan: dict[str, Any], title: str, family: str | None, *, note: str = "") -> dict[str, Any]:
     """策划结果：自动确认了就一行「n 个方向、约 m 张图，开始出图」；要人挑、没策划出方向时两行。"""
     accepted = int(plan.get("accepted") or 0)
     auto = plan.get("auto")
     if accepted and auto:
-        line = (
-            f"{auto.get('picked') or accepted} 个方向、约 {auto.get('images') or 0} 张图，"
-            f"{_auto_text(auto)}{note}"
-        )
+        line = f"{auto.get('picked') or accepted} 个方向、约 {auto.get('images') or 0} 张图，{_auto_text(auto)}{note}"
         return _card(title, [line])
     if accepted:
-        reason = (
-            f"自动确认没成功：{clip(plan['auto_error'], 60)}"
-            if plan.get("auto_error")
-            else "自动确认关着：点「去挑选」勾要出图的方向"
-        )
+        reason = f"自动确认没成功：{clip(plan['auto_error'], 60)}" if plan.get("auto_error") else "自动确认关着：点「去挑选」勾要出图的方向"
         return _card(
             title,
             [f"{accepted} 个方向等你挑选{note}", reason],
@@ -904,24 +1448,16 @@ def _plan_card(
         why = "探索空间已耗尽，要新方向或新参考图"
     elif plan.get("failed_groups"):
         why = "这几块没策划出来：" + "、".join(plan["failed_groups"][:3])
-    buttons = (
-        [("任务明细", {"action": ui.ACTION_HISTORY, "family": family}, "primary")]
-        if family
-        else None
-    )
+    buttons = [("任务明细", {"action": ui.ACTION_HISTORY, "family": family}, "primary")] if family else None
     return _card(
-        f"没有策划出新方向｜{subject_label(ctx, family)}".rstrip("｜")
-        if family
-        else title,
+        f"没有策划出新方向｜{subject_label(ctx, family)}".rstrip("｜") if family else title,
         [f"{why}{note}", "在任务明细里写一句想要的方向再策划"],
         level="attention",
         buttons=buttons,
     )
 
 
-def _family_card(
-    ctx: Ctx, kind: str, subject: str, summary: dict[str, Any]
-) -> dict[str, Any]:
+def _family_card(ctx: Ctx, kind: str, subject: str, summary: dict[str, Any]) -> dict[str, Any]:
     """拆解 / 修订做完：带着自动策划的结果一行说完；没策划成时写原因、给「重新策划」。"""
     family = summary.get("family_id")
     task = task_label(ctx, subject)
@@ -938,13 +1474,17 @@ def _family_card(
         title = f"拆解完成｜{task}"
     else:
         version = summary.get("family_version")
-        title = f"系列已修订｜{subject_label(ctx, family)}" + (
-            f" v{version}" if version else ""
-        )
+        title = f"系列已修订｜{subject_label(ctx, family)}" + (f" v{version}" if version else "")
     plan = summary.get("plan") or {}
-    note = (
-        "（画面描述没写成，策划先按拆解写）" if summary.get("description_error") else ""
-    )
+    notes = [
+        text
+        for key, text in (
+            ("pattern_error", "图案提取被拒，改用原图"),
+            ("description_error", "画面描述没写成，策划先按拆解写"),
+        )
+        if summary.get(key)
+    ]
+    note = f"（{'；'.join(notes)}）" if notes else ""
     if plan.get("accepted"):
         return _plan_card(ctx, plan, title, family, note=note)
     if summary.get("plan_error") or plan:
@@ -956,11 +1496,7 @@ def _family_card(
                 "点「重新策划」再试一次",
             ],
             level="attention",
-            buttons=[
-                ("重新策划", {"action": "pod_plan", "family_id": family}, "primary")
-            ]
-            if family
-            else None,
+            buttons=[("重新策划", {"action": "pod_plan", "family_id": family}, "primary")] if family else None,
         )
     return _card(
         title,
@@ -982,9 +1518,7 @@ def _fix_card(ctx: Ctx, asset_id: str) -> dict[str, Any]:
         "SELECT asset_id FROM assets WHERE parent_asset_id = ? ORDER BY asset_id DESC LIMIT 1",
         (asset_id,),
     )
-    asset = ctx.db.q1(
-        "SELECT status, qc_json FROM assets WHERE asset_id = ?", (asset_id,)
-    )
+    asset = ctx.db.q1("SELECT status, qc_json FROM assets WHERE asset_id = ?", (asset_id,))
     failed = (loads(asset["qc_json"], {}) or {}).get("fix_failed") if asset else None
     name = labels.asset(ctx, asset_id)
     if child:
@@ -1004,17 +1538,11 @@ def _fix_card(ctx: Ctx, asset_id: str) -> dict[str, Any]:
     return _card(f"修改还没完成｜{name}", ["下一轮出图会接着做"])
 
 
-def _accept_card(
-    ctx: Ctx, kind: str, seed_id: str, summary: dict[str, Any]
-) -> dict[str, Any]:
+def _accept_card(ctx: Ctx, kind: str, seed_id: str, summary: dict[str, Any]) -> dict[str, Any]:
     """选款完成 / 先出套图：选中几张、没选几张、几款开始出套图，一行说完；套图没开始时两行。"""
     task = task_label(ctx, seed_id)
     info = summary.get("scenes") or {}
-    links = (
-        [("候选表", summary["table_url"], "default")]
-        if summary.get("table_url")
-        else None
-    )
+    links = [("候选表", summary["table_url"], "default")] if summary.get("table_url") else None
     if kind == "accept":
         title = f"选款完成｜{task}"
         line = f"选中 {summary.get('approved', 0)} · 没选 {summary.get('rejected', 0)}"
@@ -1023,11 +1551,7 @@ def _accept_card(
             line += f" · {later} 张新图留到下次"
     else:
         title = f"先出套图｜{task}"
-        line = (
-            f"定为选中 {summary.get('approved', 0)} 张"
-            if summary.get("picked")
-            else "候选表里没有勾上、出了图的款"
-        )
+        line = f"定为选中 {summary.get('approved', 0)} 张" if summary.get("picked") else "候选表里没有勾上、出了图的款"
     if info.get("error"):
         return _card(
             title,
@@ -1044,12 +1568,8 @@ def _describe_card(ctx: Ctx, subject: str, summary: dict[str, Any]) -> dict[str,
     if "described" in summary:
         done = summary.get("described") or []
         failed = summary.get("failed") or []
-        line = f"补写了 {len(done)} 张" + (
-            f"，{len(failed)} 张没写成" if failed else ""
-        )
-        return _card(
-            "画面描述已补写", [line], level="attention" if failed else "normal"
-        )
+        line = f"补写了 {len(done)} 张" + (f"，{len(failed)} 张没写成" if failed else "")
+        return _card("画面描述已补写", [line], level="attention" if failed else "normal")
     task = task_label(ctx, subject)
     if summary.get("skipped"):
         return _card(f"画面描述｜{task}", [clip(summary["skipped"], _ERROR_CHARS)])
@@ -1060,9 +1580,7 @@ def _describe_card(ctx: Ctx, subject: str, summary: dict[str, Any]) -> dict[str,
     return _card(f"画面描述已写好｜{task}", [line])
 
 
-def _done_card(
-    ctx: Ctx, task: dict[str, Any], summary: dict[str, Any]
-) -> dict[str, Any] | None:
+def _done_card(ctx: Ctx, task: dict[str, Any], summary: dict[str, Any]) -> dict[str, Any] | None:
     kind, subject = task["kind"], task.get("subject") or ""
     if kind in AUTO_KINDS:
         return None
@@ -1070,24 +1588,18 @@ def _done_card(
         return _family_card(ctx, kind, subject, summary)
     if kind == "plan":
         title = f"策划完成｜{subject_label(ctx, summary.get('batch_id') or subject)}"
-        return _plan_card(
-            ctx, summary, title, summary.get("family_id") or subject or None
-        )
+        return _plan_card(ctx, summary, title, summary.get("family_id") or subject or None)
     if kind == "derive":
         plans = summary.get("plans") or []
         if not plans:
-            reasons = "；".join(
-                str(s.get("reason") or "") for s in summary.get("skipped") or []
-            )
+            reasons = "；".join(str(s.get("reason") or "") for s in summary.get("skipped") or [])
             return _card(
                 f"二次大变化没策划出来｜{labels.ref(ctx, subject)}".rstrip("｜"),
                 [clip(reasons, _ERROR_CHARS) or "没有该派生的批次"],
                 level="attention",
             )
         plan = plans[0]
-        title = (
-            f"二次大变化策划完成｜{subject_label(ctx, plan.get('batch_id') or subject)}"
-        )
+        title = f"二次大变化策划完成｜{subject_label(ctx, plan.get('batch_id') or subject)}"
         return _plan_card(ctx, plan, title, plan.get("family_id"))
     if kind == "fix":
         # 多工位的 worker 每改完一张就回过一行（fix_cards，见 fix_finished），这里不再重复
@@ -1097,9 +1609,7 @@ def _done_card(
     if kind in ("accept", "dispatch"):
         return _accept_card(ctx, kind, subject, summary)
     if kind == "extract":
-        line = "之后的图生图按新图案出" + (
-            f"（{summary['model']}）" if summary.get("model") else ""
-        )
+        line = "之后的图生图按新图案出" + (f"（{summary['model']}）" if summary.get("model") else "")
         return _card(
             f"图案已重新提取｜{task_label(ctx, subject)}",
             [line],
@@ -1111,22 +1621,16 @@ def _done_card(
     return _card(f"{label}完成｜{labels.ref(ctx, subject)}".rstrip("｜"), ["做完了"])
 
 
-def _failure_card(
-    ctx: Ctx, task: dict[str, Any], summary: dict[str, Any]
-) -> dict[str, Any]:
+def _failure_card(ctx: Ctx, task: dict[str, Any], summary: dict[str, Any]) -> dict[str, Any]:
     """两行红卡：出了什么错、该怎么办。"""
     kind, subject = task["kind"], task.get("subject") or ""
     label = bg.KIND_LABELS.get(kind, kind)
     error = str(summary.get("error") or "未知错误")
     detail = str(summary.get("detail") or "")
-    reason = clip(
-        f"{error}：{detail}" if detail and detail not in error else error, _ERROR_CHARS
-    )
+    reason = clip(f"{error}：{detail}" if detail and detail not in error else error, _ERROR_CHARS)
     hint = _FAILURE_HINTS.get(kind, "").format(subject=subject)
     if not hint:
-        hint = "在 POD 对话里问原因" + (
-            f"（{task['task_id']}）" if task.get("task_id") else ""
-        )
+        hint = "在 POD 对话里问原因" + (f"（{task['task_id']}）" if task.get("task_id") else "")
     return _card(
         f"{label}失败｜{labels.ref(ctx, subject)}".rstrip("｜"),
         [reason, hint],
@@ -1134,90 +1638,29 @@ def _failure_card(
     )
 
 
-def brief_bg_card(
-    ctx: Ctx, task: dict[str, Any], summary: dict[str, Any], *, ok: bool
-) -> dict[str, Any] | None:
+def brief_bg_card(ctx: Ctx, task: dict[str, Any], summary: dict[str, Any], *, ok: bool) -> dict[str, Any] | None:
     """后台任务结束时的卡片（精简）：人发起的回一行，要人接着处理的和失败两行；程序自己推进的成功时为 None。"""
     if not ok:
         return _failure_card(ctx, task, summary)
     return _done_card(ctx, task, summary)
 
 
-def _alert_signature(task: dict[str, Any], summary: dict[str, Any]) -> str:
-    return sha256_text(
-        canonical_json(
-            [
-                task["kind"],
-                task.get("subject"),
-                summary.get("error"),
-                summary.get("detail"),
-            ]
-        )
-    )[:16]
-
-
-def _recent_alert(ctx: Ctx, signature: str, now: dt.datetime) -> bool:
-    hours = float(ctx.setting("notify.renotify_hours", 6))
-    seen = loads(ctx.db.get_meta(META_ALERTS), {}) or {}
-    at = parse_iso(seen.get(signature))
-    return bool(at and now - at < dt.timedelta(hours=hours))
-
-
-def _remember_alert(ctx: Ctx, signature: str, now: dt.datetime) -> None:
-    seen = loads(ctx.db.get_meta(META_ALERTS), {}) or {}
-    seen[signature] = iso(now)
-    kept = dict(sorted(seen.items(), key=lambda kv: kv[1])[-_ALERTS_KEPT:])
-    with ctx.db.tx() as conn:
-        ctx.db.set_meta(conn, META_ALERTS, dumps(kept))
-
-
-def bg_finished(
-    ctx: Ctx, task: dict[str, Any], summary: dict[str, Any], *, ok: bool
-) -> dict[str, Any]:
-    """后台任务结束（精简通知时由 notify.bg_finished 转来）：按上面的规则发或不发。"""
-    card = brief_bg_card(ctx, task, summary, ok=ok)
-    if card is None:
-        return {"sent": False, "reason": QUIET}
-    auto = task["kind"] in AUTO_KINDS
-    now = utcnow()
-    signature = _alert_signature(task, summary) if not ok and auto else None
-    if signature and _recent_alert(ctx, signature, now):
-        hours = float(ctx.setting("notify.renotify_hours", 6))
-        return {"sent": False, "reason": f"同样的出错 {hours:g} 小时内发过"}
-    sent = _send(ctx, card)
-    if signature and sent.get("sent"):
-        _remember_alert(ctx, signature, now)
-    return sent
+def bg_finished(ctx: Ctx, task: dict[str, Any], summary: dict[str, Any], *, ok: bool) -> dict[str, Any]:
+    """后台任务结束（精简通知时由 notify.bg_finished 转来）：不发。失败留在下一张动销报告的异常里。"""
+    del task, summary, ok
+    return {"sent": False, "reason": QUIET}
 
 
 def fix_finished(ctx: Ctx, asset_id: str) -> dict[str, Any]:
-    """worker 的工位改完一张选款里要求修改的图（精简通知时由 notify.fix_finished 转来）：一行回执。"""
-    return _send(ctx, _fix_card(ctx, asset_id))
+    """worker 的工位改完一张选款里要求修改的图：精简通知时不发。"""
+    del asset_id
+    return {"sent": False, "reason": QUIET}
 
 
-def failed_sets_card(
-    ctx: Ctx, seed_id: str, sets: list[dict[str, Any]]
-) -> dict[str, Any] | None:
-    """这一轮出完的套图里有没出成的（人取消的不算）：一个任务一张两行红卡；都出成了返回 None（进状态总结）。"""
-    bad = [r for r in sets if r["status"] == "failed"]
-    if not bad:
-        return None
-    names = labels.assets(ctx, [r["asset_id"] for r in bad])
-    shown = "、".join(
-        names.get(r["asset_id"], {}).get("label") or r["asset_id"] for r in bad[:3]
-    )
-    if len(bad) > 3:
-        shown += f" 等 {len(bad)} 款"
-    error = next((r["last_error"] for r in bad if r["last_error"]), None)
-    return _card(
-        f"套图没出成｜{task_label(ctx, seed_id)}",
-        [
-            f"{len(bad)} 款没出成：{clip(shown, _NAME_CHARS)}"
-            + (f"（{clip(error, 50)}）" if error else ""),
-            "任务列表点「出套图」重出，或在 POD 对话说「IMG… 重新出套图」",
-        ],
-        level="alert",
-    )
+def failed_sets_card(ctx: Ctx, seed_id: str, sets: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """精简通知时不发套图红卡：还停在失败的写进动销报告。"""
+    del ctx, seed_id, sets
+    return None
 
 
 # ---------------------------------------------------------------- 自检

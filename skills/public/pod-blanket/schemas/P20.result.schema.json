@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "P20 节日与中文字识别 result",
+  "type": "object",
+  "required": ["holiday", "chinese_text"],
+  "properties": {
+    "holiday": {
+      "type": ["object", "null"],
+      "required": ["name", "name_en"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": 12, "description": "中文节日名，如「圣诞节」「春节」"},
+        "name_en": {"type": "string", "minLength": 1, "maxLength": 40, "description": "英文通用名，如 Christmas、Lunar New Year"},
+        "evidence": {"type": "string", "description": "看得见的依据，不超过 60 个字"}
+      }
+    },
+    "chinese_text": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["text"],
+        "properties": {
+          "text": {"type": "string", "minLength": 1, "description": "照抄画面上的汉字原文"},
+          "where": {"type": ["string", "null"], "description": "在画面哪里，不超过 20 个字"},
+          "unit_id": {"type": ["string", "null"], "description": "照抄 text_units 里的编号；对不上写 null"}
+        }
+      }
+    },
+    "notes": {"type": "string"}
+  }
+}

@@ -2,20 +2,25 @@
 
 凭证 FEISHU_APP_ID / FEISHU_APP_SECRET 放在 secrets.env；接收方在 podflow.yaml 的 notify.feishu。
 通知优先发交互卡片（带「打开工作台」「查看待审」按钮），发送失败时回落成纯文本。
+配了推送群（notify.push_group，2026-11-20）时，没指定接收人的消息和动销推送都发到群里，群里的卡片只留链接按钮。
 """
 
 from __future__ import annotations
 
 import datetime as dt
 import json
+import logging
+import sqlite3
 from typing import Any
 
 import httpx
 
 from . import bg, directions, feishu, images, labels, store, ui
+from .config import ConfigError
 from .context import Ctx
+from .db import log_event
 from .stages.common import pattern_path, subject_label, task_label
-from .util import canonical_json, dumps, loads, now_iso, parse_iso, sha256_text, utcnow
+from .util import canonical_json, dumps, iso, loads, now_iso, parse_iso, sha256_text, utcnow
 
 # 按钮回调由 DeerFlow fork 的飞书渠道处理（backend/app/channels/fork/pod_cards.py），两边的动作名必须一致
 CARD_ACTION_DASHBOARD = "pod_dashboard"
@@ -33,19 +38,280 @@ class NotifyError(RuntimeError):
     pass
 
 
-def _send(ctx: Ctx, msg_type: str, content: dict[str, Any]) -> dict[str, Any]:
+logger = logging.getLogger(__name__)
+
+PUSH_GROUP_SETTING = "notify.push_group"
+
+
+def push_group(ctx: Ctx) -> dict[str, str] | None:
+    """推送群（notify.push_group，2026-11-20 用户定：主动推送都发到五个人共用的群，单聊只喂图、查款）：{name, chat_id}。
+    没配或 chat_id 留空为 None；只写一个字符串时当 chat_id。写错抛 ConfigError。"""
+    raw = ctx.setting(PUSH_GROUP_SETTING)
+    if raw in (None, ""):
+        return None
+    entry = {"chat_id": raw} if isinstance(raw, str) else raw
+    if not isinstance(entry, dict):
+        raise ConfigError(f"{PUSH_GROUP_SETTING} 要写成 {{name, chat_id}}：{raw!r}")
+    chat_id = str(entry.get("chat_id") or "").strip()
+    if not chat_id:
+        return None
+    if not chat_id.startswith("oc_"):
+        raise ConfigError(
+            f"{PUSH_GROUP_SETTING}.chat_id 要写群的 chat_id（oc_ 开头）：{chat_id!r}"
+        )
+    return {
+        "chat_id": chat_id,
+        "name": str(entry.get("name") or "").strip() or "推送群",
+    }
+
+
+def _callback_button(item: Any) -> bool:
+    """点了要网关处理的按钮：带 value、不带 url（新版卡片是 behaviors 里有 callback、没有 open_url）。"""
+    if (
+        not isinstance(item, dict)
+        or item.get("tag") != "button"
+        or item.get("url")
+        or item.get("multi_url")
+    ):
+        return False
+    behaviors = [b for b in item.get("behaviors") or [] if isinstance(b, dict)]
+    if any(b.get("type") == "open_url" for b in behaviors):
+        return False
+    return "value" in item or any(b.get("type") == "callback" for b in behaviors)
+
+
+def _strip_callbacks(node: Any) -> Any:
+    if isinstance(node, dict):
+        return {key: _strip_callbacks(value) for key, value in node.items()}
+    if not isinstance(node, list):
+        return node
+    kept = []
+    for item in node:
+        if _callback_button(item):
+            continue
+        item = _strip_callbacks(item)
+        if (
+            isinstance(item, dict)
+            and item.get("tag") == "action"
+            and not item.get("actions")
+        ):
+            continue
+        kept.append(item)
+    return kept
+
+
+def group_card(card: dict[str, Any]) -> dict[str, Any]:
+    """发到推送群的卡片：去掉回调按钮（「打开工作台」「查看待审」……），链接按钮照留，按钮删空的整行去掉。
+    网关只认单聊里的卡片回调（pod_cards._pod_guard），群里点了只会弹「只在单聊里使用」。"""
+    return _strip_callbacks(card)
+
+
+# ---- 推送记录（2026-12-07，feature-plans/pod-web-console）：网页端按 push_log 原样回放飞书推送 ----
+
+PUSH_LOG_DAYS_SETTING = "notify.push_log_days"
+PUSH_LOG_DAYS_DEFAULT = 180
+# 卡片标题（文字消息取第一行）开头 → 网页上按类型筛的名字；对不上的算「其他」，文件消息是「文件」
+_PUSH_KIND_PREFIXES = (
+    ("新动销", "新动销"),
+    ("POD 新动销", "新动销"),
+    ("规格图案", "规格图案"),
+    ("POD 动销", "动销"),
+    ("POD 销量", "销量"),
+    ("POD 订单", "停单"),
+    ("订单停了", "停单"),
+    ("POD 排队", "排队"),
+    ("定制成图", "定制"),
+    ("选款表", "选款表"),
+    ("套图", "套图"),
+    ("POD 待办", "待办"),
+)
+_PUSH_KIND_WORDS = (("上架", "上架提醒"), ("建箱", "上架提醒"))
+_PUSH_TITLE_CHARS = 120
+_PUSH_ERROR_CHARS = 300
+
+
+def push_kind(msg_type: str, title: str) -> str:
+    if msg_type == "file":
+        return "文件"
+    for prefix, kind in _PUSH_KIND_PREFIXES:
+        if title.startswith(prefix):
+            return kind
+    for word, kind in _PUSH_KIND_WORDS:
+        if word in title:
+            return kind
+    return "其他"
+
+
+def _asset_keys(msg_type: str, content: Any) -> list[str]:
+    """消息里引用的飞书资源：卡片里所有 img_key，文件消息的 file_key，图片消息的 image_key（按出现顺序去重）。"""
+    keys: list[str] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key == "img_key" and isinstance(value, str) and value:
+                    keys.append(value)
+                else:
+                    walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    if msg_type == "interactive":
+        walk(content)
+    elif isinstance(content, dict):
+        for key in ("file_key", "image_key"):
+            if isinstance(content.get(key), str) and content[key]:
+                keys.append(content[key])
+    return list(dict.fromkeys(keys))
+
+
+def _push_title(msg_type: str, content: Any, file_name: str | None) -> str:
+    if msg_type == "interactive":
+        title = ((content.get("header") or {}).get("title") or {}).get("content") if isinstance(content, dict) else None
+        if not title:
+            # 没有标题栏的卡片：取第一段正文
+            title = next(
+                (
+                    e.get("content")
+                    for e in (content.get("elements") or [] if isinstance(content, dict) else [])
+                    if isinstance(e, dict) and e.get("tag") == "markdown"
+                ),
+                "",
+            )
+    elif msg_type == "text":
+        title = (content.get("text") or "") if isinstance(content, dict) else ""
+    else:
+        title = file_name or ""
+    title = str(title or "").strip().splitlines()[0] if str(title or "").strip() else ""
+    return title[:_PUSH_TITLE_CHARS]
+
+
+def _db_write(ctx: Ctx, statements: list[tuple[str, tuple[Any, ...]]]) -> None:
+    """在本线程的连接上写：调用方已经开着事务（SQLite）就并进去，否则自己开一个（Postgres 嵌套是保存点）。"""
+    conn = ctx.db.conn()
+    if isinstance(conn, sqlite3.Connection) and conn.in_transaction:
+        for sql, params in statements:
+            conn.execute(sql, params)
+        return
+    with ctx.db.tx() as c:
+        for sql, params in statements:
+            c.execute(sql, params)
+
+
+def _remember_file(ctx: Ctx, key: str, filename: str, size: int) -> None:
+    try:
+        _db_write(
+            ctx,
+            [
+                (
+                    "INSERT INTO push_files(file_key, file_name, file_size, created_at) VALUES(?, ?, ?, ?)"
+                    " ON CONFLICT(file_key) DO NOTHING",
+                    (key, filename, size, now_iso()),
+                )
+            ],
+        )
+    except Exception:  # noqa: BLE001 - 记不上只影响网页上的文件名，不能挡住发文件
+        logger.warning("push_files 没记上：%s", key, exc_info=True)
+
+
+def _record_push(
+    ctx: Ctx,
+    *,
+    msg_type: str,
+    content: dict[str, Any],
+    id_type: str,
+    receive_id: str,
+    group: dict[str, str] | None,
+    message_id: str | None,
+    error: str | None,
+) -> None:
+    """发完（成没成都算）写一行 push_log；写库出错只记日志，发消息的结果照旧返回。"""
+    try:
+        if group and (id_type, receive_id) == ("chat_id", group["chat_id"]):
+            audience = "group"
+        elif id_type == "open_id":
+            audience = "user"
+        else:
+            audience = "chat"
+        keys = _asset_keys(msg_type, content)
+        file_name = file_size = None
+        if msg_type == "file" and keys:
+            row = ctx.db.q1("SELECT file_name, file_size FROM push_files WHERE file_key = ?", (keys[0],))
+            if row:
+                file_name, file_size = row["file_name"], row["file_size"]
+        title = _push_title(msg_type, content, file_name)
+        statements: list[tuple[str, tuple[Any, ...]]] = [
+            (
+                "INSERT INTO push_log(ts, kind, title, audience, receive_id_type, receive_id, msg_type, content_json,"
+                " asset_keys, file_name, file_size, message_id, ok, error) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    now_iso(),
+                    push_kind(msg_type, title),
+                    title,
+                    audience,
+                    id_type,
+                    receive_id,
+                    msg_type,
+                    json.dumps(content, ensure_ascii=False),
+                    " ".join(keys) or None,
+                    file_name,
+                    file_size,
+                    message_id,
+                    0 if error else 1,
+                    error[:_PUSH_ERROR_CHARS] if error else None,
+                ),
+            )
+        ]
+        days = int(ctx.setting(PUSH_LOG_DAYS_SETTING, PUSH_LOG_DAYS_DEFAULT) or 0)
+        if days > 0:
+            cutoff = iso(utcnow() - dt.timedelta(days=days))
+            statements.append(("DELETE FROM push_log WHERE ts < ?", (cutoff,)))
+            statements.append(("DELETE FROM push_files WHERE created_at < ?", (cutoff,)))
+        _db_write(ctx, statements)
+    except Exception:  # noqa: BLE001 - 推送记录只给网页回放用，不能挡住发消息
+        logger.warning("push_log 没记上（%s → %s）", msg_type, receive_id, exc_info=True)
+
+
+def _send(
+    ctx: Ctx, msg_type: str, content: dict[str, Any], *, to: tuple[str, str] | None = None
+) -> dict[str, Any]:
+    """发一条消息。to = (receive_id_type, receive_id)：发给指定的人或群；不给就发推送群（notify.push_group），
+    没配推送群发 notify.feishu 配的那个。发到推送群的卡片先过 group_card。发完（成没成都算）记一行 push_log。"""
     conf = ctx.setting("notify.feishu", {}) or {}
     if not conf.get("enabled"):
         return {"sent": False, "reason": "notify.feishu.enabled 为 false"}
-    receive_id = conf.get("receive_id")
+    try:
+        group = push_group(ctx)
+    except ConfigError as exc:
+        raise NotifyError(str(exc)) from exc
+    if to is None and group:
+        to = ("chat_id", group["chat_id"])
+    id_type, receive_id = to or (
+        conf.get("receive_id_type", "chat_id"),
+        conf.get("receive_id"),
+    )
     if not receive_id:
         raise NotifyError("notify.feishu.receive_id 未配置")
+    if (
+        msg_type == "interactive"
+        and group
+        and (id_type, receive_id) == ("chat_id", group["chat_id"])
+    ):
+        content = group_card(content)
+    record = {
+        "msg_type": msg_type,
+        "content": content,
+        "id_type": id_type,
+        "receive_id": receive_id,
+        "group": group,
+    }
     try:
         with feishu.Client(ctx) as api:
             data = api.call(
                 "POST",
                 "/im/v1/messages",
-                params={"receive_id_type": conf.get("receive_id_type", "chat_id")},
+                params={"receive_id_type": id_type},
                 json={
                     "receive_id": receive_id,
                     "msg_type": msg_type,
@@ -53,16 +319,121 @@ def _send(ctx: Ctx, msg_type: str, content: dict[str, Any]) -> dict[str, Any]:
                 },
             )
     except feishu.FeishuError as exc:
+        _record_push(ctx, **record, message_id=None, error=str(exc))
         raise NotifyError(str(exc)) from exc
-    return {"sent": True, "message_id": data.get("message_id")}
+    except httpx.HTTPError as exc:
+        _record_push(ctx, **record, message_id=None, error=str(exc) or type(exc).__name__)
+        raise
+    message_id = data.get("message_id")
+    _record_push(ctx, **record, message_id=message_id, error=None)
+    return {"sent": True, "message_id": message_id}
 
 
-def send_text(ctx: Ctx, text: str) -> dict[str, Any]:
-    return _send(ctx, "text", {"text": text[:4000]})
+def send_text(ctx: Ctx, text: str, *, to: tuple[str, str] | None = None) -> dict[str, Any]:
+    return _send(ctx, "text", {"text": text[:4000]}, to=to)
 
 
-def send_card(ctx: Ctx, card: dict[str, Any]) -> dict[str, Any]:
-    return _send(ctx, "interactive", card)
+def create_group(
+    ctx: Ctx,
+    name: str,
+    members: list[str],
+    *,
+    owner: str | None = None,
+    description: str = "",
+    welcome: str = "",
+) -> dict[str, Any]:
+    """以应用身份建群（POST /im/v1/chats，要「创建群」权限 im:chat:create），机器人自动在群里。members 是 open_id，
+    owner 是群主（不给 = 第一个成员，不在成员里的补进去）。同样的群名、群主和成员 10 小时内重复执行，飞书按 uuid
+    认成同一次、不会建两个群。建好往群里发 welcome。返回 {chat_id, name, owner, members, welcome}；建群失败抛 NotifyError。"""
+    members = list(dict.fromkeys(m for m in members if m))
+    owner = owner or (members[0] if members else None)
+    if not owner:
+        raise NotifyError("建群至少要一个成员（open_id）")
+    if owner not in members:
+        members.insert(0, owner)
+    uuid = sha256_text(
+        canonical_json({"name": name, "owner": owner, "members": sorted(members)})
+    )[:32]
+    try:
+        with feishu.Client(ctx) as api:
+            data = api.call(
+                "POST",
+                "/im/v1/chats",
+                params={"user_id_type": "open_id", "uuid": uuid},
+                json={
+                    "name": name,
+                    "description": description,
+                    "owner_id": owner,
+                    "user_id_list": members,
+                    "chat_mode": "group",
+                    "chat_type": "private",
+                },
+            )
+    except (feishu.FeishuError, httpx.HTTPError) as exc:
+        raise NotifyError(f"建群：{exc}") from exc
+    chat_id = str(data.get("chat_id") or "")
+    if not chat_id:
+        raise NotifyError("建群没有拿到 chat_id")
+    out: dict[str, Any] = {
+        "chat_id": chat_id,
+        "name": data.get("name") or name,
+        "owner": owner,
+        "members": members,
+    }
+    with ctx.db.tx() as conn:
+        log_event(conn, "notify", "push_group_created", out)
+    if welcome:
+        try:
+            out["welcome"] = send_text(ctx, welcome, to=("chat_id", chat_id))
+        except (NotifyError, httpx.HTTPError) as exc:
+            out["welcome"] = {"sent": False, "error": str(exc)[:200]}
+    return out
+
+
+# 飞书文件消息的上限（im/v1/files 一次最多 30MB）
+FILE_MAX_BYTES = 30 * 1024 * 1024
+TOO_LARGE = "too_large"
+
+
+def upload_file(ctx: Ctx, data: bytes, filename: str) -> str:
+    """把文件传到飞书（im/v1/files），返回 file_key（同一个 key 可以发给好几个人）。失败抛 NotifyError。"""
+    try:
+        with feishu.Client(ctx) as api:
+            uploaded = api.call(
+                "POST",
+                "/im/v1/files",
+                data={"file_type": "stream", "file_name": filename},
+                files={"file": (filename, data, "application/octet-stream")},
+            )
+    except (feishu.FeishuError, httpx.HTTPError, OSError) as exc:
+        raise NotifyError(f"上传文件：{exc}") from exc
+    key = uploaded.get("file_key")
+    if not key:
+        raise NotifyError("上传文件没有拿到 file_key")
+    _remember_file(ctx, str(key), filename, len(data))
+    return str(key)
+
+
+def send_file_key(ctx: Ctx, key: str, *, to: tuple[str, str] | None = None) -> dict[str, Any]:
+    """发一条文件消息（file_key 来自 upload_file）。失败抛 NotifyError。"""
+    try:
+        return _send(ctx, "file", {"file_key": key}, to=to)
+    except httpx.HTTPError as exc:
+        raise NotifyError(f"发文件消息：{exc}") from exc
+
+
+def send_file(ctx: Ctx, data: bytes, filename: str, *, to: tuple[str, str] | None = None) -> dict[str, Any]:
+    """把一个文件作为文件消息发出去（先传 im/v1/files，再发 file 消息）。超过 FILE_MAX_BYTES 的不发
+    （reason 是 TOO_LARGE）；上传或发送失败抛 NotifyError。"""
+    if not (ctx.setting("notify.feishu", {}) or {}).get("enabled"):
+        return {"sent": False, "reason": "notify.feishu.enabled 为 false"}
+    if len(data) > FILE_MAX_BYTES:
+        return {"sent": False, "reason": TOO_LARGE}
+    return send_file_key(ctx, upload_file(ctx, data, filename), to=to)
+
+
+def send_card(ctx: Ctx, card: dict[str, Any], *, to: tuple[str, str] | None = None) -> dict[str, Any]:
+    return _send(ctx, "interactive", card, to=to)
 
 
 def button(label: str, value: dict[str, Any], kind: str = "default") -> dict[str, Any]:
@@ -203,13 +574,15 @@ def _seed_images(ctx: Ctx, seed_id: str) -> list[tuple[str, str]]:
     return out
 
 
-def send_pod_card(ctx: Ctx, card: dict[str, Any], fallback_text: str) -> dict[str, Any]:
-    """先发卡片；卡片被拒（如权限或格式问题）时回落成纯文本，两次都失败才报错。"""
+def send_pod_card(
+    ctx: Ctx, card: dict[str, Any], fallback_text: str, *, to: tuple[str, str] | None = None
+) -> dict[str, Any]:
+    """先发卡片；卡片被拒（如权限或格式问题）时回落成纯文本，两次都失败才报错。to 见 _send。"""
     try:
-        return send_card(ctx, card)
+        return send_card(ctx, card, to=to)
     except NotifyError as card_error:
         try:
-            sent = send_text(ctx, fallback_text)
+            sent = send_text(ctx, fallback_text, to=to)
         except NotifyError as text_error:
             raise NotifyError(f"卡片：{card_error}；文本：{text_error}") from text_error
         sent["card_error"] = str(card_error)
@@ -295,6 +668,11 @@ def _review_counts(ctx: Ctx) -> dict[str, int]:
 
 # 完成卡片每段最多列几个方向标题，其余在挑选卡里看
 _PLAN_TITLES = 6
+# 按画面丰富度策划（plan.richness）时卡片上的一句说明
+_RICHNESS_NOTES = {
+    "sparse": "这张图主体少：小变化少出，多出大变化和二次大变化，另有加元素 / 加背景的方向",
+    "rich": "这张图画面丰富：另有少量删元素的方向",
+}
 
 
 def _auto_lines(plan: dict[str, Any]) -> list[str]:
@@ -358,6 +736,8 @@ def _plan_lines(plan: dict[str, Any]) -> list[str]:
         )
     if plan.get("unit_reason") and plan.get("accepted"):
         lines.append(plan["unit_reason"])
+    if plan.get("accepted") and plan.get("richness") in _RICHNESS_NOTES:
+        lines.append(_RICHNESS_NOTES[plan["richness"]])
     if plan.get("failed_groups"):
         lines.append("这次没策划出来：" + "、".join(plan["failed_groups"]))
     dropped = plan.get("dropped") or {}
@@ -541,6 +921,12 @@ def bg_card(
         if summary.get("description_error")
         else []
     )
+    if summary.get("pattern_error"):
+        described.insert(
+            0,
+            f"图案提取被出图模型拒绝（{summary['pattern_error']}）：拆解和图生图改用原图；"
+            f"在 POD 对话说「{subject} 重新提取图案（要求……）」可以再试",
+        )
     if summary.get("units"):
         described.append(_units_line(summary["units"]))
     if plan.get("accepted"):

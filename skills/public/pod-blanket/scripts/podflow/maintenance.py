@@ -6,12 +6,23 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
-from . import candidates, feishu, feishu_table, lease, packages, scenes, state, store
+from . import (
+    candidates,
+    feishu,
+    feishu_table,
+    lease,
+    long_retry,
+    packages,
+    scenes,
+    state,
+    store,
+)
 from .context import Ctx
 from .db import log_event
+from .llm import NO_ENVELOPE
 from .stages.common import StageError, get_job
 from .stages.job import step_s09, step_s10
-from .util import dumps, loads, now_iso
+from .util import clip, dumps, loads, now_iso
 
 # IN 查询每次最多带多少个编号
 _CHUNK = 500
@@ -570,6 +581,197 @@ def redo_jobs(
     }
 
 
+RETRY_NOTE = "线路恢复后重出"
+# 模型一时的写法问题（只写了半个外壳、输出截断）：重做通常就好
+_FLAKY_OUTPUT = (NO_ENVELOPE, "无法解析为 JSON")
+
+
+def _slot_line_failed(slot: dict[str, Any]) -> bool:
+    """槽位没出成是不是因为线路：「已尝试 n 次」是前几次都因线路失败、停在 pending 后被拦下的。"""
+    error = str(slot.get("last_error") or "")
+    return error.startswith("已尝试") or long_retry.line_failure(error)
+
+
+def retry_reason(job: dict[str, Any], slots: list[dict[str, Any]]) -> str | None:
+    """结束了的任务（failed / complete）该不该等线路恢复后重出：返回一句原因，不该时返回 None。
+
+    该：有出图槽位因线路没出成；或任务停在写指令等步骤，原因是线路（5xx、连不上、断开）、模型漏外壳 / 截断、
+    领取次数用完（结果未知反复放回队列）。不该：有结果未知的出图槽位（要人对账）、P06 判 blocked、被拒、内容不合格。
+    """
+    if any(s["status"] == "unknown" for s in slots):
+        return None
+    lined = [s for s in slots if s["status"] == "failed" and _slot_line_failed(s)]
+    if lined:
+        return str(lined[0].get("last_error") or "出图没出成")
+    if job["status"] != "failed":
+        return None
+    error = str(job.get("last_error") or "")
+    if not error or "P06 返回" in error:
+        return None
+    if "已被领取" in error or any(mark in error for mark in _FLAKY_OUTPUT):
+        return error
+    return error if long_retry.line_failure(error) else None
+
+
+def retry_jobs(
+    ctx: Ctx, ids: Iterable[str], *, by: str, dry_run: bool = False
+) -> dict[str, Any]:
+    """线路恢复后重出：结束了的任务里因线路没做成的部分放回队列，已出的图、选款、出图指令都不动。
+
+    - 写指令等步骤失败的：任务回 ready，从失败那一步接着做；
+    - 出图槽位因线路没出成的：作废这些槽位失败的出图调用（不计尝试次数，幂等键接着编号），槽位回 pending，任务从 T01 接着出；
+    - 任务的领取次数清零；已出完（done）的批次放回 planned（记 batch_reopened），出完重新生成批次反馈；归档着的任务调出来。
+    跳过（记进 skipped）：任务还没结束、有结果未知的出图请求、没有线路类失败。
+    """
+    plans: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+    for job_id in _redo_targets(ctx, ids):
+        job = get_job(ctx, job_id)
+        if job["status"] not in ("complete", "failed"):
+            skipped.append({"job_id": job_id, "reason": f"还没结束（{job['status']}）"})
+            continue
+        slots = [
+            dict(r)
+            for r in ctx.db.q(
+                "SELECT * FROM job_slots WHERE job_id = ? ORDER BY slot_id", (job_id,)
+            )
+        ]
+        reason = retry_reason(job, slots)
+        if reason is None:
+            skipped.append({"job_id": job_id, "reason": "没有因线路没做成的部分"})
+            continue
+        calls = [
+            dict(r)
+            for r in ctx.db.q(
+                "SELECT call_id, stage, status, request_meta_json FROM provider_calls"
+                " WHERE scope_id = ? AND kind = 'image' AND stage IN ('T01', 'T01R') ORDER BY call_id",
+                (job_id,),
+            )
+        ]
+        if any(c["status"] in ("reserved", "submitted", "unknown") for c in calls):
+            skipped.append(
+                {
+                    "job_id": job_id,
+                    "reason": "有结果未知的出图请求，先用 podctl reconcile 对账",
+                }
+            )
+            continue
+        lined = [
+            s["slot_id"]
+            for s in slots
+            if s["status"] == "failed" and _slot_line_failed(s)
+        ]
+        void = []
+        for call in calls:
+            meta = loads(call["request_meta_json"], {}) or {}
+            if (
+                call["stage"] == "T01"
+                and call["status"] == "failed"
+                and meta.get("slot_id") in lined
+                and not meta.get("voided")
+            ):
+                void.append(call["call_id"])
+        stage = "T01" if lined or job["stage"] == "done" else job["stage"]
+        plans.append(
+            {
+                "job_id": job_id,
+                "batch_id": job["batch_id"],
+                "stage": stage,
+                "slots": lined,
+                "calls": void,
+                "reason": clip(reason, 200),
+            }
+        )
+    batches = sorted({p["batch_id"] for p in plans})
+    summary = {
+        "jobs": [p["job_id"] for p in plans],
+        "slots": sum(len(p["slots"]) for p in plans),
+        "voided_calls": sum(len(p["calls"]) for p in plans),
+        "batches": batches,
+        "skipped": skipped,
+    }
+    if dry_run:
+        return {"dry_run": True, **summary}
+    now = now_iso()
+    reopened: list[str] = []
+    with ctx.db.tx() as conn:
+        for p in plans:
+            for call_id in p["calls"]:
+                row = conn.execute(
+                    "SELECT request_meta_json FROM provider_calls WHERE call_id = ?",
+                    (call_id,),
+                ).fetchone()
+                meta = loads(row["request_meta_json"], {}) or {}
+                meta.update(
+                    {"voided": True, "void_reason": RETRY_NOTE, "voided_by": by}
+                )
+                conn.execute(
+                    "UPDATE provider_calls SET request_meta_json = ? WHERE call_id = ?",
+                    (dumps(meta), call_id),
+                )
+            for slot_id in p["slots"]:
+                conn.execute(
+                    "UPDATE job_slots SET status = 'pending', attempts = 0, asset_id = NULL, last_error = NULL,"
+                    " updated_at = ? WHERE job_id = ? AND slot_id = ?",
+                    (now, p["job_id"], slot_id),
+                )
+            conn.execute(
+                "UPDATE jobs SET status = 'ready', stage = ?, attempt = 0, blocked_reason = NULL,"
+                " resume_condition = NULL, last_error = NULL, lease_owner = NULL, lease_until = NULL,"
+                " updated_at = ? WHERE job_id = ?",
+                (p["stage"], now, p["job_id"]),
+            )
+            log_event(
+                conn,
+                p["job_id"],
+                "job_retry",
+                {
+                    "by": by,
+                    "stage": p["stage"],
+                    "slots": p["slots"],
+                    "voided_calls": len(p["calls"]),
+                    "reason": p["reason"],
+                },
+            )
+        for batch_id in batches:
+            row = conn.execute(
+                "SELECT status FROM batches WHERE batch_id = ?", (batch_id,)
+            ).fetchone()
+            if row and row["status"] == "done":
+                conn.execute(
+                    "UPDATE batches SET status = 'planned', updated_at = ? WHERE batch_id = ?",
+                    (now, batch_id),
+                )
+                log_event(
+                    conn,
+                    batch_id,
+                    "batch_reopened",
+                    {
+                        "by": by,
+                        "reason": RETRY_NOTE,
+                        "jobs": [
+                            p["job_id"] for p in plans if p["batch_id"] == batch_id
+                        ],
+                    },
+                )
+                reopened.append(batch_id)
+    from . import shelf  # 归档依赖任务视图，放到用时再导入
+
+    restored = [
+        r
+        for r in (
+            shelf.touch(ctx, p["job_id"], reason=RETRY_NOTE, by=by) for p in plans
+        )
+        if r
+    ]
+    return {
+        "dry_run": False,
+        **summary,
+        "batches_reopened": reopened,
+        **({"restored": restored} if restored else {}),
+    }
+
+
 # ---------------------------------------------------------------- 彻底删掉旧数据
 
 
@@ -949,6 +1151,7 @@ def purge_old(
         _delete_in(conn, "table_rows", "asset_id", plan["assets"])
         _delete_in(conn, "listing_marks", "asset_id", plan["assets"])
         _delete_in(conn, "selection_reasons", "asset_id", plan["assets"])
+        _delete_in(conn, "selection_options", "asset_id", plan["assets"])
         _delete_in(conn, "selected_downloads", "asset_id", plan["assets"])
         _delete_in(conn, "selected_rows", "asset_id", plan["assets"])
         _delete_in(conn, "candidate_rows", "asset_id", plan["assets"])
@@ -981,6 +1184,7 @@ def purge_old(
         ):
             _delete_in(conn, name, "asset_id", plan["assets"])
         _delete_in(conn, "table_cells", "asset_id", plan["assets"])
+        _delete_in(conn, "base_checks", "asset_id", plan["assets"])
         _delete_in(conn, "scene_images", "set_id", plan["scene_sets"])
         _delete_in(conn, "scene_files", "set_id", plan["scene_sets"])
         _delete_in(conn, "scene_set_clients", "set_id", plan["scene_sets"])
@@ -1011,10 +1215,17 @@ def purge_old(
         _delete_in(conn, "hypotheses", "hypothesis_set_id", plan["hypotheses"])
         _delete_in(conn, "seed_descriptions", "analysis_id", plan["analyses"])
         _delete_in(conn, "seed_descriptions", "seed_id", plan["seeds"])
+        _delete_in(conn, "known_characters", "analysis_id", plan["analyses"])
+        _delete_in(conn, "known_characters", "seed_id", plan["seeds"])
+        _delete_in(conn, "fission_locks", "analysis_id", plan["analyses"])
+        _delete_in(conn, "fission_locks", "seed_id", plan["seeds"])
+        _delete_in(conn, "analyze_queue", "seed_id", plan["seeds"])
         _delete_in(conn, "analyses", "analysis_id", plan["analyses"])
         _delete_in(conn, "seed_patterns", "seed_id", plan["seeds"])
+        _delete_in(conn, "seed_pattern_skips", "seed_id", plan["seeds"])
         _delete_in(conn, "seed_names", "seed_id", plan["seeds"])
         _delete_in(conn, "seed_shelf", "seed_id", plan["seeds"])
+        _delete_in(conn, "seed_uploaders", "seed_id", plan["seeds"])
         _delete_in(conn, "seeds", "seed_id", plan["seeds"])
         log_event(
             conn,

@@ -396,8 +396,11 @@ def test_unexpected_error_puts_the_job_back(ctx, fake, seed_image, monkeypatch) 
 def test_slots_release_the_db_connection(ctx) -> None:
     ctx.db.conn()
     with limits.image_slot(ctx):
-        # 不在 worker 里：不限流，也不动连接
+        # 不在 worker 里：不限流，没有名额要等，也不动连接
         assert ctx.db._local.conn is not None
+    # 发长请求前不管在不在 worker 里都放下连接（拆解、策划进程也在等模型）
+    limits.release_db(ctx)
+    assert ctx.db._local.conn is None
     limits.configure(image=1, llm=1)
     try:
         ctx.db.conn()

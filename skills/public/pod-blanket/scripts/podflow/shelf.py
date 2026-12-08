@@ -14,7 +14,8 @@
   已耗尽的任务只能手动归档。
 - 调出（restore）：手动调出；或者有新动静时自动调出：继续裂变、重拆、修订、出套图、重出由命令入口调 touch，
   巡检再兜底一遍（有在出的图、新的待选、在出的套图、和它有关的后台任务）。
-- 候选表在飞书里的位置由表格同步按 folder_state 挪（candidates._sync_shelf）：归档 → 「已归档」文件夹，调出 → 根目录；
+- 候选表在飞书里的位置由表格同步按 folder_state 挪（candidates._sync_shelf）：归档 → 「已归档」文件夹（每周表格里是上传人
+  文件夹旁边他自己的「张三 10-26 已归档」，认不出人的进那一天的「10-26 已归档」），调出 → 根目录（每周表格里是他的文件夹）；
   只在状态变化的那一刻挪一次，人手动拖过的不再拖回去。
 """
 
@@ -46,6 +47,7 @@ BUSY_STATUSES = frozenset(
     {
         "picking",
         "blocked",
+        "analyze_queued",
         "analyzing",
         "planning",
         "paused",
@@ -268,7 +270,7 @@ def blockers(task: dict[str, Any], running: list[dict[str, Any]]) -> list[str]:
         out.append(
             f"{task.get('pending_batch') or '有一批'}的方向还在待挑选：先挑完，或点「都不满意，换一批」"
         )
-    elif status in ("analyzing", "planning"):
+    elif status in ("analyze_queued", "analyzing", "planning"):
         out.append(f"{task['status_label']}，做完再归档")
     elif status in BUSY_STATUSES:
         out.append(f"还有方向没出完（{task['status_label']}）")
@@ -639,13 +641,13 @@ def after_download(ctx: Ctx, seed_id: str) -> dict[str, Any]:
 
 def announce(ctx: Ctx, archived: list[dict[str, Any]]) -> dict[str, Any] | None:
     """巡检这一轮（或标完已下载时）自动归档的任务合并发一张卡片（套图进程收尾时归档的写在「套图出完」卡片里，不走这里）。
-    精简通知时不发：状态总结「今日已完成」里写归档了几个。"""
+    精简通知时不发。"""
     if not archived:
         return None
     from . import digest, notify, packages, ui  # 通知依赖视图模块，放到用时再导入
 
     if digest.enabled(ctx):
-        return {"sent": False, "reason": "精简通知：归档写进状态总结"}
+        return {"sent": False, "reason": "精简通知：不单独发"}
     done = (
         "选款完成、套图都出完、交付包都标了已下载"
         if packages.enabled(ctx)

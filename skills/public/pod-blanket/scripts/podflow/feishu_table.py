@@ -51,6 +51,16 @@ EVENTS_RETRY_MINUTES = 60
 LEASE_KEY = "feishu_table_syncer"
 LEASE_SECONDS = 300
 MAX_ATTEMPTS = 8
+# 满 MAX_ATTEMPTS 次就不再自动试的行（table sync --retry 都清零）：后台长重试（auto_retry 的 table 一类）按这些数
+_EXHAUSTED = (
+    ("选中的款", "table_rows", "attempts"),
+    ("候选表", "candidate_rows", "attempts"),
+    ("预留行", "candidate_slots", "attempts"),
+    ("交付包列", "scene_packages", "table_attempts"),
+    ("套图列", "scene_sets", "table_attempts"),
+    ("表名", "seed_names", "table_attempts"),
+    ("归档文件夹", "seed_shelf", "folder_attempts"),
+)
 # 建表失败（多半是应用还没开权限）后，巡检隔这么久才再试，免得每 10 分钟拉起一个注定失败的进程
 CREATE_RETRY_MINUTES = 60
 # 挪进知识库失败（多半是没开 wiki 权限或应用还不是成员）后，巡检同样隔这么久再试
@@ -59,6 +69,16 @@ WIKI_POLL_TRIES = 15
 WIKI_POLL_SECONDS = 2
 TABLE_NAME = "选中的款"
 _FAILURES = (feishu.FeishuError, store.StorageError, OSError, httpx.HTTPError, KeyError)
+# 下载链接那一列（2026-11-09 用户要「图案下载」，动销后交付生产）：原来叫「下载原图」，原地改名「下载图案」（列 id、
+# 格子都不变，表格信息记 pattern_field）；链接指向 scenes.pattern_path（mooya 出套图时改过拼错的字就是改好的那张）
+PATTERN_FIELD = "下载图案"
+OLD_PATTERN_FIELD = "下载原图"
+PATTERN_HELP = (
+    "程序写：这一款的图案原图，动销后下载交付生产（mooya 出套图时改过拼错的字，就是改好的那张）。"
+    "链接到期前程序自动续签，不用改"
+)
+# pattern_links 里「选中的款」记的是这一行的链接签的是哪个文件（图案换了就重签）
+LINK_KIND = "selected"
 
 # 多维表格字段类型：1 文本、3 单选、4 多选、5 日期、11 人员、15 超链接、17 附件；第一列是主键
 FIELDS: list[dict[str, Any]] = [
@@ -103,7 +123,11 @@ FIELDS: list[dict[str, Any]] = [
     },
     {"field_name": "选中人", "type": 11, "property": {"multiple": False}},
     {"field_name": "修改自", "type": 1},
-    {"field_name": "下载原图", "type": 15},
+    {
+        "field_name": PATTERN_FIELD,
+        "type": 15,
+        "description": {"disable_sync": True, "text": PATTERN_HELP},
+    },
     {"field_name": "链接到期", "type": 5, "property": {"date_formatter": "yyyy/MM/dd"}},
     {"field_name": "备注", "type": 1},
 ]
@@ -232,7 +256,7 @@ SHELF_FOLDER_DEFAULT = "已归档"
 # （人加的列跟着它左边那一列走），「排序」藏起来；画册不动。版本记在表格信息的 views_layout（2026-10-27 前建的视图
 # 没有，同步时摆一次；版本 1 把可见列接口给的列名当成字段 id、没摆上，版本 2 再摆一次；版本 3 加「下载确认」，
 # 开着下载确认时四个视图按「排序」排）
-SELECTED_FRONT = ("素材", "缩略图", "下载原图", "下载套图", DOWNLOAD_CONFIRM_FIELD)
+SELECTED_FRONT = ("素材", "缩略图", PATTERN_FIELD, "下载套图", DOWNLOAD_CONFIRM_FIELD)
 # 版本 4（2026-10-30）：开着 Temu 时当前环节等四列跟在上架备注后面
 LAYOUT_VERSION = 4
 # 「选中的款」默认视图这一套的版本，记在表格信息的 views_version（没记的是第一套：表格「待上架」+ 画册「看图」+ 表格
@@ -256,6 +280,80 @@ def listing_enabled(ctx: Ctx) -> bool:
 def listing_ready(info: dict[str, Any] | None) -> bool:
     """这本表的「选中的款」已经有上架状态那一列（新建时带着，或之后补上了）。"""
     return LISTING_STATE_FIELD in set((info or {}).get("extra_fields") or [])
+
+
+def link_field(info: dict[str, Any] | None) -> str:
+    """这一份「选中的款」的下载链接那一列现在叫什么：改过名（或新建时就是）的是「下载图案」，还没改的旧表是「下载原图」。"""
+    return PATTERN_FIELD if (info or {}).get("pattern_field") else OLD_PATTERN_FIELD
+
+
+def pattern_field_spec() -> dict[str, Any]:
+    return next(f for f in FIELDS if f["field_name"] == PATTERN_FIELD)
+
+
+def rename_link_field(api: feishu.Client, info: dict[str, Any]) -> str:
+    """info 这张「选中的款」（或模板表）的「下载原图」原地改名「下载图案」：「更新字段」只改名字和说明，列 id、格子里的链接
+    都不变；已经改过的不动，两列都没有的补一列。返回 renamed / found / added。不存表格信息（调用方存）。"""
+    from . import views  # 视图模块依赖本模块，放到用时再导入
+
+    by_name = {
+        f.get("field_name"): f for f in views.list_fields(api, info, info["table_id"])
+    }
+    if PATTERN_FIELD in by_name:
+        return "found"
+    path = f"/bitable/v1/apps/{table_registry.app_for(info, info['table_id'])}/tables/{info['table_id']}/fields"
+    old = by_name.get(OLD_PATTERN_FIELD)
+    if old is None:
+        api.call("POST", path, json=pattern_field_spec())
+        return "added"
+    try:
+        api.call("PUT", f"{path}/{old['field_id']}", json=pattern_field_spec())
+    except feishu.FeishuError as exc:
+        if exc.code != DATA_NOT_CHANGE:
+            raise
+    return "renamed"
+
+
+def _pattern_work(info: dict[str, Any]) -> bool:
+    """这一份「选中的款」还没把「下载原图」改名「下载图案」（失败满上限的不再试）。"""
+    return not info.get("pattern_field") and int(info.get("pattern_attempts") or 0) < MAX_ATTEMPTS
+
+
+def _ensure_pattern_field(
+    ctx: Ctx, api: feishu.Client, info: dict[str, Any], errors: list[dict[str, str]]
+) -> dict[str, Any]:
+    """这一份「选中的款」的「下载原图」改名「下载图案」（一次，记 pattern_field）；改完把这一份已有的行排进重签：链接换成
+    图案、文字跟着换（_refresh_links 成批写）。失败记次数，满上限不再试（链接照旧写在「下载原图」）。"""
+    if not _pattern_work(info):
+        return {}
+    try:
+        action = rename_link_field(api, info)
+    except _FAILURES as exc:
+        _note_failure(ctx, info, "pattern", exc, errors)
+        return {"error": info["pattern_error"]}
+    info["pattern_field"] = True
+    info.pop("pattern_error", None)
+    info["pattern_attempts"] = 0
+    _save_base(ctx, info)
+    mine = [
+        r["asset_id"]
+        for r in ctx.db.q("SELECT asset_id FROM table_rows WHERE record_id IS NOT NULL")
+        if table_registry.mine(r["asset_id"])
+    ]
+    with ctx.db.tx() as conn:
+        for i in range(0, len(mine), 500):
+            part = mine[i : i + 500]
+            conn.execute(
+                f"UPDATE table_rows SET link_expires_at = NULL WHERE asset_id IN ({','.join('?' for _ in part)})",
+                tuple(part),
+            )
+        log_event(
+            conn,
+            "table",
+            "pattern_field_ready",
+            {"table_id": info.get("table_id"), "day": info.get("day"), "action": action, "relink": len(mine)},
+        )
+    return {"action": action, "relink": len(mine)}
 
 
 def base(ctx: Ctx) -> dict[str, Any] | None:
@@ -381,6 +479,8 @@ def _create_base(ctx: Ctx, api: feishu.Client) -> dict[str, Any]:
         # 建表时 FIELDS 已含后加的列（开着上架状态、下载确认时也带上那几列），不用再补；新表没有旧行要补「待上架」
         "extra_fields": sorted(f["field_name"] for f in SCENE_FIELDS + extra),
         "listing_backfilled": listing_on,
+        # 新表的下载链接那一列就叫「下载图案」
+        "pattern_field": True,
     }
     with ctx.db.tx() as conn:
         ctx.db.set_meta(conn, TABLE_META_KEY, dumps(info))
@@ -985,10 +1085,11 @@ def download_name(label: str, path: str | None) -> str:
     return f"{label}{Path(path or '').suffix}"
 
 
-def download_link(
+def sign_link(
     ctx: Ctx, path: str | None, filename: str | None = None
-) -> dict[str, Any] | None:
-    """原图下载链接（OSS 签名，下载成 filename，缺省用存储里的文件名）；本机存储或原图还没传到 OSS 时返回 None。"""
+) -> tuple[str, dt.datetime] | None:
+    """存储里一个文件的下载链接（OSS 签名 table.link_days 天，下载成 filename，缺省用存储里的文件名）：(链接, 到期时刻)；
+    本机存储或文件还没传到 OSS 时返回 None。"""
     if not path or not store.oss_enabled(ctx):
         return None
     status = ctx.db.scalar("SELECT status FROM storage_objects WHERE path = ?", (path,))
@@ -1002,13 +1103,31 @@ def download_link(
         filename=filename or Path(path).name,
         fallback=Path(path).name,
     )
+    return url, expires
+
+
+def link_text(ctx: Ctx, label: str, expires: dt.datetime) -> str:
+    """链接格子里显示的字：「下载图案（2027-02-07 前有效）」。"""
     local = expires.astimezone(ZoneInfo(str(ctx.setting("timezone", "Asia/Shanghai"))))
+    return f"{label}（{local:%Y-%m-%d} 前有效）"
+
+
+def download_link(
+    ctx: Ctx, path: str | None, filename: str | None = None, *, field: str = OLD_PATTERN_FIELD
+) -> dict[str, Any] | None:
+    """下载链接那两格（field 是链接那一列：候选表「下载原图」，「选中的款」见 link_field）+ 到期时间 + 签的是哪个文件；
+    本机存储或文件还没传到 OSS 时返回 None。"""
+    signed = sign_link(ctx, path, filename)
+    if signed is None:
+        return None
+    url, expires = signed
     return {
         "fields": {
-            "下载原图": {"link": url, "text": f"下载原图（{local:%Y-%m-%d} 前有效）"},
+            field: {"link": url, "text": link_text(ctx, field, expires)},
             "链接到期": _ms(expires),
         },
         "expires_at": iso(expires),
+        "path": path,
     }
 
 
@@ -1070,13 +1189,35 @@ def _fields(
     )
     if seed_token:
         fields["原图"] = [{"file_token": seed_token}]
-    link = download_link(ctx, asset["path"], download_name(label, asset["path"]))
+    link = pattern_link(ctx, info, asset["asset_id"], asset["path"], label)
     if link:
         fields.update(link["fields"])
-    return (
-        {k: v for k, v in fields.items() if v not in (None, "", [])},
-        link["expires_at"] if link else None,
-    )
+    return {k: v for k, v in fields.items() if v not in (None, "", [])}, link
+
+
+def pattern_link(
+    ctx: Ctx, info: dict[str, Any], asset_id: str, path: str | None, label: str
+) -> dict[str, Any] | None:
+    """「选中的款」一行的图案下载链接（download_link 的结果，path 是签的那个文件）：签 scenes.pattern_path（mooya 改过字的
+    那张，没有就是这张裂变图；2026-11-11 起它的 JPG 做好了就签 JPG，见 pattern_jpg），写进这一份的链接那一列（link_field），
+    下载成「素材名字.后缀」。"""
+    from . import pattern_jpg, scenes  # 都依赖本模块，放到用时再导入
+
+    pattern = pattern_jpg.sign_target(ctx, scenes.pattern_path(ctx, asset_id, path))
+    return download_link(ctx, pattern, download_name(label, pattern), field=link_field(info))
+
+
+def _remember_link(ctx: Ctx, asset_id: str, link: dict[str, Any]) -> None:
+    """记下这一行的链接签的是哪个文件、哪天到期（图案换了之后 _REFRESH_SQL 认得出要重签）。"""
+    now = now_iso()
+    with ctx.db.tx() as conn:
+        conn.execute(
+            "INSERT INTO pattern_links(kind, key, source, path, expires_at, state, attempts, checked_at, updated_at)"
+            " VALUES(?, ?, 'local', ?, ?, 'ok', 0, ?, ?)"
+            " ON CONFLICT(kind, key) DO UPDATE SET path = excluded.path, expires_at = excluded.expires_at,"
+            " state = excluded.state, checked_at = excluded.checked_at, updated_at = excluded.updated_at",
+            (LINK_KIND, asset_id, link["path"], link["expires_at"], now, now),
+        )
 
 
 def _create_record(
@@ -1145,14 +1286,35 @@ _STALE_SQL = (
     " WHERE (a.human_decision IS NULL OR a.human_decision <> 'approved') AND t.attempts < ?"
 )
 
-# 该补链接（原图已上 OSS）或续签（快到期）的行
-_REFRESH_SQL = (
+# 该补链接（原图已上 OSS）、续签（快到期）或重签（签的文件换了：mooya 改过字的那张传上 OSS 了、又换回了裂变图，或者
+# 2026-11-11 起它的 JPG 做好了）的行。签的是哪个文件记在 pattern_links（没记过的是裂变图本身），现在该签的是 {target}
+_REFRESH_TEMPLATE = (
     " FROM table_rows t JOIN assets a ON a.asset_id = t.asset_id"
+    " LEFT JOIN asset_patterns p ON p.asset_id = t.asset_id"
+    "{jpg_join}"
+    f" LEFT JOIN pattern_links l ON l.kind = '{LINK_KIND}' AND l.key = t.asset_id"
     f" WHERE {_APPROVED} AND t.record_id IS NOT NULL AND t.attempts < ?"
     " AND ((t.link_expires_at IS NULL AND EXISTS ("
     "SELECT 1 FROM storage_objects o WHERE o.path = a.path AND o.status = 'uploaded'))"
-    " OR t.link_expires_at < ?)"
+    " OR t.link_expires_at < ?"
+    " OR (t.link_expires_at IS NOT NULL AND COALESCE(l.path, a.path) <> {target}"
+    " AND EXISTS (SELECT 1 FROM storage_objects o2 WHERE o2.path = {target}"
+    " AND o2.status = 'uploaded')))"
 )
+_REFRESH_SQL = _REFRESH_TEMPLATE.format(jpg_join="", target="COALESCE(p.path, a.path)")
+# 开着 pattern_jpg 时：这个原文件（改字图或裂变图）的 JPG 做好了，就该签 JPG
+_REFRESH_JPG_SQL = _REFRESH_TEMPLATE.format(
+    jpg_join=" LEFT JOIN pattern_jpgs j ON j.source = COALESCE(p.path, a.path)",
+    target="COALESCE(j.path, p.path, a.path)",
+)
+
+
+def refresh_sql(ctx: Ctx) -> str:
+    from . import pattern_jpg  # JPG 依赖本模块，放到用时再导入
+
+    return _REFRESH_JPG_SQL if pattern_jpg.enabled(ctx) else _REFRESH_SQL
+# 成批改行：一页最多 500 行
+_BATCH = 500
 
 
 def refresh_before(ctx: Ctx) -> str:
@@ -1201,38 +1363,60 @@ def _remove_stale(
 def _refresh_links(
     ctx: Ctx, api: feishu.Client, info: dict[str, Any], errors: list[dict[str, str]]
 ) -> int:
-    refreshed = 0
+    """这一份要补、续签、重签的下载链接（_REFRESH_SQL），成批写：batch_update 一页 _BATCH 行，整页失败再逐行写，
+    写不进的那一行记失败次数。改名「下载图案」后整份重签一遍也用它（单条写一行 3–4 秒，上千行只能成批）。"""
+    todo: list[tuple[str, str, dict[str, Any]]] = []
     for row in ctx.db.q(
-        "SELECT t.asset_id, t.record_id, a.path" + _REFRESH_SQL,
+        "SELECT t.asset_id, t.record_id, a.path" + refresh_sql(ctx),
         (MAX_ATTEMPTS, refresh_before(ctx)),
     ):
         if not table_registry.mine(row["asset_id"]):
             continue
         try:
-            link = download_link(
-                ctx,
-                row["path"],
-                download_name(asset_label_of(ctx, row["asset_id"]), row["path"]),
-            )
-            if not link:
-                continue
-            api.call(
-                "PUT",
-                f"{_records_path(info)}/{row['record_id']}",
-                params={"user_id_type": "open_id"},
-                json={"fields": link["fields"]},
-            )
-            _mark(
-                ctx,
-                row["asset_id"],
-                link_expires_at=link["expires_at"],
-                synced_at=now_iso(),
-            )
-            refreshed += 1
+            label = asset_label_of(ctx, row["asset_id"])
+            link = pattern_link(ctx, info, row["asset_id"], row["path"], label)
         except _FAILURES as exc:
             errors.append(
                 {"asset_id": row["asset_id"], "error": _fail(ctx, row["asset_id"], exc)}
             )
+            continue
+        if link:
+            todo.append((row["asset_id"], row["record_id"], link))
+    params = {"user_id_type": "open_id"}
+    refreshed = 0
+    for i in range(0, len(todo), _BATCH):
+        page = todo[i : i + _BATCH]
+        try:
+            api.call(
+                "POST",
+                _records_path(info) + "/batch_update",
+                params=params,
+                json={
+                    "records": [
+                        {"record_id": record_id, "fields": link["fields"]}
+                        for _asset, record_id, link in page
+                    ]
+                },
+            )
+            written = page
+        except _FAILURES:
+            written = []
+            for asset_id, record_id, link in page:
+                try:
+                    api.call(
+                        "PUT",
+                        f"{_records_path(info)}/{record_id}",
+                        params=params,
+                        json={"fields": link["fields"]},
+                    )
+                    written.append((asset_id, record_id, link))
+                except _FAILURES as exc:
+                    errors.append({"asset_id": asset_id, "error": _fail(ctx, asset_id, exc)})
+        for asset_id, _record, link in written:
+            _mark(ctx, asset_id, link_expires_at=link["expires_at"], synced_at=now_iso())
+            _remember_link(ctx, asset_id, link)
+            refreshed += 1
+        lease.take(ctx, LEASE_KEY, LEASE_SECONDS)
     return refreshed
 
 
@@ -1240,7 +1424,7 @@ def relabel_rows(
     ctx: Ctx, api: feishu.Client, info: dict[str, Any], errors: list[dict[str, str]]
 ) -> dict[str, int]:
     """把「选中的款」已有行的素材名字改成「编号_方向短语」（调用方持租约）：素材列、缩略图（按新名字重传）、
-    下载原图（按新名字重签）。出错只记下来，不计入行的失败次数。"""
+    下载图案（按新名字重签）。出错只记下来，不计入行的失败次数。"""
     from . import books  # 每周选款表依赖本模块，放到用时再导入
 
     out = {"rows": 0, "updated": 0, "links": 0}
@@ -1273,9 +1457,7 @@ def relabel_rows(
                     }
                 ],
             }
-            link = download_link(
-                ctx, asset["path"], download_name(label, asset["path"])
-            )
+            link = pattern_link(ctx, info, asset["asset_id"], asset["path"], label)
             if link:
                 fields.update(link["fields"])
             api.call(
@@ -1291,6 +1473,7 @@ def relabel_rows(
                     link_expires_at=link["expires_at"],
                     synced_at=now_iso(),
                 )
+                _remember_link(ctx, row["asset_id"], link)
                 out["links"] += 1
             out["updated"] += 1
         except _FAILURES as exc:
@@ -1432,6 +1615,7 @@ def selected_layout(temu_on: bool) -> Any:
         known=frozenset(
             {
                 *(f["field_name"] for f in FIELDS + LISTING_FIELDS + DOWNLOAD_FIELDS),
+                OLD_PATTERN_FIELD,
                 *TEMU_FIELD_NAMES,
                 *TEMU_PIPELINE_FIELD_NAMES,
             }
@@ -1585,6 +1769,10 @@ def _sync_scope(
     from . import downloads, scenes, temu  # 都依赖本模块，放到用时再导入
 
     part: dict[str, Any] = {}
+    # 「下载原图」改名「下载图案」：新行和重签都写到改过名的那一列
+    pattern_out = _ensure_pattern_field(ctx, api, info, errors)
+    if pattern_out:
+        part["pattern_field"] = pattern_out
     # 上架状态三列与默认视图：要先有这一列，新进表的行才写「待上架」
     listing_out = _ensure_listing(ctx, api, info, errors)
     if listing_out:
@@ -1605,17 +1793,19 @@ def _sync_scope(
     for asset_id in _pending(ctx):
         bg.step(ctx, f"新增 {asset_id}")
         try:
-            fields, expires_at = _fields(ctx, api, info, asset_info(ctx, asset_id))
+            fields, link = _fields(ctx, api, info, asset_info(ctx, asset_id))
             record_id = _create_record(ctx, api, info, fields)
             _mark(
                 ctx,
                 asset_id,
                 record_id=record_id,
-                link_expires_at=expires_at,
+                link_expires_at=link["expires_at"] if link else None,
                 synced_at=now_iso(),
                 attempts=0,
                 last_error=None,
             )
+            if link:
+                _remember_link(ctx, asset_id, link)
             part["added"] += 1
         except _FAILURES as exc:
             errors.append({"asset_id": asset_id, "error": _fail(ctx, asset_id, exc)})
@@ -1641,11 +1831,23 @@ def sync(ctx: Ctx, *, retry: bool = False) -> dict[str, Any]:
     if not enabled(ctx):
         return {"skipped": True, "reason": "table.enabled 为 false"}
     if retry:
+        from . import listed_table  # 依赖本模块，放到用时再导入
+
         with ctx.db.tx() as conn:
             conn.execute("UPDATE table_rows SET attempts = 0 WHERE attempts > 0")
+            conn.execute(
+                "UPDATE scene_sets SET table_attempts = 0 WHERE table_attempts > 0"
+            )
+        listed_table.reset_attempts(ctx)
         info = base(ctx)
-        if info and (info.get("listing_attempts") or info.get("views_attempts")):
-            info["listing_attempts"] = info["views_attempts"] = 0
+        if info and (
+            info.get("listing_attempts")
+            or info.get("views_attempts")
+            or info.get("pattern_attempts")
+        ):
+            info["listing_attempts"] = info["views_attempts"] = info[
+                "pattern_attempts"
+            ] = 0
             _save_base(ctx, info)
         downloads.reset_attempts(ctx)
         books.reset_attempts(ctx)
@@ -1827,47 +2029,86 @@ def _has_work(ctx: Ctx) -> bool:
     info = base(ctx)
     if not info:
         return bool(approved) and not create_backoff(ctx)
-    # 旧表格的「选中的款」和每周表格各天的「选中的款」
+    # 旧表格的「选中的款」和每周表格各天的「选中的款」；下载确认、上架几列的行比对和是哪一份无关，这一轮只算一次
+    memo: dict[str, bool] = {}
     for scope in (info, *(d for d in books.days(ctx) if d.get("table_id"))):
         if (
-            _listing_work(ctx, scope)
+            _pattern_work(scope)
+            or _listing_work(ctx, scope)
             or _views_work(ctx, scope)
-            or downloads.has_work(ctx, scope)
-            or temu.has_table_work(ctx, scope)
+            or downloads.has_work(ctx, scope, memo=memo)
+            or temu.has_table_work(ctx, scope, memo=memo)
         ):
             return True
     if listed_table.has_work(ctx) or books.has_work(ctx):
         return True
     stale = ctx.db.scalar("SELECT COUNT(*)" + _STALE_SQL, (MAX_ATTEMPTS,))
     refresh = ctx.db.scalar(
-        "SELECT COUNT(*)" + _REFRESH_SQL, (MAX_ATTEMPTS, refresh_before(ctx))
+        "SELECT COUNT(*)" + refresh_sql(ctx), (MAX_ATTEMPTS, refresh_before(ctx))
     )
     return bool(_pending(ctx) or stale or refresh)
 
 
-def kick(ctx: Ctx) -> dict[str, Any] | None:
-    """选款表、候选表或套图列有要同步的、又没有同步进程在跑时，拉起后台 `podctl table sync`（一起同步）。"""
+def exhausted(ctx: Ctx) -> dict[str, int]:
+    """满 MAX_ATTEMPTS 次停下、等 `table sync --retry` 的行各有几处（没有的不列）；表格关着为空。"""
+    from . import listed_table  # 依赖本模块，放到用时再导入
+
+    if not enabled(ctx):
+        return {}
+    out: dict[str, int] = {}
+    for label, table, column in _EXHAUSTED:
+        count = int(
+            ctx.db.scalar(
+                f"SELECT COUNT(*) FROM {table} WHERE {column} >= ?", (MAX_ATTEMPTS,)
+            )
+            or 0
+        )
+        if count:
+            out[label] = count
+    listed = listed_table.exhausted(ctx)
+    if listed:
+        out["已上架的款"] = listed
+    return out
+
+
+def has_sync_work(ctx: Ctx) -> bool:
+    """选款表、候选表或套图列有没有要同步的（几项加起来要十几到三十几秒）。"""
     from . import candidates, scenes  # 都依赖本模块，放到用时再导入
 
+    return bool(
+        _has_work(ctx)
+        or candidates.has_work(ctx)
+        or wiki_pending(ctx)
+        or events_pending(ctx)
+        or scenes.table_has_work(ctx)
+    )
+
+
+def kick(ctx: Ctx) -> dict[str, Any] | None:
+    """选款表、候选表或套图列有要同步的、又没有同步进程在跑时，拉起后台 `podctl table sync`（一起同步）。"""
     # worker 的多条工位会接连调：串行检查，刚拉起过就不再查
     with limits.kick_lock("table"):
         if limits.recently_kicked("table"):
             return None
         if not enabled(ctx) or lease.active(ctx, LEASE_KEY):
             return None
-        if not (
-            _has_work(ctx)
-            or candidates.has_work(ctx)
-            or wiki_pending(ctx)
-            or events_pending(ctx)
-            or scenes.table_has_work(ctx)
-        ):
+        if not has_sync_work(ctx):
             return None
         if any(t["kind"] == "table" for t in bg.running(ctx)):
             return None
         task = bg.spawn(ctx, ["table", "sync"], kind="table")
         limits.mark_kicked("table")
         return task
+
+
+def kick_check(ctx: Ctx) -> dict[str, Any] | None:
+    """巡检用：没有同步在跑就拉起 `table sync --if-needed`，「有没有要同步的」交给它在后台判断（has_sync_work 要十几到
+    三十几秒，放在巡检里会被网关等巡检的 30 秒掐断，后面的 kick 全轮不到）。"""
+    if not enabled(ctx) or lease.active(ctx, LEASE_KEY):
+        return None
+    if any(t["kind"] == "table" for t in bg.running(ctx)):
+        return None
+    return bg.spawn(ctx, ["table", "sync", "--if-needed"], kind="table")
 
 
 def status(ctx: Ctx) -> dict[str, Any]:

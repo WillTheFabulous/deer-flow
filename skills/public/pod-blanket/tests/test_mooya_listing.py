@@ -369,6 +369,93 @@ def test_mooya_engine_cancel_hold_and_retry(home, fake, seed_image) -> None:
     assert fake.temu_listings[second]["state"] == "titled"
 
 
+def test_mooya_retry_mid_round_not_reverted(
+    home, fake, seed_image, monkeypatch
+) -> None:
+    """2026-11-26：`temu retry` 落在一轮 sync 交单之后、跟进之前（kick 因租约被占不起新一轮），
+    跟进读到 mooya 还是同一条旧失败，曾把本机刷回 failed，mooya 的 retry 根本没调。"""
+    ctx, asset_id, _ = _ready_mooya(home, fake, seed_image)
+    temu.confirm(ctx, [asset_id], by="feishu:ou_tester", source="table")
+    temu.sync(ctx)
+    listing_id = mooya_listing.mapping(ctx, asset_id, "s3")["listing_id"]
+    actions = {"cancel": True, "hold": False, "release": False, "retry": True}
+    fake.temu_listing(
+        listing_id,
+        state="failed",
+        lastError="妙手没建成：产品属性【内衬材质】必填",
+        errorKind="miaoshou",
+        actions=actions,
+    )
+    with ctx.db.tx() as conn:
+        ctx.db.del_meta(conn, mooya_listing.POLLED_META_KEY)
+    temu.sync(ctx)
+    assert stores.rows(ctx)[0]["state"] == temu.STATE_FAILED
+
+    original = mooya_listing.reconcile_holds
+
+    def retry_mid_round(ctx_, api, out, touched):
+        # 这一轮交单已经读完要交的单，人这时候重试
+        temu.retry(ctx_, [asset_id], by="feishu:ou_tester")
+        return original(ctx_, api, out, touched)
+
+    monkeypatch.setattr(mooya_listing, "reconcile_holds", retry_mid_round)
+    with ctx.db.tx() as conn:
+        ctx.db.del_meta(conn, mooya_listing.POLLED_META_KEY)
+    out = temu.sync(ctx)
+    monkeypatch.setattr(mooya_listing, "reconcile_holds", original)
+    assert stores.rows(ctx)[0]["state"] == temu.STATE_QUEUED
+    assert (
+        out.get("reconfirmed") == ["Deer0001"]
+        and "retried" not in out
+        and not out["failed"]
+    )
+    # 下一轮交单转 mooya 的 retry
+    out = temu.sync(ctx)
+    assert (
+        out.get("retried") == ["Deer0001"]
+        and fake.temu_listings[listing_id]["state"] == "titled"
+    )
+    assert stores.rows(ctx)[0]["state"] == temu.STATE_QUEUED
+    # mooya 重试后又没上成（updatedAt 变了）：照常记失败
+    fake.temu_listing(
+        listing_id,
+        state="failed",
+        lastError="妙手没建成（试了 4 次）：标题含违禁词",
+        errorKind="miaoshou",
+        actions=actions,
+    )
+    with ctx.db.tx() as conn:
+        ctx.db.del_meta(conn, mooya_listing.POLLED_META_KEY)
+    out = temu.sync(ctx)
+    assert stores.rows(ctx)[0]["state"] == temu.STATE_FAILED and out["failed"] == [
+        asset_id
+    ]
+
+    # 人中途重试的同时 mooya 那边出了一条新的失败（updatedAt 变了）：照常记失败，不当成旧失败留着
+    def retry_then_new_failure(ctx_, api, out, touched):
+        temu.retry(ctx_, [asset_id], by="feishu:ou_tester")
+        fake.temu_listing(
+            listing_id,
+            state="failed",
+            lastError="妙手没建成（试了 4 次）：图片下载 502",
+            errorKind="miaoshou",
+            actions=actions,
+        )
+        return original(ctx_, api, out, touched)
+
+    monkeypatch.setattr(mooya_listing, "reconcile_holds", retry_then_new_failure)
+    with ctx.db.tx() as conn:
+        ctx.db.del_meta(conn, mooya_listing.POLLED_META_KEY)
+    out = temu.sync(ctx)
+    monkeypatch.setattr(mooya_listing, "reconcile_holds", original)
+    row = stores.rows(ctx)[0]
+    assert (
+        row["state"] == temu.STATE_FAILED
+        and "图片下载 502" in row["last_error"]
+        and "reconfirmed" not in out
+    )
+
+
 def test_export_to_mooya_moves_in_flight_rows(home, fake, seed_image) -> None:
     # 本机引擎建进采集箱（box 店）
     ctx, asset_id, *_ = _ready(home, fake, seed_image, publish="box")

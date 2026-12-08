@@ -18,9 +18,9 @@
               "type": "object",
               "required": ["name"],
               "properties": {
-                "name": {"type": "string", "minLength": 1, "maxLength": 40, "description": "新主体的中文名；组单元写成员一一对上的组合"},
-                "en": {"type": "string", "description": "英文名词短语，能直接写进生图提示词"},
-                "features": {"type": "string", "description": "标志性特征，不超过 40 个字"}
+                "name": {"type": "string", "minLength": 1, "maxLength": 200, "description": "新主体的中文名；组单元按成员顺序用顿号一一列全"},
+                "en": {"type": "string", "description": "英文名词短语，能直接写进生图提示词；组单元按成员顺序每个一段"},
+                "features": {"type": "string", "description": "标志性特征，不超过 40 个字；组单元按成员顺序每个一句"}
               }
             }
           }

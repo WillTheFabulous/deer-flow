@@ -3,9 +3,9 @@
 - batch.image_concurrency：同时在途的生图请求（含修改）；
 - batch.llm_concurrency：同时在途的结构化阶段请求（P06 生成指令、P11 批次反馈等）。
 
-只有 worker 调了 configure 才生效；拆解、策划等别的进程不受限（它们各有并发设置）。
-名额生效时，排队等名额和发长请求期间都先放下本线程的数据库连接（每条线程一条连接，库角色连接数有上限），
-回来再连；重试退避的等待在名额外面，不占名额。
+名额只有 worker 调了 configure 才生效；拆解、策划等别的进程不受限（它们各有并发设置）。
+发长请求期间（release_db）所有进程都先放下本线程的数据库连接，worker 排队等名额时也先放下（每条线程一条连接，
+库角色连接数有上限，一次进几十张图时几十个拆解进程同时在等模型），回来再连；重试退避的等待在名额外面，不占名额。
 """
 
 from __future__ import annotations
@@ -83,9 +83,8 @@ def active() -> bool:
 
 
 def release_db(ctx: Any) -> None:
-    """名额生效时放下本线程的数据库连接（下次用库时自动重连）。"""
-    if active():
-        ctx.db.close()
+    """放下本线程的数据库连接（下次用库时自动重连；还在事务里就不动）。"""
+    ctx.db.release()
 
 
 @contextmanager
@@ -93,7 +92,7 @@ def _slot(slots: Slots | None, ctx: Any) -> Iterator[None]:
     if slots is None:
         yield
         return
-    ctx.db.close()
+    ctx.db.release()
     with slots.hold():
         yield
 

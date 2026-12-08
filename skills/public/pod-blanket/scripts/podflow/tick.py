@@ -13,7 +13,7 @@ from . import bg, budget, directions, fixes, report, state
 from .context import Ctx
 from .db import log_event
 from .stages.common import subject_label
-from .stages.job import backlog_count
+from .stages.job import backlog_count, review_backlog_limit
 from .util import dumps, utcnow
 from .worker import is_paused, min_call_estimate, plannable_family
 
@@ -46,7 +46,7 @@ def tick(ctx: Ctx, *, spawn: bool = True) -> dict[str, Any]:
     require_window = bool(ctx.setting("trial.require_window_for_tick", True))
     ready = int(ctx.db.scalar("SELECT COUNT(*) FROM jobs WHERE status = 'ready'"))
     blocked = int(ctx.db.scalar("SELECT COUNT(*) FROM jobs WHERE status = 'blocked'"))
-    limit = int(ctx.setting("batch.review_backlog_limit", 50))
+    limit = review_backlog_limit(ctx)
     backlog = backlog_count(ctx)
 
     if is_paused(ctx):
@@ -100,7 +100,7 @@ def tick(ctx: Ctx, *, spawn: bool = True) -> dict[str, Any]:
                 "剩余预算不足以发起下一次调用",
                 "预算日界线过后或人工调整上限",
             )
-        elif backlog >= limit:
+        elif limit is not None and backlog >= limit:
             # 积压时只停新增生成，已出的图仍可继续质检、预检、归档
             has_post_work = ctx.db.scalar(
                 "SELECT COUNT(*) FROM assets WHERE status IN ('generated', 'qc_pass', 'distinct', 'preview_ready')"

@@ -14,6 +14,7 @@ from podflow import (
     doctor,
     feishu,
     feishu_table,
+    label2d,
     table_template,
 )
 from podflow.util import loads
@@ -93,7 +94,7 @@ def test_new_table_is_copied_from_the_template(home, fake, seed_image) -> None:
     assert fake.bitable_parents[table_id] is None
     views = _views(fake, table_id)
     assert views["待选"]["property"]["filter_info"] == _pending_filter(fake, table_id)
-    assert views["已选中"]["property"]["filter_info"] == _picked_filter(fake, table_id)
+    assert views["已选中"].get("filter_v3") == _picked_filter(fake, table_id)
     assert views["全部画册"]["property"]["filter_info"] == _all_gallery_filter(fake, table_id)
     _assert_sorted(fake, table_id)
     _assert_layout(fake, table_id)
@@ -167,30 +168,35 @@ def test_template_gets_new_store_columns(home, fake, seed_image) -> None:
     assert {*stores, candidate_stores.CODE_FIELD} <= set(names)
     table_id, table = _candidate_table(fake)
     assert table["copied_from"] == template
-    # 复制来的表记着有店铺列，默认视图按它摆：店铺列和「货号」在缩略图后面，「选中」藏起来
+    # 复制来的表记着有店铺列，默认视图按它摆：店铺列、「2D 标签」和「货号」在缩略图后面，「选中」藏起来
     assert candidate_stores.present(ctx, table_id) == stores
     assert candidate_stores.pending_tables(ctx) == []
     assert not candidate_stores.layout_pending(ctx, table_id)
     visible = fake.visible_names(table_id, "全部")
-    assert visible[: len(stores) + 3] == [
+    assert visible[: len(stores) + 4] == [
         "素材",
         "缩略图",
         *stores,
+        label2d.FIELD,
         candidate_stores.CODE_FIELD,
     ]
     assert candidates.CHECK_FIELD not in visible
-    # 画册卡片：店铺勾换掉「选中」；「已选中」「全部画册」再放货号，「全部画册」还有选款结果
-    rest = [n for n in candidates.GALLERY_FIELDS if n not in ("素材", candidates.CHECK_FIELD)]
+    # 画册卡片：店铺勾换掉「选中」、紧跟着「2D 标签」；「已选中」「全部画册」再放货号，「全部画册」还有选款结果
+    rest = [
+        n for n in candidates.GALLERY_FIELDS if n not in ("素材", candidates.CHECK_FIELD, label2d.FIELD)
+    ]
     assert fake.visible_names(table_id, "已选中") == [
         "素材",
         *stores,
+        label2d.FIELD,
         candidate_stores.CODE_FIELD,
         *rest,
     ]
-    assert fake.visible_names(table_id, "待选") == ["素材", *stores, *rest]
+    assert fake.visible_names(table_id, "待选") == ["素材", *stores, label2d.FIELD, *rest]
     assert fake.visible_names(table_id, "全部画册") == [
         "素材",
         *stores,
+        label2d.FIELD,
         candidate_stores.CODE_FIELD,
         candidates.STATE_FIELD,
         *rest,

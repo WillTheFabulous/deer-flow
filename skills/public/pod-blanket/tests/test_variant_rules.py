@@ -77,7 +77,7 @@ def test_analysis_judges_variable_fields_and_gates_dimensions(
     seedmod.analyze(ctx, seed["seed_id"])
     analysis = loads(seedmod.latest_analysis(ctx, "S01")["result_json"])
     variation = analysis["variation"]
-    assert analysis["field_schema"] == "0.5"
+    assert analysis["field_schema"] == "0.6"
     assert variation["traits"] == {"layout_kind": "scene", "has_text": False}
     assert [v["field_id"] for v in variation["variable"]] == ["D09", "D41"]
     gated = {v["field_id"]: v for v in variation["not_variable"] if v.get("gated")}
@@ -85,8 +85,8 @@ def test_analysis_judges_variable_fields_and_gates_dimensions(
         gated["D33"]["reason"].startswith("单幅场景")
         and gated["D49"]["reason"] == "图上没有文字"
     )
-    # 停用字段不再输出（含并进绘制技法的 D42–D44），只剩 40 个在用字段
-    assert len(analysis["fields"]) == 40 and not {"D12", "D42"} & {
+    # 停用字段不再输出（含并进绘制技法的 D42–D44），只剩 43 个在用字段
+    assert len(analysis["fields"]) == 43 and not {"D12", "D42"} & {
         f["field_id"] for f in analysis["fields"]
     }
     # P04 看得到可变 / 不可变清单，绘制技法带着技法变化清单
@@ -94,7 +94,7 @@ def test_analysis_judges_variable_fields_and_gates_dimensions(
     assert "variable_fields" in p04_text and "图上没有文字" in p04_text
     assert "change_forms" in p04_text
     spec = loads(ctx.db.scalar("SELECT spec_json FROM families"))
-    assert spec["field_schema"] == "0.5"
+    assert spec["field_schema"] == "0.6"
     assert [d["field_id"] for d in spec["variable_domains"]] == ["D09", "D41"]
     assert spec["locked_fields"] == []
     notes = " ".join(spec["variation"]["notes"])
@@ -298,8 +298,11 @@ def test_plan_groups_by_kind_and_tags_small_and_big(ctx, fake, seed_image) -> No
     assert small_group["fields_per_slot"] == 2 and small_group["kind_label"] == "小变化"
     assert small_group["composition_lock"][0] == "整体构图与布局结构"
     assert (
-        "改两处" in small_group["rule"] and "小变化不改绘制技法" in small_group["rule"]
+        "两处锚点" in small_group["rule"] and "小变化不改绘制技法" in small_group["rule"]
     )
+    # 覆盖改动关着（conftest）：槽位不带 coverage，组里也没有覆盖规则
+    assert "coverage_rule" not in small_group
+    assert all("coverage" not in s for s in small_group["slots"])
     small_fields = [f for s in small_group["slots"] for f in s["fields"]]
     assert all(f["small_change"] and "big_change" not in f for f in small_fields)
     assert not any(f["field_id"] == "D41" for f in small_fields)
@@ -743,7 +746,9 @@ def test_p06_validator_rules() -> None:
             }
         }
     )
-    assert len(errors) == 2 and "reference image" in errors[0] and "参考图" in errors[1]
+    # 2026-11-25 起提示词里出现汉字也退回（排在提到参考图的两条前面）
+    assert len(errors) == 3 and errors[0].startswith("prompts/gpt 出现了汉字")
+    assert "reference image" in errors[1] and "参考图" in errors[2]
     # 图生图的提示词可以提到参考图；文生图的仍然不行
     both = jobmod._validate_p06(["gemini"], ["t2i", "i2i"])
     i2i = {"gemini": "Use the reference image only for the palette."}

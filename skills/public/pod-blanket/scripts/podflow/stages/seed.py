@@ -1,8 +1,9 @@
-"""母版阶段：S01 接入 → S01P 图案提取（参考图 2D 化）→ S02 14 维拆解 → S02D 画面完整描述 → S03 吸引力假设
-→ S04 系列规则（待人工批准）。
+"""母版阶段：S01 接入 → S01P 图案提取（参考图 2D 化）→ S02 14 维拆解 → S02D 画面完整描述 → S02K 既有角色识别
+→ S02H 节日与中文字识别 → S03 吸引力假设 → S04 系列规则（待人工批准）。
 
 S01N 任务命名和 S01 同时跑（另一个线程）：模型看原图写一个简短描述，接上登记那天的月日作为任务名字。
 S02D 见 stages/profile.py：没写成不挡拆解，之后用拆解简版兜底。
+S02K 见 stages/known.py、S02H 见 stages/locks.py：没识别成不挡拆解，策划前再补。
 """
 
 from __future__ import annotations
@@ -44,11 +45,14 @@ from .common import (
     seed_name,
     vision_image,
 )
+from . import known, locks
 from .profile import (
     DESCRIBE_STAGE,
+    HYPOTHESIS_SOURCE,
     describe_enabled,
     describe_quietly,
     get_description,
+    hypotheses_from_description,
     reference_profile,
 )
 
@@ -73,10 +77,25 @@ STEP_NAMES = {
     PATTERN_STAGE: "S01P 图案提取",
     "S02": "S02 14 维拆解",
     DESCRIBE_STAGE: "S02D 画面描述",
+    # 不进带序号的步骤（一般一分钟内做完）：进度里只写名字
+    known.KNOWN_STAGE: known.KNOWN_STEP,
+    locks.LOCKS_STAGE: locks.LOCKS_STEP,
     "S03": "S03 吸引力假设",
     "S04": "S04 系列规则",
     "S05": "S05 裂变策划",
 }
+
+
+class PatternUnavailable(StageError):
+    """S01P 出图接口一时出错（5xx、连不上、结果未知）：停在这一步，再跑（自动重试）从这里接着做。"""
+
+
+class PatternRefused(StageError):
+    """S01P 被出图模型拒绝（安全审核、4xx）：这张图提不出图案，拆解改用原图接着做。"""
+
+    def __init__(self, message: str, attempts: list[dict[str, Any]]):
+        super().__init__(message)
+        self.attempts = attempts
 
 
 def add_seed(
@@ -88,9 +107,15 @@ def add_seed(
     rights: str = "unknown",
     sales_evidence: str | None = None,
     positioning: str | None = None,
+    uploader: str | None = None,
 ) -> dict[str, Any]:
+    """登记参考图；新登记的记上上传人（uploader 是 --uploader 的 open_id，没给就从上传路径认，见 uploaders.py）。"""
+    from .. import uploaders  # 上传人模块依赖 stages.common，放到用时再导入
+
     if rights not in RIGHTS:
         raise StageError(f"rights 只能是 {RIGHTS}")
+    if uploader:
+        uploader = uploaders.normalize_open_id(uploader)
     data = src.read_bytes()
     fmt, width, height = images.probe(data)
     sha = sha256_bytes(data)
@@ -135,6 +160,7 @@ def add_seed(
             "seed_added",
             {"sha256": sha, "rights": rights, "source_ref": source_ref or src.name},
         )
+    who = uploaders.capture(ctx, seed_id, src, uploader)
     # 授权未知与已获授权效果相同，不开待审；受限时由人在对话里登记 restricted
     store.kick(ctx)
     return {
@@ -144,6 +170,9 @@ def add_seed(
         "width": width,
         "height": height,
         "rights_status": rights,
+        "uploader": (
+            {k: who.get(k) for k in ("open_id", "name", "source")} if who else None
+        ),
     }
 
 
@@ -306,6 +335,37 @@ def pattern_enabled(ctx: Ctx) -> bool:
     return bool(ctx.setting("pattern_extract.enabled", True))
 
 
+def pattern_skip(ctx: Ctx, seed_id: str) -> dict[str, Any] | None:
+    """S01P 被拒、拆解改用原图的记录（seed_pattern_skips：reason / created_at）；没有返回 None。"""
+    row = ctx.db.q1(
+        "SELECT reason, created_at FROM seed_pattern_skips WHERE seed_id = ?",
+        (seed_id,),
+    )
+    return dict(row) if row else None
+
+
+def _skip_pattern(ctx: Ctx, seed_id: str, exc: PatternRefused) -> dict[str, Any]:
+    """记下 S01P 被拒（之后续跑不再提取）；拆解、图生图、质检读 reference_path，没有图案时就是原图。"""
+    reason = clip(str(exc), 600)
+    with ctx.db.tx() as conn:
+        conn.execute(
+            "INSERT INTO seed_pattern_skips(seed_id, reason, attempts_json, created_at) VALUES(?, ?, ?, ?)"
+            " ON CONFLICT(seed_id) DO UPDATE SET reason = excluded.reason,"
+            " attempts_json = excluded.attempts_json, created_at = excluded.created_at",
+            (seed_id, reason, dumps(exc.attempts), now_iso()),
+        )
+        log_event(conn, seed_id, "pattern_skipped", {"reason": reason})
+    return {"seed_id": seed_id, "skipped": True, "pattern_error": reason}
+
+
+def _pattern_step(ctx: Ctx, seed_id: str) -> dict[str, Any]:
+    """拆解里的 S01P：被出图模型拒绝时改用原图接着拆解（2026-11-19 用户定）；一时出错照旧抛出，停在这一步。"""
+    try:
+        return extract_pattern(ctx, seed_id)
+    except PatternRefused as exc:
+        return _skip_pattern(ctx, seed_id, exc)
+
+
 def step_label(ctx: Ctx, stage: str) -> str:
     """进度里的「S02 14 维拆解（3/7）」：序号按这次要跑的母版步骤（含图案提取、画面描述、自动策划）算。"""
     stages = (
@@ -338,7 +398,8 @@ def extract_pattern(
 
     输入原图压成最长边 pattern_extract.input_max_side 的 JPEG，按 pattern_extract.models 依次尝试，前一个失败再换下一个；
     出图参数走 format_profile 的 gpt 参数（4:5）。成功后存 assets/seeds/<S>/pattern-<n>.<ext>，记进 seed_patterns，
-    之后拆解、图生图、质检都读这张图案（stages.common.reference_path）。全部失败抛 StageError，再跑从这一步接着做。
+    之后拆解、图生图、质检都读这张图案（stages.common.reference_path）。全部失败时：有一次是一时出错（5xx、连不上、
+    结果未知）抛 PatternUnavailable，再跑从这一步接着做；全都被拒（安全审核、4xx）抛 PatternRefused（拆解里改用原图）。
     """
     seed = get_seed(ctx, seed_id)
     if seed["rights_status"] == "restricted" or seed["status"] == "blocked":
@@ -380,6 +441,7 @@ def extract_pattern(
                 "status": res.status,
                 "call_id": res.call_id,
                 "error": (res.error or "")[:300] or None,
+                "transient": res.status == "unknown" or res.transient,
             }
         )
         if res.status == "ok" and res.data:
@@ -388,10 +450,12 @@ def extract_pattern(
     if result is None:
         with ctx.db.tx() as conn:
             log_event(conn, seed_id, "pattern_failed", {"attempts": attempts})
-        raise StageError(
-            f"{seed_id} 图案提取没成功："
-            + "；".join(f"{a['model']} {a['error'] or a['status']}" for a in attempts)
+        message = f"{seed_id} 图案提取没成功：" + "；".join(
+            f"{a['model']} {a['error'] or a['status']}" for a in attempts
         )
+        if any(a["transient"] for a in attempts):
+            raise PatternUnavailable(message)
+        raise PatternRefused(message, attempts)
     model, data = result
     fmt, width, height = images.probe(data)
     ext = images.FORMAT_EXT.get(fmt, "png")
@@ -422,6 +486,8 @@ def extract_pattern(
                 now,
             ),
         )
+        # 以前被拒、改用原图的图，人手动重新提取成了：之后都用图案
+        conn.execute("DELETE FROM seed_pattern_skips WHERE seed_id = ?", (seed_id,))
         log_event(
             conn,
             seed_id,
@@ -858,22 +924,30 @@ def _analysis_for_prompt(analysis: dict[str, Any]) -> dict[str, Any]:
 
 
 def run_s03(ctx: Ctx, seed_id: str) -> dict[str, Any]:
+    """S03 吸引力假设：画面描述（P13，2026-11-06 起看图顺带写）里有假设就直接落库、不调模型；
+    描述没写（旧描述、描述关着、没写成）才调 P03。结果里 source 写假设从哪来。"""
     seed = get_seed(ctx, seed_id)
     analysis = latest_analysis(ctx, seed_id)
     if not analysis:
         raise StageError(f"{seed_id} 还没做 S02 拆解")
-    out = llm.run_stage(
-        ctx,
-        "P03",
-        scope_id=f"seed:{seed_id}",
-        job_id=f"seed:{seed_id}",
-        variables={
-            "analysis": _analysis_for_prompt(analysis),
-            "optional_reviews": None,
-            "optional_performance_data": seed["sales_evidence"] or None,
-        },
-    )
-    result = out.result
+    desc = get_description(ctx, analysis["analysis_id"])
+    from_desc = hypotheses_from_description(desc)
+    if from_desc is not None:
+        result: dict[str, Any] = {"hypotheses": from_desc, "source": HYPOTHESIS_SOURCE}
+        model, prompt_version, source = desc["model"], desc["prompt_version"], HYPOTHESIS_SOURCE
+    else:
+        out = llm.run_stage(
+            ctx,
+            "P03",
+            scope_id=f"seed:{seed_id}",
+            job_id=f"seed:{seed_id}",
+            variables={
+                "analysis": _analysis_for_prompt(analysis),
+                "optional_reviews": None,
+                "optional_performance_data": seed["sales_evidence"] or None,
+            },
+        )
+        result, model, prompt_version, source = out.result, out.model, out.prompt_version, "P03"
     if not seed["sales_evidence"]:
         # 没有市场数据时假设只能是待验证
         for h in result["hypotheses"]:
@@ -887,8 +961,8 @@ def run_s03(ctx: Ctx, seed_id: str) -> dict[str, Any]:
             (
                 set_id,
                 analysis["analysis_id"],
-                out.model,
-                out.prompt_version,
+                model,
+                prompt_version,
                 dumps(result),
                 now_iso(),
             ),
@@ -901,6 +975,7 @@ def run_s03(ctx: Ctx, seed_id: str) -> dict[str, Any]:
         "seed_id": seed_id,
         "hypothesis_set_id": set_id,
         "hypotheses": len(result["hypotheses"]),
+        "source": source,
     }
 
 
@@ -1198,7 +1273,7 @@ def decide_family(
 def _reanalyze(ctx: Ctx, seed_id: str, positioning: str | None) -> dict[str, Any]:
     """按当前字段字典重新拆解：重跑 S02、S02D、S03，S04 修订这张图已有的系列（方向记录接着算）。
 
-    开着图案提取、这张图还没有图案时先提取（S01P），拆解用图案。
+    开着图案提取、这张图还没有图案（也没被拒过）时先提取（S01P），拆解用图案；被拒时改用原图。
 
     上次重拆停在半路时接着做：已按当前字典拆过、还没建成系列的拆解与它的假设不再重跑。
     """
@@ -1215,9 +1290,13 @@ def _reanalyze(ctx: Ctx, seed_id: str, positioning: str | None) -> dict[str, Any
         == fields.schema_version()
         and (row is None or row["analysis_id"] != analysis["analysis_id"])
     )
-    if pattern_enabled(ctx) and not pattern_path(ctx, seed_id):
+    if (
+        pattern_enabled(ctx)
+        and not pattern_path(ctx, seed_id)
+        and not pattern_skip(ctx, seed_id)
+    ):
         bg.step(ctx, step_label(ctx, PATTERN_STAGE))
-        steps.append({"stage": PATTERN_STAGE, **extract_pattern(ctx, seed_id)})
+        steps.append({"stage": PATTERN_STAGE, **_pattern_step(ctx, seed_id)})
     if resume:
         analysis_id = analysis["analysis_id"]
         steps.append({"stage": "S02", "analysis_id": analysis_id, "resumed": True})
@@ -1226,6 +1305,8 @@ def _reanalyze(ctx: Ctx, seed_id: str, positioning: str | None) -> dict[str, Any
         steps.append({"stage": "S02", **run_s02(ctx, seed_id)})
         analysis_id = steps[-1]["analysis_id"]
     steps += _describe_step(ctx, seed_id, analysis_id)
+    steps += _known_step(ctx, seed_id, analysis_id)
+    steps += _locks_step(ctx, seed_id, analysis_id)
     hypothesis = ctx.db.q1(
         "SELECT h.hypothesis_set_id FROM seeds s JOIN hypotheses h ON h.hypothesis_set_id = s.latest_hypothesis_set_id"
         " WHERE s.seed_id = ? AND h.analysis_id = ?",
@@ -1280,7 +1361,8 @@ def analyze(
     """S01 → S01P → S02 → S02D → S03 → S04 顺序执行；已完成的阶段默认跳过，遇到阻断立即停下。
 
     S01P（参考图 2D 化）在接入之后马上做：开着 pattern_extract 时先提取平面图案，后面的拆解都用它；
-    提取失败抛错停在这一步，再跑接着做。
+    一时出错抛错停在这一步，再跑接着做；被出图模型拒绝时记下来、改用原图接着拆（结果里带 pattern_error），
+    之后再跑不再提取（--force 或 seed extract 才再试）。
     S02D（画面完整描述）在拆解之后做：最新的拆解还没有描述就写一份；没写成只在结果里带 description_error，
     拆解照常往下走（之后用拆解简版兜底，可以用 seed describe 补写）。
     reanalyze：接入过的参考图按当前字段字典重新拆解（S02–S04，S04 修订已有系列）。
@@ -1303,6 +1385,16 @@ def analyze(
         result = {**result, **naming.result()}
     if released:
         result["intake_released"] = released
+    skipped = next(
+        (
+            s
+            for s in result.get("steps") or []
+            if s.get("stage") == PATTERN_STAGE and s.get("skipped")
+        ),
+        None,
+    )
+    if skipped:
+        result["pattern_error"] = skipped["pattern_error"]
     error = next(
         (
             s["description_error"]
@@ -1323,6 +1415,27 @@ def analyze(
     )
     if units:
         result["units"] = units
+    checked = next(
+        (s for s in result.get("steps") or [] if s.get("stage") == known.KNOWN_STAGE),
+        None,
+    )
+    if checked and checked.get("known"):
+        # 认出来的既有角色单元：之后每个方向都会把它们换成原创主体
+        result["known_characters"] = [
+            f"{k['unit_id']} {k.get('name') or ''}（{k.get('source') or '既有角色'}）"
+            for k in checked["known"]
+        ]
+    if checked and checked.get("known_error"):
+        result["known_error"] = checked["known_error"]
+    locked = next(
+        (s for s in result.get("steps") or [] if s.get("stage") == locks.LOCKS_STAGE),
+        None,
+    )
+    if locked and locks.summary_text(locked):
+        # 认出来的节日 / 中文字：之后每个方向都守住这个节日、把中文字换成英文
+        result["fission_locks"] = locks.summary_text(locked)
+    if locked and locked.get("locks_error"):
+        result["locks_error"] = locked["locks_error"]
     return result
 
 
@@ -1338,6 +1451,30 @@ def _describe_step(
         return []
     bg.step(ctx, step_label(ctx, DESCRIBE_STAGE))
     return [{"stage": DESCRIBE_STAGE, **describe_quietly(ctx, seed_id)}]
+
+
+def _known_step(
+    ctx: Ctx, seed_id: str, analysis_id: str | None
+) -> list[dict[str, Any]]:
+    """S02K：开着既有角色识别、这份拆解有可变单元清单、还没识别过时识别一次（没识别成不挡拆解）。"""
+    if not known.enabled(ctx) or not analysis_id or known.get_record(ctx, analysis_id):
+        return []
+    desc = get_description(ctx, analysis_id)
+    if not desc or "change_units" not in (desc["result"] or {}):
+        return []
+    bg.step(ctx, step_label(ctx, known.KNOWN_STAGE))
+    return [{"stage": known.KNOWN_STAGE, **known.check_quietly(ctx, seed_id)}]
+
+
+def _locks_step(
+    ctx: Ctx, seed_id: str, analysis_id: str | None
+) -> list[dict[str, Any]]:
+    """S02H：开着节日与中文字识别、这份拆解还没识别过时识别一次（没识别成不挡拆解，策划前再补）。
+    不要求画面描述：没有文字单元时中文字对不上单元，策划走通用规则。"""
+    if not locks.enabled(ctx) or not analysis_id or locks.get_record(ctx, analysis_id):
+        return []
+    bg.step(ctx, step_label(ctx, locks.LOCKS_STAGE))
+    return [{"stage": locks.LOCKS_STAGE, **locks.check_quietly(ctx, seed_id)}]
 
 
 def _analyze(
@@ -1363,14 +1500,18 @@ def _analyze(
                 "status": seed["status"],
                 "steps": steps,
             }
-    if pattern_enabled(ctx) and (force or not pattern_path(ctx, seed_id)):
+    if pattern_enabled(ctx) and (
+        force or not (pattern_path(ctx, seed_id) or pattern_skip(ctx, seed_id))
+    ):
         bg.step(ctx, step_label(ctx, PATTERN_STAGE))
-        steps.append({"stage": PATTERN_STAGE, **extract_pattern(ctx, seed_id)})
+        steps.append({"stage": PATTERN_STAGE, **_pattern_step(ctx, seed_id)})
     if force or not seed["latest_analysis_id"]:
         bg.step(ctx, step_label(ctx, "S02"))
         steps.append({"stage": "S02", **run_s02(ctx, seed_id)})
         seed = get_seed(ctx, seed_id)
     steps += _describe_step(ctx, seed_id, seed["latest_analysis_id"])
+    steps += _known_step(ctx, seed_id, seed["latest_analysis_id"])
+    steps += _locks_step(ctx, seed_id, seed["latest_analysis_id"])
     if force or not seed["latest_hypothesis_set_id"]:
         bg.step(ctx, step_label(ctx, "S03"))
         steps.append({"stage": "S03", **run_s03(ctx, seed_id)})

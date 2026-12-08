@@ -18,6 +18,7 @@
           "task_type": {"type": "string", "description": "小变化 small / 大变化 big；程序按槽位重新判定"},
           "axis": {"type": "string", "description": "变化轴；程序按字段重新写"},
           "title": {"type": "string", "minLength": 1, "description": "给人挑选用的方向名，不超过 12 个字"},
+          "concept": {"type": ["string", "null"], "description": "一句话：这个方向把画面改成什么样的一组"},
           "brief": {
             "type": "array",
             "minItems": 1,
@@ -37,7 +38,7 @@
           "changed_fields": {
             "type": "array",
             "minItems": 1,
-            "description": "恰好是槽位 fields 里的几处：小变化 2 处、单字段大改 1 个字段、三处组合 3 处",
+            "description": "槽位 fields 里的全部锚点：小变化 2 处、单字段大改 1 个字段、三处组合 3 处；带 forced 的强制换主体另算，也要每处一条；槽位带 coverage 时再加其余单元的覆盖改动（每个单元至少一处）",
             "items": {
               "type": "object",
               "required": ["field_id", "to"],
@@ -49,8 +50,35 @@
               }
             }
           },
+          "unchanged": {
+            "type": "array",
+            "description": "有 coverage 时：和新构思仍然相符、确实不用改的单元",
+            "items": {
+              "type": "object",
+              "required": ["unit_id"],
+              "properties": {
+                "unit_id": {"type": "string"},
+                "reason": {"type": ["string", "null"]}
+              }
+            }
+          },
           "preserve": {"type": "array"},
           "coupled_changes": {"type": "array"},
+          "coherence_checks": {"type": "array", "description": "联动合理性五项各一句：文字与主题、装饰道具与主题、承托与遮挡、季节时段线索、旧主体的指向", "items": {"type": "string"}},
+          "theme_fit": {
+            "type": ["array", "null"],
+            "description": "槽位带 theme_bound 时：theme_bound 里每个单元一条、带 palette 时配色一条（unit_id 写 palette）",
+            "items": {
+              "type": "object",
+              "required": ["unit_id", "verdict"],
+              "properties": {
+                "unit_id": {"type": "string", "description": "照抄 theme_bound 的 unit_id；配色写 palette"},
+                "verdict": {"enum": ["converted", "compatible"], "description": "converted = 换成新设定里对应的东西；compatible = 放进新设定仍然成立"},
+                "to": {"type": ["string", "null"], "description": "converted 时：换成什么（同一大类，位置、大小、姿态、数量、画法不变）"},
+                "reason": {"type": ["string", "null"], "description": "compatible 时：为什么放进新设定仍然成立"}
+              }
+            }
+          },
           "acceptance_criteria": {"type": "array", "minItems": 1},
           "hypothesis_ref": {"type": ["string", "null"]},
           "difference_rationale": {"type": "string"},

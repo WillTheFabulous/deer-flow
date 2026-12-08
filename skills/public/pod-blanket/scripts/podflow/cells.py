@@ -55,6 +55,7 @@ SELECTED_IGNORE = frozenset(
         "选中人",
         "修改自",
         "下载原图",
+        "下载图案",
         "链接到期",
         "套图状态",
         "场景图张数",
@@ -117,10 +118,16 @@ def normalize(value: Any) -> Any:
     return str(value)
 
 
-def modifier(item: dict[str, Any]) -> tuple[str | None, str | None]:
-    """一条记录（带 automatic_fields）的最后修改人（feishu:ou_… 才算人）和最后修改时间（ISO）。"""
+def modifier(
+    item: dict[str, Any], program: frozenset[str] = frozenset()
+) -> tuple[str | None, str | None]:
+    """一条记录（带 automatic_fields）的最后修改人（feishu:ou_… 才算人；program 里的应用机器人不算）和最后修改时间（ISO）。"""
     who = (item.get("last_modified_by") or {}).get("id")
-    by = f"feishu:{who}" if isinstance(who, str) and who.startswith("ou_") else None
+    by = (
+        f"feishu:{who}"
+        if isinstance(who, str) and who.startswith("ou_") and who not in program
+        else None
+    )
     ms = item.get("last_modified_time")
     at = None
     if isinstance(ms, int | float) or (isinstance(ms, str) and ms.isdigit()):
@@ -133,8 +140,9 @@ def modifier(item: dict[str, Any]) -> tuple[str | None, str | None]:
 def read_table(
     api: feishu.Client, info: dict[str, Any], table_id: str
 ) -> dict[str, dict[str, Any]]:
-    """分页读一整张表（全部列，带最后修改人 / 时间）：{record_id: {fields, by, at}}。"""
+    """分页读一整张表（全部列，带最后修改人 / 时间）：{record_id: {fields, by, at}}；最后是程序写的，by 为空。"""
     path = f"/bitable/v1/apps/{table_registry.app_for(info, table_id)}/tables/{table_id}/records"
+    program = api.program_ids()
     out: dict[str, dict[str, Any]] = {}
     token: str | None = None
     while True:
@@ -147,7 +155,7 @@ def read_table(
             params["page_token"] = token
         data = api.call("GET", path, params=params)
         for item in data.get("items") or []:
-            by, at = modifier(item)
+            by, at = modifier(item, program)
             out[item["record_id"]] = {
                 "fields": item.get("fields") or {},
                 "by": by,

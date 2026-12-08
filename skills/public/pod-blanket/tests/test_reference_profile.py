@@ -50,8 +50,17 @@ def test_analyze_writes_the_description_after_s02(home, fake, seed_image) -> Non
     ctx = _described(home)
     seedmod.add_seed(ctx, seed_image)
     out = seedmod.analyze(ctx, "S01")
-    assert [s["stage"] for s in out["steps"]] == ["S01", "S02", "S02D", "S03", "S04"]
+    # S02K 既有角色识别跟在画面描述后面（有可变单元清单才做）；不占进度序号
+    assert [s["stage"] for s in out["steps"]] == [
+        "S01",
+        "S02",
+        "S02D",
+        "S02K",
+        "S03",
+        "S04",
+    ]
     assert seedmod.step_label(ctx, "S02D") == "S02D 画面描述（3/6）"
+    assert seedmod.step_label(ctx, "S02K") == "S02K 既有角色识别"
     assert fake.stage_counts["P13"] == 1 and "description_error" not in out
     desc = profile.get_description(ctx, "S01-A01")
     assert desc["seed_id"] == "S01" and desc["model"] == "gpt-6.1-sol-high"
@@ -88,10 +97,10 @@ def test_description_failure_does_not_block_analysis(home, fake, seed_image) -> 
     summary = bg.summarize("analyze", out)
     card = notify.bg_card(ctx, {"kind": "analyze", "subject": "S01"}, summary, ok=True)
     assert "画面描述没写成" in card_text(card) and "重新写画面描述" in card_text(card)
-    # 再跑拆解时只补写画面描述，别的阶段不重跑
+    # 再跑拆解时只补写画面描述（有了单元清单再补既有角色识别），别的阶段不重跑
     del fake.overrides["P13"]
     again = seedmod.analyze(ctx, "S01")
-    assert [s["stage"] for s in again["steps"]] == ["S02D"]
+    assert [s["stage"] for s in again["steps"]] == ["S02D", "S02K"]
     assert profile.get_description(ctx, "S01-A01")
 
 
@@ -127,7 +136,7 @@ def test_reanalyze_describes_the_new_analysis(home, fake, seed_image) -> None:
     seedmod.add_seed(ctx, seed_image)
     seedmod.analyze(ctx, "S01")
     out = seedmod.analyze(ctx, "S01", reanalyze=True)
-    assert [s["stage"] for s in out["steps"]][:3] == ["S02", "S02D", "S03"]
+    assert [s["stage"] for s in out["steps"]][:4] == ["S02", "S02D", "S02K", "S03"]
     assert profile.get_description(ctx, "S01-A02")
     assert fake.stage_counts["P13"] == 2
 

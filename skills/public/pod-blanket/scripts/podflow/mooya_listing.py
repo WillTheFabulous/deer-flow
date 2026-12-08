@@ -3,7 +3,7 @@
 定了店铺、确认上架的（款, 店）交给 mooya 的上架引擎（服务接口 /api/service/v1/temu/*，mooya `services/temu_listing/`），
 取图、贴字标、写标题、按样板建箱、写品牌、发布、查发布结果、上架图链接重签都在 mooya 做，这里只做：
 
-- 提交（`submit`）：确认了、领到货号、套图出完（`temu_assets.readiness` 照旧判）的交 `POST /temu/listings`（ref 就是领货号
+- 提交（`submit`）：确认了、领到货号、套图出完（`temu_assets.readiness` 判，图位交给 mooya 预检）的交 `POST /temu/listings`（ref 就是领货号
   用的那个，同一 ref mooya 只建一条）：套图 job、店铺、货号、确认人、暂停没有、素材 / 任务标签；本机已经有标题的一起交
   （模型写的或人改的），mooya 不再写。同一款几家店：先交一家，它的标题写好了再带着标题交其余的店（一款一个标题）。
   mooya 预检没过（409：图位对不上、店铺停用着…）不算失败，原因写在「上架备注」接着等；mooya 里没上成的再确认 = 重试。
@@ -157,12 +157,13 @@ def _save_mapping(
 
 
 def _local_blocker(ctx: Ctx, row: dict[str, Any]) -> str | None:
-    """交 mooya 之前本机要等的：货号、套图（出完、不是旧租户、图位对得上）。"""
+    """交 mooya 之前本机要等的：货号、套图（出完、不是旧租户）。图位不在本机查：本机清单是套图出完那一刻拉的，
+    mooya 里删过重复图、换过图就旧了；交给 mooya 建单预检按现在的包查，没过 409，原因写进上架备注接着等。"""
     if not row.get("code"):
         if row.get("code_error"):
             return f"货号没领到：{row['code_error']}"[:200]
         return "领货号中"
-    return temu_assets.readiness(ctx, row["asset_id"])
+    return temu_assets.readiness(ctx, row["asset_id"], slots=False)
 
 
 def blocker(ctx: Ctx, row: dict[str, Any]) -> str | None:
@@ -446,6 +447,9 @@ def _apply(
         if state == temu.STATE_FAILED:
             values["attempts"] = int(row.get("attempts") or 0) + 1
             out["failed"].append(asset_id)
+            out.setdefault("failed_stores", []).append(
+                {"asset_id": asset_id, "store_key": row["store_key"]}
+            )
         elif state == temu.STATE_BOX:
             out["boxed"].append(row["code"])
         elif state == temu.STATE_PUBLISHING:
@@ -478,6 +482,28 @@ def _watched(ctx: Ctx, found: dict[str, Any], row: dict[str, Any] | None) -> boo
     return True
 
 
+def _reconfirmed(
+    row: dict[str, Any],
+    found: dict[str, Any],
+    listing: dict[str, Any],
+    *,
+    after_action: bool = False,
+) -> bool:
+    """人在 mooya 没上成之后重新确认了（本机已回到 queued），mooya 那边还是同一条旧失败：不把本机刷回 failed，
+    留给下一轮交单转 mooya 的 retry。一轮里先交单后跟进，confirm 落在两者之间时（`kick` 因租约被占不起新一轮）
+    跟进读到的就是这条旧失败。mooya 重试后又失败时 updatedAt 会变，照常记失败；after_action：刚对这一单做过
+    动作（updatedAt 是动作改的），不比 updatedAt。"""
+    if (
+        row.get("state") != temu.STATE_QUEUED
+        or found.get("state") != "failed"
+        or listing.get("state") != "failed"
+    ):
+        return False
+    return after_action or listing.get("updatedAt") == (found.get("payload") or {}).get(
+        "updatedAt"
+    )
+
+
 def poll(ctx: Ctx, api: mooya.Client, out: dict[str, Any], touched: set[str]) -> None:
     rows = {(r["asset_id"], r["store_key"]): r for r in stores.rows(ctx, active=False)}
     targets = [
@@ -492,6 +518,9 @@ def poll(ctx: Ctx, api: mooya.Client, out: dict[str, Any], touched: set[str]) ->
             found = by_id.get(int(listing["id"]))
             row = rows.get((found["asset_id"], found["store_key"])) if found else None
             if row is None:
+                continue
+            if _reconfirmed(row, found, listing):
+                out.setdefault("reconfirmed", []).append(row["code"])
                 continue
             if listing.get("updatedAt") != found["payload"].get(
                 "updatedAt"
@@ -598,7 +627,8 @@ def reconcile_holds(
         )
         if row is not None:
             _save_mapping(ctx, row, found["client"], listing)
-            _apply(ctx, row, listing, out, touched)
+            if not _reconfirmed(row, found, listing, after_action=True):
+                _apply(ctx, row, listing, out, touched)
         out.setdefault("holds", []).append(
             {"code": listing.get("code"), "action": action}
         )
@@ -856,7 +886,13 @@ def sync(ctx: Ctx) -> dict[str, Any]:
         from . import feishu_table  # 表格模块依赖本模块之外的很多表，用时再导入
 
         feishu_table.kick(ctx)
-    if out["failed"]:
+    from . import listing_alerts  # 提醒模块依赖本模块，放到用时再导入
+
+    if listing_alerts.enabled(ctx):
+        alerts = listing_alerts.run(ctx, out)
+        if alerts:
+            out["alerts"] = alerts
+    elif out["failed"]:
         out["alerted"] = temu.notify_failed(ctx, out["failed"])
     return out
 

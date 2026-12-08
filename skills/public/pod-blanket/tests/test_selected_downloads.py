@@ -379,7 +379,7 @@ def test_existing_base_gets_columns_layout_and_sort(home, fake, seed_image) -> N
     # 四个表格视图：「下载确认」排在下载套图后面、「排序」藏起来；五个视图都按「排序」排
     for name in ("全部", "待上架", "上架中", "已上架"):
         visible = fake.visible_names(table_id, name)
-        assert visible[:5] == ["素材", "缩略图", "下载原图", "下载套图", "下载确认"]
+        assert visible[:5] == ["素材", "缩略图", "下载图案", "下载套图", "下载确认"]
         assert downloads.ORDER_FIELD not in visible
     for view in fake.bitable_views[table_id]:
         assert fake.bitable_view_sorts[(table_id, view["view_id"])] == [

@@ -32,6 +32,7 @@
 
 from __future__ import annotations
 
+import copy
 import csv
 import datetime as dt
 import io
@@ -42,6 +43,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from . import (
+    bg,
     feishu,
     feishu_table,
     http,
@@ -60,13 +62,18 @@ from . import (
 from .context import Ctx
 from .db import log_event
 from .stages.common import StageError
-from .util import dumps, loads, now_iso, parse_iso, sha256_text, utcnow
+from .util import dumps, iso, loads, now_iso, parse_iso, sha256_text, utcnow
 
 TABLE_NAME = "已上架的款"
 META_KEY = "listed_table"
 READ_META_KEY = "listed_table.read_at"
 PULL_META_KEY = "listed_table.pull"
 PULLED_META_KEY = "listed_table.pulled_at"
+# 拉底账（新动销靠它发现）：单独的后台 `temu listed pull --due`（kind pull），网关定时器每分钟看一眼、到了 pull_minutes 才拉起；
+# 候选表巡检（table poll，一次要半小时）和搬单也会顺带拉。租约保证同一时刻只有一个进程在拉
+PULL_KIND = "pull"
+PULL_LEASE = "listed_table.pull_lease"
+PULL_LEASE_SECONDS = 600
 STORES_META_KEY = "listed_table.mooya_stores"
 _PAGE = 500
 _PULL_PAGE = 200
@@ -119,12 +126,67 @@ F_REVENUE = "累计销售额"
 F_DATA_ON = "数据更新日期"
 F_NOTE = "备注"
 F_TITLE_SYNC = "标题同步"
+# 上架后监控（2026-11-07，mooya monitor.py 按妙手发布记录 / 订单算，底账 monitor 块）：程序列，排在最后
+F_PUBLISHED_AT = "上架时间"
+F_CATEGORY = "类目"
+F_SELLER = "后台链接"
+F_PUBLISH_FAIL = "发布失败"
+F_FIRST_ORDER = "首单时间"
+F_SALE_DAYS = "动销天数"
+F_LAST_ORDER = "最近一单"
+F_ORDERS = "订单数"
+F_SALES_30D = "近 30 天销量"
+F_AFTER_SALES = "售后件数"
+F_CANCELS = "取消件数"
+F_AFTER_REASONS = "售后原因"
+MONITOR_COLUMNS = (
+    F_PUBLISHED_AT, F_CATEGORY, F_SELLER, F_PUBLISH_FAIL, F_FIRST_ORDER, F_SALE_DAYS, F_LAST_ORDER, F_ORDERS,
+    F_SALES_30D, F_AFTER_SALES, F_CANCELS, F_AFTER_REASONS,
+)
+# 妙手订单同步上了的店：这几列改由程序按订单写
+ORDER_COLUMNS = (F_SALES, F_SALES_7D, F_REVENUE, F_DATA_ON)
+# 图案下载（2026-11-09，动销后下载图案交付生产）：和「选中的款」同名的一列，程序签链接、到期前续签。这条流水线上的款
+# （有 asset_id）本机签 scenes.pattern_path；精作款（mooya 交付工作台上的）问 mooya 要它签好的链接
+F_PATTERN = "下载图案"
+PATTERN_HELP = (
+    "程序写：这一款的图案原图，动销后下载交付生产（mooya 出套图时改过拼错的字，就是改好的那张）。链接到期前程序自动续签；"
+    "精作款的图案由 mooya 给，对不上图案管线任务的老款没有"
+)
+# 规格图案（2026-11-11，size_packs.py）：动销后按毛毯的几个规格出的三张图打成的压缩包，程序签链接、到期前续签
+F_SIZES = "规格图案"
+SIZES_HELP = (
+    "程序写：动销后按毛毯规格出的图案（3:4 = 30x40 / 60x80 英寸、4:5 = 40x50、5:6 = 50x60，各一张 JPG 打成一个压缩包），"
+    "大模型看图定拉伸还是裁切（带边框的拉伸）。链接到期前程序自动续签；还没动销、没有图案的款没有"
+)
+# pattern_links 里「已上架的款」一行一条（key = 货号）
+PATTERN_KIND = "listed"
+# mooya 说这一款没有图案：隔这么久再问；本机图案还没传上 OSS、问 mooya 出错：隔这么久再试
+PATTERN_NONE_DAYS = 7
+PATTERN_RETRY_MINUTES = 60
+# mooya 还没上图案接口（404 没带 reason）：这个客户端隔 PATTERN_RETRY_MINUTES 再问（meta 记 {客户端: 时间}）
+PATTERN_UNSUPPORTED_META_KEY = "listed_table.pattern_unsupported"
+# 一次表格同步最多问 mooya 要几条图案链接
+PATTERN_MOOYA_BATCH = 300
+# 新动销推送里取图案原图（pattern_file）最多读这么多字节：再大就不做缩略图、也不发文件，只给「下载图案」链接
+PATTERN_FILE_MAX = 64 * 1024 * 1024
+# 表格视图前几列：货号、主图、下载图案、规格图案（版本记在表的 meta 里 layout，人自己挪过的列照样跟着它左边那一列；
+# 2 = 加了规格图案，老表重摆一次）
+FRONT = (F_CODE, F_THUMB, F_PATTERN, F_SIZES)
+LAYOUT_VERSION = 2
+REASONS_SHOWN = 3
 TEMU_STATUSES = ("在售", "审核中", "驳回", "已下架", "已删除")
 PROGRAM_HELP = "程序写，以业务库为准：手改会在下次同步时改回来。"
 HUMAN_HELP = "你来填（Temu 后台看到的）；程序每隔一阵读回业务库，用来统计。"
 TITLE_HELP = "可以直接改：程序按 Temu 标题规则复核，合规的同步到店铺（还在妙手采集箱的存回去，已上架的走 Temu 接口），结果看「标题同步」。"
 TITLE_SYNC_HELP = "程序写：改了「上架标题」之后同步到哪了，不合规写原因。"
 API_HELP = "接上 Temu 官方接口后程序按接口写（以 Temu 为准）；没接上时你来填。"
+MONITOR_HELP = "程序写（按妙手发布记录 / 订单，mooya 每隔一阵同步）：手改会在下次同步时改回来。"
+PRODUCT_HELP = "妙手发布记录里有的由程序写（Temu 卖家中心的商品 ID，手改会改回）；没有的你来填。"
+ORDERS_HELP = (
+    "妙手订单同步上了的店由程序按订单写（销量 = 没取消的件数，销售额 = 申报价 × 件数，手改会改回）；没同步的店你来填。"
+)
+SALE_DAYS_HELP = "程序写：首单时间 − 上架时间（天）。空着 = 还没卖出。"
+AFTER_SALES_HELP = "程序写：成功的售后件数（退货退款 + 仅退款），原因见「售后原因」。"
 # 人填列：飞书列名 → (库里的列, 类型)
 HUMAN_COLUMNS: dict[str, tuple[str, str]] = {
     F_STATUS: ("temu_status", "text"),
@@ -140,8 +202,13 @@ HUMAN_COLUMNS: dict[str, tuple[str, str]] = {
 API_COLUMNS = (F_STATUS, F_PRODUCT, F_URL)
 # 回读时核对的程序列（人改了要改回来的）；「上架标题」2026-10-30 起是指令列（人改了就同步到店铺）
 CHECKED_PROGRAM = (F_CODE, F_STORE, F_DETAIL)
-# 列的版本：2 = 加了「标题同步」（之前建的表在同步时补上）
-FIELDS_VERSION = 2
+# 列的版本：2 = 加了「标题同步」；3 = 加了上架后监控那几列、改了「Temu 商品 ID」和销量几列的说明；4 = 加了「下载图案」；
+# 5 = 加了「规格图案」（之前建的表在同步时补上）
+FIELDS_VERSION = 5
+TITLE_SYNC_VERSION = 2
+MONITOR_VERSION = 3
+PATTERN_VERSION = 4
+SIZES_VERSION = 5
 
 
 def api_owned(ctx: Ctx) -> bool:
@@ -168,6 +235,23 @@ def source_mooya(ctx: Ctx) -> bool:
 
 def _table(ctx: Ctx) -> str:
     return "listed_rows" if source_mooya(ctx) else "listed_products"
+
+
+def exhausted(ctx: Ctx) -> int:
+    """「已上架的款」/ 精作款里写满 feishu_table.MAX_ATTEMPTS 次停下的行数。"""
+    return int(
+        ctx.db.scalar(
+            f"SELECT COUNT(*) FROM {_table(ctx)} WHERE attempts >= ?",
+            (feishu_table.MAX_ATTEMPTS,),
+        )
+        or 0
+    )
+
+
+def reset_attempts(ctx: Ctx) -> None:
+    """table sync --retry：写满次数停下的行清零，下一次同步再写。"""
+    with ctx.db.tx() as conn:
+        conn.execute(f"UPDATE {_table(ctx)} SET attempts = 0 WHERE attempts > 0")
 
 
 def ledger_clients(ctx: Ctx) -> list[str]:
@@ -228,10 +312,26 @@ def _api_owned_row(ctx: Ctx, item: dict[str, Any]) -> bool:
     return bool(spec.get("temuOpen"))
 
 
+def monitor_of(item: dict[str, Any]) -> dict[str, Any]:
+    """这一行的上架后监控（mooya 底账的 monitor 块）；本机底账、mooya 还没算过的为空。"""
+    return dict((item.get("ledger") or {}).get("monitor") or {})
+
+
+def program_owned(ctx: Ctx, item: dict[str, Any]) -> tuple[str, ...]:
+    """这一行原来由人填、现在改由程序写的列：开着 Temu 接口的三列；妙手发布记录有商品 ID 时的「Temu 商品 ID」；
+    妙手订单同步上了的店的销量几列（ORDER_COLUMNS）。人再改这些列只记日志、下次同步改回。"""
+    owned = list(API_COLUMNS) if _api_owned_row(ctx, item) else []
+    monitor = monitor_of(item)
+    if monitor.get("platformItemId") and F_PRODUCT not in owned:
+        owned.append(F_PRODUCT)
+    if monitor.get("ordersSynced"):
+        owned += [c for c in ORDER_COLUMNS if c not in owned]
+    return tuple(owned)
+
+
 def _human_columns_row(ctx: Ctx, item: dict[str, Any]) -> dict[str, tuple[str, str]]:
-    if _api_owned_row(ctx, item):
-        return {k: v for k, v in HUMAN_COLUMNS.items() if k not in API_COLUMNS}
-    return dict(HUMAN_COLUMNS)
+    owned = set(program_owned(ctx, item))
+    return {k: v for k, v in HUMAN_COLUMNS.items() if k not in owned}
 
 
 def _help(text: str) -> dict[str, Any]:
@@ -252,6 +352,8 @@ def field_specs(ctx: Ctx) -> list[dict[str, Any]]:
     return [
         {"field_name": F_CODE, "type": 1},
         {"field_name": F_THUMB, "type": 17, "description": program},
+        pattern_spec(),
+        sizes_spec(),
         {
             "field_name": F_STORE,
             "type": 3,
@@ -278,14 +380,53 @@ def field_specs(ctx: Ctx) -> list[dict[str, Any]]:
             "property": {"options": [{"name": n} for n in TEMU_STATUSES]},
             "description": human,
         },
-        {"field_name": F_PRODUCT, "type": 1, "description": human},
+        {"field_name": F_PRODUCT, "type": 1, "description": _help(PRODUCT_HELP)},
         {"field_name": F_URL, "type": 15, "description": human},
-        {"field_name": F_SALES, "type": 2, "property": {"formatter": "0"}, "description": human},
-        {"field_name": F_SALES_7D, "type": 2, "property": {"formatter": "0"}, "description": human},
-        {"field_name": F_REVENUE, "type": 2, "property": {"formatter": "0.00"}, "description": human},
-        {"field_name": F_DATA_ON, "type": 5, "property": {"date_formatter": "yyyy/MM/dd"}, "description": human},
+        {"field_name": F_SALES, "type": 2, "property": {"formatter": "0"}, "description": _help(ORDERS_HELP)},
+        {"field_name": F_SALES_7D, "type": 2, "property": {"formatter": "0"}, "description": _help(ORDERS_HELP)},
+        {"field_name": F_REVENUE, "type": 2, "property": {"formatter": "0.00"}, "description": _help(ORDERS_HELP)},
+        {
+            "field_name": F_DATA_ON,
+            "type": 5,
+            "property": {"date_formatter": "yyyy/MM/dd"},
+            "description": _help(ORDERS_HELP),
+        },
         {"field_name": F_NOTE, "type": 1, "description": human},
         {"field_name": F_TITLE_SYNC, "type": 1, "description": _help(TITLE_SYNC_HELP)},
+        *monitor_specs(),
+    ]
+
+
+def pattern_spec() -> dict[str, Any]:
+    return {"field_name": F_PATTERN, "type": 15, "description": _help(PATTERN_HELP)}
+
+
+def sizes_spec() -> dict[str, Any]:
+    return {"field_name": F_SIZES, "type": 15, "description": _help(SIZES_HELP)}
+
+
+# 版本 3 改了说明的老列（老表在 _ensure_fields 里改一次）
+RETOLD_V3 = (F_PRODUCT, F_SALES, F_SALES_7D, F_REVENUE, F_DATA_ON)
+
+
+def monitor_specs() -> list[dict[str, Any]]:
+    """上架后监控那几列（版本 3 加的，都是程序写）。"""
+    monitor = _help(MONITOR_HELP)
+    stamp = {"date_formatter": "yyyy/MM/dd HH:mm"}
+    count = {"formatter": "0"}
+    return [
+        {"field_name": F_PUBLISHED_AT, "type": 5, "property": stamp, "description": monitor},
+        {"field_name": F_CATEGORY, "type": 1, "description": monitor},
+        {"field_name": F_SELLER, "type": 15, "description": monitor},
+        {"field_name": F_PUBLISH_FAIL, "type": 1, "description": monitor},
+        {"field_name": F_FIRST_ORDER, "type": 5, "property": stamp, "description": monitor},
+        {"field_name": F_SALE_DAYS, "type": 2, "property": {"formatter": "0.0"}, "description": _help(SALE_DAYS_HELP)},
+        {"field_name": F_LAST_ORDER, "type": 5, "property": stamp, "description": monitor},
+        {"field_name": F_ORDERS, "type": 2, "property": count, "description": monitor},
+        {"field_name": F_SALES_30D, "type": 2, "property": count, "description": monitor},
+        {"field_name": F_AFTER_SALES, "type": 2, "property": count, "description": _help(AFTER_SALES_HELP)},
+        {"field_name": F_CANCELS, "type": 2, "property": count, "description": monitor},
+        {"field_name": F_AFTER_REASONS, "type": 1, "description": monitor},
     ]
 
 
@@ -464,19 +605,32 @@ def record(ctx: Ctx, row: dict[str, Any]) -> dict[str, Any]:
     return snapshot
 
 
-def rows(ctx: Ctx, *, store_key: str | None = None) -> list[dict[str, Any]]:
+def rows(ctx: Ctx, *, store_key: str | None = None, code: str | None = None) -> list[dict[str, Any]]:
     """要写飞书的那些行：本机底账 listed_products，或读 mooya 底账时的镜像 listed_rows（多 client / ledger）。"""
     sql = f"SELECT * FROM {_table(ctx)}"
     params: tuple = ()
     if store_key:
         sql += " WHERE store_key = ?"
         params = (store_key,)
+    elif code:
+        sql += " WHERE code = ?"
+        params = (code,)
+    from . import size_packs  # 规格图案依赖本模块，用时再导入
+
     out = []
+    links = {
+        r["key"]: dict(r)
+        for r in ctx.db.q("SELECT * FROM pattern_links WHERE kind = ?", (PATTERN_KIND,))
+    }
+    packs = size_packs.links(ctx)
     for r in ctx.db.q(sql + " ORDER BY listed_at, code", params):
         item = dict(r)
         item["snapshot"] = loads(item.pop("snapshot_json"), {}) or {}
         if "ledger_json" in item:
             item["ledger"] = loads(item.pop("ledger_json"), {}) or {}
+        # 「下载图案」现在签好的链接（pattern_links，没有为 None）；「规格图案」的包（size_packs，没有为 None）
+        item["pattern"] = links.get(item["code"])
+        item["sizes"] = packs.get(item["code"])
         out.append(item)
     return out
 
@@ -508,7 +662,7 @@ def _mirror_values(client: str, item: dict[str, Any]) -> dict[str, Any]:
         k: item.get(k)
         for k in (
             "id", "tenant", "store", "source", "listingId", "packageId", "mainImage", "package", "titleSync",
-            "temuGoods", "humanUpdatedAt", "humanUpdatedBy", "updatedAt",
+            "temuGoods", "monitor", "humanUpdatedAt", "humanUpdatedBy", "updatedAt",
         )
     }
     return {
@@ -560,6 +714,10 @@ def pull(ctx: Ctx) -> dict[str, Any]:
     out: dict[str, Any] = {"pulled": 0, "changed": [], "errors": []}
     if not source_mooya(ctx):
         return {**out, "skipped": "temu.listed.source 不是 mooya"}
+    from . import digest  # 新动销的判定在通知模块；这里只在镜像有变化时问一句
+
+    fresh: list[dict[str, Any]] = []
+    seen_at = utcnow()
     cursors = loads(ctx.db.get_meta(PULL_META_KEY), None) or {}
     known = mooya_stores(ctx)
     stores_changed = False
@@ -579,8 +737,13 @@ def pull(ctx: Ctx) -> dict[str, Any]:
                     items = page.get("items") or []
                     for item in items:
                         out["pulled"] += 1
+                        code = str(item["code"])
+                        old = ctx.db.q1("SELECT ledger_json FROM listed_rows WHERE code = ?", (code,))
                         if _mirror(ctx, client, item):
                             out["changed"].append(item["code"])
+                            event = digest.fresh_first_sale(ctx, old["ledger_json"] if old else None, item, seen_at)
+                            if event:
+                                fresh.append(event)
                     if items:
                         cur = {"changed_since": items[-1]["updatedAt"], "after_id": int(items[-1]["id"])}
                     if not page.get("next") or not items:
@@ -600,12 +763,18 @@ def pull(ctx: Ctx) -> dict[str, Any]:
         out["errors"] += pushed["errors"]
     if out["changed"] or stores_changed:
         feishu_table.kick(ctx)
+    if fresh:
+        try:
+            digest.queue_first_sales(ctx, fresh)
+            out["sales"] = digest.flush_first_sales(ctx, seen_at)
+        except Exception as exc:  # noqa: BLE001 - 推送失败不挡底账拉取，下一分钟再试
+            out["sales_error"] = f"{type(exc).__name__}: {exc}"[:300]
     return out
 
 
 def pull_now(ctx: Ctx) -> dict[str, Any] | None:
-    """到点才拉（巡检里调）；拉不成只记原因。"""
-    if not pull_due(ctx):
+    """到点才拉（拉底账的后台、候选表巡检、搬单里调）；别的进程正在拉时跳过；拉不成只记原因。"""
+    if not pull_due(ctx) or not lease.take(ctx, PULL_LEASE, PULL_LEASE_SECONDS):
         return None
     try:
         return pull(ctx)
@@ -613,6 +782,17 @@ def pull_now(ctx: Ctx) -> dict[str, Any] | None:
         with ctx.db.tx() as conn:
             ctx.db.set_meta(conn, PULLED_META_KEY, now_iso())
         return {"error": f"{type(exc).__name__}: {exc}"[:300]}
+    finally:
+        lease.drop(ctx, PULL_LEASE)
+
+
+def kick_pull(ctx: Ctx) -> dict[str, Any] | None:
+    """读 mooya 底账时网关定时器每分钟调：到了 temu.listed.pull_minutes、又没有进程在拉，就拉起 `temu listed pull --due`。"""
+    if not pull_due(ctx) or lease.active(ctx, PULL_LEASE):
+        return None
+    if any(t["kind"] == PULL_KIND for t in bg.running(ctx)):
+        return None
+    return bg.spawn(ctx, ["temu", "listed", "pull", "--due"], kind=PULL_KIND)
 
 
 def push_pending(ctx: Ctx, codes: list[str] | None = None) -> dict[str, Any]:
@@ -665,6 +845,279 @@ def _package(ctx: Ctx, item: dict[str, Any]) -> dict[str, Any] | None:
     return pkg
 
 
+# ---------------------------------------------------------------- 下载图案
+
+
+def pattern_filename(code: str, path: str | None) -> str:
+    """下载下来的文件名，也是格子里显示的字：「FLow0123_图案.png」（后缀照签的那个文件）。"""
+    return f"{code}_图案{Path(path or '').suffix or '.png'}"
+
+
+def _pattern_targets(ctx: Ctx, items: list[dict[str, Any]]) -> dict[str, str]:
+    """这条流水线上的款（有 asset_id）现在该签的文件：{货号: 存储路径}（scenes.pattern_path 的口径：mooya 改过字的那张，
+    否则是这张裂变图）。"""
+    from . import scenes  # 套图依赖表格模块，用时再导入
+
+    asset_ids = sorted({i["asset_id"] for i in items if i.get("asset_id")})
+    fixed = scenes.pattern_paths(ctx, asset_ids)
+    paths: dict[str, str] = {}
+    for start in range(0, len(asset_ids), _PAGE):
+        chunk = asset_ids[start : start + _PAGE]
+        marks = ",".join("?" for _ in chunk)
+        paths.update(
+            {r["asset_id"]: r["path"] for r in ctx.db.q(f"SELECT asset_id, path FROM assets WHERE asset_id IN ({marks})", tuple(chunk))}
+        )
+    out = {}
+    for item in items:
+        target = fixed.get(item.get("asset_id") or "") or paths.get(item.get("asset_id") or "")
+        if target:
+            out[item["code"]] = target
+    return out
+
+
+def _unsupported_clients(ctx: Ctx, now: dt.datetime) -> set[str]:
+    """最近问过、mooya 还没有图案接口的客户端（隔 PATTERN_RETRY_MINUTES 再问）。"""
+    marks = loads(ctx.db.get_meta(PATTERN_UNSUPPORTED_META_KEY), None) or {}
+    return {
+        client
+        for client, at in marks.items()
+        if (seen := parse_iso(at)) and now - seen < dt.timedelta(minutes=PATTERN_RETRY_MINUTES)
+    }
+
+
+def _waited(link: dict[str, Any], now: dt.datetime, minutes: float) -> bool:
+    checked = parse_iso(link.get("checked_at"))
+    return checked is None or now - checked >= dt.timedelta(minutes=minutes)
+
+
+def _sign_targets(ctx: Ctx, items: list[dict[str, Any]]) -> tuple[dict[str, str], dict[str, str]]:
+    """「下载图案」该签的文件（2026-11-11 起 JPG 做好了就签 JPG，见 pattern_jpg）：
+    (这条流水线上的款 {货号: JPG 或原文件}, 精作款 {货号: 做好的 JPG})。"""
+    from . import pattern_jpg  # JPG 依赖本模块，用时再导入
+
+    targets = _pattern_targets(ctx, items)
+    mooya_codes = [i["code"] for i in items if not i.get("asset_id")]
+    jpgs = pattern_jpg.jpg_paths(ctx, [*targets.values(), *(pattern_jpg.mooya_source(c) for c in mooya_codes)])
+    signs = {code: jpgs.get(target) or target for code, target in targets.items()}
+    mooya_jpgs = {c: jpgs[pattern_jpg.mooya_source(c)] for c in mooya_codes if pattern_jpg.mooya_source(c) in jpgs}
+    return signs, mooya_jpgs
+
+
+def _pattern_due(
+    item: dict[str, Any],
+    target: str | None,
+    now: dt.datetime,
+    refresh: dt.datetime,
+    unsupported: set[str],
+    jpg: str | None = None,
+) -> bool:
+    """这一行的「下载图案」要不要补 / 续签 / 重签：本机签的还看签的文件换没换（含换成 JPG）；精作款 JPG 做好了按本机签的算，
+    没做好的问 mooya：没有图案隔一周再问、出错隔一小时。"""
+    link = item.get("pattern")
+    if item.get("asset_id") or jpg:
+        target = target if item.get("asset_id") else jpg
+        if not target:
+            return False
+        if link is None:
+            return True
+        if link["state"] == "ok":
+            expires = parse_iso(link.get("expires_at"))
+            return link.get("path") != target or expires is None or expires < refresh
+        return _waited(link, now, PATTERN_RETRY_MINUTES)
+    if not item.get("mooya_id") or not item.get("client") or item["client"] in unsupported:
+        return False
+    if link is None:
+        return True
+    if link["state"] == "ok":
+        expires = parse_iso(link.get("expires_at"))
+        return expires is None or expires < refresh
+    if link["state"] == "none" or int(link.get("attempts") or 0) >= feishu_table.MAX_ATTEMPTS:
+        return _waited(link, now, PATTERN_NONE_DAYS * 24 * 60)
+    return _waited(link, now, PATTERN_RETRY_MINUTES)
+
+
+def _patterns_due(ctx: Ctx, items: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """要补 / 续签 / 重签「下载图案」的行（只看库，不调网络）。"""
+    items = rows(ctx) if items is None else items
+    now = utcnow()
+    refresh = now + dt.timedelta(days=int(ctx.setting("table.link_refresh_days", 15)))
+    unsupported = _unsupported_clients(ctx, now)
+    signs, mooya_jpgs = _sign_targets(ctx, items)
+    return [
+        i
+        for i in items
+        if _pattern_due(i, signs.get(i["code"]), now, refresh, unsupported, jpg=mooya_jpgs.get(i["code"]))
+    ]
+
+
+def _save_link(ctx: Ctx, code: str, *, source: str, state: str, path: str | None = None,
+               url: str | None = None, expires_at: str | None = None, error: str | None = None) -> None:
+    now = now_iso()
+    with ctx.db.tx() as conn:
+        conn.execute(
+            "INSERT INTO pattern_links(kind, key, source, path, url, expires_at, state, attempts, last_error, checked_at,"
+            " updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT(kind, key) DO UPDATE SET source = excluded.source, path = COALESCE(excluded.path, pattern_links.path),"
+            " url = COALESCE(excluded.url, pattern_links.url),"
+            " expires_at = COALESCE(excluded.expires_at, pattern_links.expires_at), state = excluded.state,"
+            " attempts = CASE WHEN excluded.state = 'error' THEN pattern_links.attempts + 1 ELSE 0 END,"
+            " last_error = excluded.last_error, checked_at = excluded.checked_at, updated_at = excluded.updated_at",
+            (PATTERN_KIND, code, source, path, url, expires_at, state, 1 if state == "error" else 0, error, now, now),
+        )
+
+
+def refresh_patterns(
+    ctx: Ctx, *, items: list[dict[str, Any]] | None = None, limit: int | None = None
+) -> dict[str, int]:
+    """补 / 续签 / 重签「下载图案」的链接，记进 pattern_links（program_cells 带上它，哈希变了的行这次同步就写）。这条流水线
+    上的款本机签 OSS 链接（不调网络，全做）；精作款问 mooya（`/temu/listed/<id>/pattern`，一次最多 limit 条）：没有图案
+    记 none、隔一周再问，mooya 还没上这个接口的客户端这一轮不再问。返回各做了几条。"""
+    items = rows(ctx) if items is None else items
+    now = utcnow()
+    refresh = now + dt.timedelta(days=int(ctx.setting("table.link_refresh_days", 15)))
+    unsupported = _unsupported_clients(ctx, now)
+    signs, mooya_jpgs = _sign_targets(ctx, items)
+    budget = PATTERN_MOOYA_BATCH if limit is None else int(limit)
+    out = {"local": 0, "waiting": 0, "mooya": 0, "jpg": 0, "none": 0, "errors": 0, "unsupported": 0}
+    pool: mooya.Pool | None = None
+    try:
+        for item in items:
+            code = item["code"]
+            target = signs.get(code)
+            jpg = mooya_jpgs.get(code)
+            if not _pattern_due(item, target, now, refresh, unsupported, jpg=jpg):
+                continue
+            if item.get("asset_id") or jpg:
+                # 这条流水线上的款、精作款做好了 JPG 的：本机签（JPG 做好了签 JPG）
+                target = target if item.get("asset_id") else jpg
+                source = "local" if item.get("asset_id") else "jpg"
+                signed = feishu_table.sign_link(ctx, target, pattern_filename(code, target))
+                if signed is None:
+                    # 改好的那张还没传上 OSS（或本机存储）：隔一阵再看
+                    _save_link(ctx, code, source=source, state="waiting", path=target)
+                    out["waiting"] += 1
+                    continue
+                url, expires = signed
+                _save_link(ctx, code, source=source, state="ok", path=target, url=url, expires_at=iso(expires))
+                out["local" if item.get("asset_id") else "jpg"] += 1
+                continue
+            if item["client"] in unsupported:
+                continue
+            if budget <= 0:
+                continue
+            budget -= 1
+            pool = pool or mooya.Pool(ctx)
+            try:
+                found = pool.get(item["client"]).temu_listed_pattern(int(item["mooya_id"]))
+            except mooya.MooyaError as exc:
+                if mooya.no_pattern(exc):
+                    _save_link(ctx, code, source="mooya", state="none", error=str(exc)[:300])
+                    out["none"] += 1
+                elif mooya.unsupported(exc):
+                    unsupported.add(item["client"])
+                    marks = loads(ctx.db.get_meta(PATTERN_UNSUPPORTED_META_KEY), None) or {}
+                    marks[item["client"]] = now_iso()
+                    with ctx.db.tx() as conn:
+                        ctx.db.set_meta(conn, PATTERN_UNSUPPORTED_META_KEY, dumps(marks))
+                    out["unsupported"] += 1
+                else:
+                    _save_link(ctx, code, source="mooya", state="error", error=str(exc)[:300])
+                    out["errors"] += 1
+                continue
+            if not found.get("url"):
+                _save_link(ctx, code, source="mooya", state="none", error="mooya 没给链接")
+                out["none"] += 1
+                continue
+            _save_link(
+                ctx,
+                code,
+                source="mooya",
+                state="ok",
+                path=found.get("filename") or None,
+                url=found["url"],
+                expires_at=found.get("expiresAt"),
+            )
+            out["mooya"] += 1
+    finally:
+        if pool is not None:
+            pool.close()
+    return {k: v for k, v in out.items() if v}
+
+
+def _mooya_pattern_link(ctx: Ctx, item: dict[str, Any]) -> dict[str, Any] | None:
+    """精作款原图案的链接：pattern_links 里还是 mooya 签的就用它；已经换成我们自己签的 JPG（2026-11-11 起）时问 mooya 要一份新的。"""
+    link = item.get("pattern") or {}
+    if link.get("state") == "ok" and link.get("source") == "mooya" and link.get("url"):
+        return {"url": link["url"], "filename": link.get("path")}
+    if link.get("source") != "jpg" or not item.get("mooya_id") or not item.get("client"):
+        return None
+    with mooya.Pool(ctx) as pool:
+        found = pool.get(item["client"]).temu_listed_pattern(int(item["mooya_id"]))
+    return {"url": found["url"], "filename": found.get("filename")} if found.get("url") else None
+
+
+def pattern_file(ctx: Ctx, item: dict[str, Any], *, original: bool = False) -> dict[str, Any] | None:
+    """这一款「下载图案」的原文件（规格图从它出；推送用的 JPG 见 pattern_jpg.file_for_row）：{data, filename, bytes, origin}；
+    超过 PATTERN_FILE_MAX 时 data 为 None。这条流水线上的款按 pattern_path 读存储（本机没有时从 OSS 拉回），精作款按 mooya
+    签的链接下载（original 时链接已换成 JPG 的也回去问 mooya 要原文件）。没有图案（对不上图案管线任务的老款、还没签到链接）
+    返回 None；读不到、下不来抛 _FAILURES 里的错，调用方下次再试。"""
+    from . import pattern_jpg  # JPG 依赖本模块，用时再导入
+
+    code = item["code"]
+    if item.get("asset_id"):
+        target = _pattern_targets(ctx, [item]).get(code)
+        if not target:
+            return None
+        data = pattern_jpg.read_stored(ctx, target)
+        size = len(data)
+        return {
+            "data": data if size <= PATTERN_FILE_MAX else None,
+            "filename": pattern_filename(code, target),
+            "bytes": size,
+            "origin": None,
+        }
+    link = _mooya_pattern_link(ctx, item) if original else None
+    if link is None:
+        current = item.get("pattern") or {}
+        if current.get("state") != "ok" or not current.get("url"):
+            return None
+        link = {"url": current["url"], "filename": current.get("path")}
+    data = pattern_jpg.download(link["url"], PATTERN_FILE_MAX)
+    filename = pattern_filename(code, link.get("filename"))
+    origin = pattern_jpg.origin_of(link["url"])
+    if data is None:
+        return {"data": None, "filename": filename, "bytes": PATTERN_FILE_MAX + 1, "origin": origin}
+    return {"data": data, "filename": filename, "bytes": len(data), "origin": origin}
+
+
+def table_link(
+    ctx: Ctx, item: dict[str, Any], *, share: bool = True
+) -> tuple[str, str] | None:
+    """这一款所在的那张表（「已上架的款」或精作款那一天的表）：(表名, 链接)。这一行已经写进飞书时给记录分享链接
+    （点开就是这一行），拿不到时给整张表「全部」视图的链接；那张表还没建时返回 None。share 为假时不问飞书要记录链接、
+    只给整张表的（一张卡里列几十款时用，每款问一次太慢）。"""
+    bid = place(ctx, item, freeze=False)
+    found = next(((info, meta) for b, info, meta in _places(ctx) if b == bid), None)
+    if found is None:
+        return None
+    info, meta = found
+    url = views.link(info.get("url"), table_id=meta["table_id"], view_id=(meta.get("views") or {}).get("all"))
+    record_id = item.get("record_id")
+    if share and record_id and info.get("app_token"):
+        try:
+            with feishu.Client(ctx) as api:
+                data = api.call(
+                    "POST",
+                    f"/bitable/v1/apps/{info['app_token']}/tables/{meta['table_id']}/records/batch_get",
+                    json={"record_ids": [record_id], "with_shared_url": True},
+                )
+        except _FAILURES:
+            data = {}
+        shared = next((r.get("shared_url") for r in data.get("records") or [] if r.get("record_id") == record_id), None)
+        url = shared or url
+    return (_label(bid), url) if url else None
+
+
 def program_cells(ctx: Ctx, item: dict[str, Any]) -> dict[str, Any]:
     """一条已上架的款在飞书里的程序列（不含主图附件：附件只在建行时传一次）。开着 Temu 接口时连 Temu 状态等三列。"""
     from . import title_sync  # 标题同步依赖本模块，用时再导入
@@ -689,11 +1142,19 @@ def program_cells(ctx: Ctx, item: dict[str, Any]) -> dict[str, Any]:
     }
     if pkg.get("url"):
         cells[F_PACKAGE] = {"link": pkg["url"], "text": f"{item['code']}_上架图包.zip"}
-    if _has_title_sync(ctx, item):
+    version = _table_version(ctx, item)
+    if version >= TITLE_SYNC_VERSION:
         if source_mooya(ctx):
             cells[F_TITLE_SYNC] = ((item.get("ledger") or {}).get("titleSync") or {}).get("text")
         else:
             cells[F_TITLE_SYNC] = title_sync.cell_text(ctx, item["asset_id"])
+    if version >= MONITOR_VERSION:
+        cells.update(monitor_cells(ctx, item))
+    link = item.get("pattern") or {}
+    if version >= PATTERN_VERSION and link.get("state") == "ok" and link.get("url"):
+        cells[F_PATTERN] = {"link": link["url"], "text": pattern_filename(item["code"], link.get("path"))}
+    if version >= SIZES_VERSION and _has_sizes(item):
+        cells[F_SIZES] = {"link": item["sizes"]["url"], "text": f"{item['code']}_规格图案.zip"}
     if _api_owned_row(ctx, item):
         cells[F_STATUS] = item.get("temu_status")
         cells[F_PRODUCT] = item.get("temu_product_id")
@@ -702,10 +1163,65 @@ def program_cells(ctx: Ctx, item: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in cells.items() if v not in (None, "")}
 
 
-def _has_title_sync(ctx: Ctx, item: dict[str, Any]) -> bool:
-    """这一条的表已经有「标题同步」这一列（新建的表建表时就有，旧表补过）。"""
+def _table_version(ctx: Ctx, item: dict[str, Any]) -> int:
+    """这一条的表的列版本（新建的表建表时就是最新，旧表在同步时补列、补完记版本）。"""
     bid = place(ctx, item, freeze=False)
-    return int((_meta(ctx, bid) or {}).get("fields_version") or 1) >= FIELDS_VERSION
+    return int((_meta(ctx, bid) or {}).get("fields_version") or 1)
+
+
+def _stamp_ms(ts: Any) -> int | None:
+    at = parse_iso(ts)
+    return int(at.timestamp() * 1000) if at else None
+
+
+def _category_text(path: Any) -> str | None:
+    """类目只写最后两级（毯子、盖毯>小盖毯、午休毯），全路径在 mooya 库里。"""
+    parts = [p.strip() for p in str(path or "").split(">") if p.strip()]
+    return ">".join(parts[-2:]) or None
+
+
+def _reasons_text(reasons: Any) -> str | None:
+    """售后原因前三：投递失败 2、描述不准确 1。"""
+    if not isinstance(reasons, dict) or not reasons:
+        return None
+    top = sorted(reasons.items(), key=lambda kv: (-int(kv[1] or 0), str(kv[0])))[:REASONS_SHOWN]
+    return "、".join(f"{name} {count}" for name, count in top)
+
+
+def monitor_cells(ctx: Ctx, item: dict[str, Any]) -> dict[str, Any]:
+    """上架后监控的格子（mooya 底账 monitor 块）：发布记录那几列总写；订单那几列只在这家店订单同步上了才写
+    （那时「累计销量」「近 7 天销量」「累计销售额」「数据更新日期」也改由程序写）。"""
+    monitor = monitor_of(item)
+    if not monitor:
+        return {}
+    failures = int(monitor.get("publishFailures") or 0)
+    cells: dict[str, Any] = {
+        F_PUBLISHED_AT: _stamp_ms(monitor.get("publishedAt")),
+        F_CATEGORY: _category_text(monitor.get("category")),
+        F_PUBLISH_FAIL: (
+            f"{failures} 次：{monitor.get('lastPublishError') or '没写原因'}"[:200] if failures else None
+        ),
+    }
+    if monitor.get("sellerUrl"):
+        cells[F_SELLER] = {"link": monitor["sellerUrl"], "text": f"卖家中心 {monitor.get('platformItemId') or ''}".strip()}
+    if monitor.get("platformItemId"):
+        cells[F_PRODUCT] = monitor["platformItemId"]
+    if monitor.get("ordersSynced"):
+        cells.update({
+            F_FIRST_ORDER: _stamp_ms(monitor.get("firstOrderAt")),
+            F_SALE_DAYS: monitor.get("firstSaleDays"),
+            F_LAST_ORDER: _stamp_ms(monitor.get("lastOrderAt")),
+            F_ORDERS: monitor.get("ordersTotal"),
+            F_SALES_30D: monitor.get("units30d"),
+            F_AFTER_SALES: monitor.get("afterSalesUnits"),
+            F_CANCELS: monitor.get("cancelUnits"),
+            F_AFTER_REASONS: _reasons_text(monitor.get("reasons")),
+            F_SALES: monitor.get("unitsTotal"),
+            F_SALES_7D: monitor.get("units7d"),
+            F_REVENUE: monitor.get("revenue"),
+            F_DATA_ON: _day_ms(ctx, monitor.get("at")),
+        })
+    return cells
 
 
 def _hash(cells: dict[str, Any]) -> str:
@@ -777,21 +1293,38 @@ def _ensure_table(
 def _ensure_fields(
     ctx: Ctx, api: feishu.Client, info: dict[str, Any], meta: dict[str, Any], bid: str | None = None
 ) -> dict[str, Any]:
-    """之前建的表（或从模板复制的）补上新版本加的列（「标题同步」），补过记 fields_version。"""
-    if int(meta.get("fields_version") or 1) >= FIELDS_VERSION:
+    """之前建的表（或从模板复制的）补上新版本加的列（「标题同步」、上架后监控那几列），从版本 3 之前升上来的
+    顺带把 RETOLD_V3 那几列的说明改成现在的（「Temu 商品 ID」、销量几列改由程序写的说法）；补过记 fields_version。"""
+    version = int(meta.get("fields_version") or 1)
+    if version >= FIELDS_VERSION:
         return meta
     path = f"/bitable/v1/apps/{info['app_token']}/tables/{meta['table_id']}/fields"
-    have = {f.get("field_name") for f in views.list_fields(api, info, meta["table_id"])}
+    fields = {f.get("field_name"): f for f in views.list_fields(api, info, meta["table_id"])}
     added = []
+    retold = []
     for spec in field_specs(ctx):
-        if spec["field_name"] not in have:
+        name = spec["field_name"]
+        field = fields.get(name)
+        if field is None:
             api.call("POST", path, json=spec)
-            added.append(spec["field_name"])
+            added.append(name)
+        elif version < MONITOR_VERSION and name in RETOLD_V3:
+            current = field.get("description")
+            if (current.get("text") if isinstance(current, dict) else current) == spec["description"]["text"]:
+                continue
+            body: dict[str, Any] = {"field_name": name, "type": field["type"], "description": spec["description"]}
+            if field.get("property"):
+                body["property"] = copy.deepcopy(field["property"])
+            api.call("PUT", f"{path}/{field['field_id']}", json=body)
+            retold.append(name)
     meta["fields_version"] = FIELDS_VERSION
     _save_meta(ctx, meta, bid)
-    if added:
+    if added or retold:
         with ctx.db.tx() as conn:
-            log_event(conn, "table", "listed_table_fields_added", {"table_id": meta["table_id"], "added": added})
+            log_event(
+                conn, "table", "listed_table_fields_added",
+                {"table_id": meta["table_id"], "added": added, "retold": retold},
+            )
     return meta
 
 
@@ -803,6 +1336,7 @@ def _copy_table(ctx: Ctx, api: feishu.Client, info: dict[str, Any], bid: str) ->
         raise KeyError(f"周表格 {bid} 里还没认到「{books.LISTED_TEMPLATE}」")
     table_id, name = books._copy_table(api, info["app_token"], tpl["table_id"], TABLE_NAME)
     books.register(ctx, table_id, info["app_token"], "listed")
+    books.grant_editor_edit(ctx, api, info["app_token"], name)
     # 复制件的视图 id 和模板里的一样（全部 / 看图；每家店的视图后面补）
     meta = {
         "table_id": table_id,
@@ -827,12 +1361,13 @@ def _ensure_views(
     meta: dict[str, Any],
     bid: str | None = None,
 ) -> dict[str, Any]:
-    """每家店一个表格视图（按店铺筛）、画册「看图」（封面主图）；新加的店补一个视图。"""
+    """每家店一个表格视图（按店铺筛）、画册「看图」（封面主图）；新加的店补一个视图。表格视图把货号、主图、下载图案摆在
+    最前（_arrange）。"""
     table_id = meta["table_id"]
     want = _columns_for(ctx, bid)
     have = meta.get("views") or {}
     if have.get("all") and all(c in (have.get("stores") or {}) for c in want) and have.get("gallery"):
-        return meta
+        return _arrange(ctx, api, info, meta, bid)
     fields = views.list_fields(api, info, table_id)
     existing = views.list_views(api, info, table_id)
     # 记下的视图 id 以表里现在有的为准（整本复制过来的表，模板里记的 id 可能对不上）
@@ -857,6 +1392,28 @@ def _ensure_views(
         views.set_cover(api, info, table_id, gallery, cover)
     meta["views"] = {"all": first, "stores": by_store, "gallery": gallery}
     _save_meta(ctx, meta, bid)
+    return _arrange(ctx, api, info, meta, bid)
+
+
+def _arrange(
+    ctx: Ctx, api: feishu.Client, info: dict[str, Any], meta: dict[str, Any], bid: str | None = None
+) -> dict[str, Any]:
+    """表格视图（全部、每家店）把货号、主图、下载图案、规格图案摆在最前，其余照原来的先后（人加的列跟着它左边那一列）；
+    表要先有这几列（列版本 ≥ SIZES_VERSION）。摆一次，记 meta 的 layout。"""
+    ids = meta.get("views") or {}
+    if (
+        int(meta.get("layout") or 0) >= LAYOUT_VERSION
+        or int(meta.get("fields_version") or 1) < SIZES_VERSION
+        or not ids.get("all")
+    ):
+        return meta
+    grids = (ids["all"], *(ids.get("stores") or {}).values())
+    known = frozenset(spec["field_name"] for spec in field_specs(ctx))
+    views.apply_layout(api, info, meta["table_id"], views.Layout(front=FRONT, known=known), grids=grids)
+    meta["layout"] = LAYOUT_VERSION
+    _save_meta(ctx, meta, bid)
+    with ctx.db.tx() as conn:
+        log_event(conn, "table", "listed_table_arranged", {"table_id": meta["table_id"], "views": len(grids)})
     return meta
 
 
@@ -910,8 +1467,15 @@ def _pending(ctx: Ctx) -> list[dict[str, Any]]:
             continue
         if hold_crafted and crafted.is_crafted(ctx, item) and crafted.place(ctx, item, freeze=False):
             continue
+        # 老表（列版本低于现在）缺的列里这一行有内容（监控数据、签好的图案链接、做好的规格图案）也要写：老表的程序格子
+        # 不含这些列、哈希不变，不这样永远补不上新列
+        behind = (monitor_of(item) or _has_pattern(item) or _has_sizes(item)) and _behind(ctx, item)
         if mooya_mode:
-            if not item["record_id"] or item["written_hash"] != _hash(program_cells(ctx, item)):
+            if (
+                not item["record_id"]
+                or item["written_hash"] != _hash(program_cells(ctx, item))
+                or behind
+            ):
                 out.append(item)
             continue
         pkg = item["snapshot"].get("package") or {}
@@ -919,6 +1483,7 @@ def _pending(ctx: Ctx) -> list[dict[str, Any]]:
         if (
             not item["record_id"]
             or item["written_hash"] != _hash(program_cells(ctx, item))
+            or behind
             or not pkg.get("url")
             or (expires and expires < refresh)
         ):
@@ -926,12 +1491,37 @@ def _pending(ctx: Ctx) -> list[dict[str, Any]]:
     return out
 
 
+def _has_pattern(item: dict[str, Any]) -> bool:
+    link = item.get("pattern") or {}
+    return link.get("state") == "ok" and bool(link.get("url"))
+
+
+def _has_sizes(item: dict[str, Any]) -> bool:
+    pack = item.get("sizes") or {}
+    return pack.get("state") == "ok" and bool(pack.get("url"))
+
+
+def _behind(ctx: Ctx, item: dict[str, Any]) -> bool:
+    """这一行所在的老表缺的列里，这一行有要写的内容（只缺「规格图案」的老表，没做规格图的行不用整行重写）。"""
+    version = _table_version(ctx, item)
+    return version < FIELDS_VERSION and (
+        (version < MONITOR_VERSION and bool(monitor_of(item)))
+        or (version < PATTERN_VERSION and _has_pattern(item))
+        or (version < SIZES_VERSION and _has_sizes(item))
+    )
+
+
 def has_work(ctx: Ctx) -> bool:
-    from . import crafted  # 精作款依赖本模块，用时再导入
+    from . import crafted, size_packs  # 精作款、规格图案依赖本模块，用时再导入
 
     if not enabled(ctx) or not feishu_table.base(ctx):
         return False
-    return bool(_pending(ctx)) or crafted.has_work(ctx)
+    return (
+        bool(_pending(ctx))
+        or crafted.has_work(ctx)
+        or bool(_patterns_due(ctx))
+        or size_packs.links_due(ctx)
+    )
 
 
 def sync_table(
@@ -945,25 +1535,38 @@ def sync_table(
     """表格同步时把已上架的款写进飞书（调用方持有选款表的同步租约）：建表、补视图和店铺选项、建行（带主图）、改程序列。
     info 是旧表格的；归到周表格的写进那本周表格的「已上架的款」（那本还没有就先建），精作款写进那一天的表（那天还没有就先建）。
     batch 是这一次最多写几行（缺省 temu.listed.sync_batch）。"""
-    from . import books, crafted  # 每周选款表、精作款依赖表格模块，放到用时再导入
+    from . import books, crafted, size_packs  # 每周选款表、精作款、规格图案依赖表格模块，放到用时再导入
 
     if not enabled(ctx) or not info:
         return {}
     prepared = crafted.prepare(ctx, api, errors)
+    # 「下载图案」「规格图案」的链接先补 / 续签好，下面按程序列的哈希一起写
+    patterns = refresh_patterns(ctx)
+    size_links = size_packs.refresh_links(ctx)
     pending = _pending(ctx)
     if not pending:
-        return {"crafted": prepared} if prepared else {}
+        done = {"crafted": prepared} if prepared else {}
+        if size_links:
+            done["size_links"] = size_links
+        return {**done, "patterns": patterns} if patterns else done
     if source_mooya(ctx):
-        # 第一次补 1店 / 2店上千款：每次同步只写一批（先补已有行的改动，再按上架时间建新行），剩下的下次接着写
+        # 第一次补 1店 / 2店上千款：每次同步只建一批新行（按上架时间），剩下的下次接着建；已有行的改动成批写
+        # （batch_update 一页 _PAGE 行），一次最多 temu.listed.update_batch 行
         size = int(batch if batch is not None else ctx.setting("temu.listed.sync_batch", 80) or 0)
-        if size > 0 and len(pending) > size:
-            pending = sorted(pending, key=lambda i: (not i["record_id"], i["listed_at"] or ""))[:size]
+        cap = int(ctx.setting("temu.listed.update_batch", 1000) or 0)
+        updates = [i for i in pending if i["record_id"]]
+        creates = sorted((i for i in pending if not i["record_id"]), key=lambda i: i["listed_at"] or "")
+        pending = (updates[:cap] if cap > 0 else updates) + (creates[:size] if size > 0 else creates)
     groups: dict[str | None, list[dict[str, Any]]] = {}
     for item in pending:
         groups.setdefault(place(ctx, item), []).append(item)
     out: dict[str, Any] = {"created": 0, "updated": 0}
     if prepared:
         out["crafted"] = prepared
+    if patterns:
+        out["patterns"] = patterns
+    if size_links:
+        out["size_links"] = size_links
     for bid in sorted(groups, key=lambda b: b or ""):
         where = info
         if crafted.is_key(bid):
@@ -1013,45 +1616,94 @@ def _sync_place(
         return {"error": reason}
     path = f"/bitable/v1/apps/{info['app_token']}/tables/{meta['table_id']}/records"
     table = _table(ctx)
+    mooya_mode = source_mooya(ctx)
+    updates: list[tuple[dict[str, Any], dict[str, Any]]] = []
     for item in pending:
         lease.take(ctx, feishu_table.LEASE_KEY, feishu_table.LEASE_SECONDS)
         try:
-            _package(ctx, item)
-            item = next(r for r in rows(ctx) if r["code"] == item["code"])
+            if not mooya_mode:
+                # 本机底账：上架图包没有或快到期时先打 / 续签（记进快照），再按库里的那一行算程序列
+                _package(ctx, item)
+                item = rows(ctx, code=item["code"])[0]
             cells = program_cells(ctx, item)
             if item["record_id"]:
-                api.call(
-                    "PUT", f"{path}/{item['record_id']}", params={"user_id_type": "open_id"}, json={"fields": cells}
-                )
-                record_id = item["record_id"]
-                out["updated"] += 1
-            else:
-                fields = {**cells, **_human_cells(item, _human_columns_row(ctx, item))}
-                data = _main_image(ctx, item)
-                if data:
-                    fields[F_THUMB] = [
-                        {"file_token": feishu_table.upload_image(api, info["app_token"], f"{item['code']}.jpg", data)}
-                    ]
-                record_id = api.call("POST", path, params={"user_id_type": "open_id"}, json={"fields": fields})[
-                    "record"
-                ]["record_id"]
-                out["created"] += 1
+                # 已有的行攒起来成批改
+                updates.append((item, cells))
+                continue
+            fields = {**cells, **_human_cells(item, _human_columns_row(ctx, item))}
+            data = _main_image(ctx, item)
+            if data:
+                fields[F_THUMB] = [
+                    {"file_token": feishu_table.upload_image(api, info["app_token"], f"{item['code']}.jpg", data)}
+                ]
+            record_id = api.call("POST", path, params={"user_id_type": "open_id"}, json={"fields": fields})[
+                "record"
+            ]["record_id"]
+            out["created"] += 1
         except _FAILURES as exc:
-            reason = f"{type(exc).__name__}: {exc}"[:300]
-            errors.append({"code": item["code"], "error": reason})
-            with ctx.db.tx() as conn:
-                conn.execute(
-                    f"UPDATE {table} SET attempts = attempts + 1, last_error = ?, updated_at = ? WHERE code = ?",
-                    (reason, now_iso(), item["code"]),
-                )
+            _note_row_failure(ctx, table, item, exc, errors)
             continue
-        with ctx.db.tx() as conn:
-            conn.execute(
-                f"UPDATE {table} SET record_id = ?, written_hash = ?, attempts = 0, last_error = NULL,"
-                " updated_at = ? WHERE code = ?",
-                (record_id, _hash(cells), now_iso(), item["code"]),
-            )
+        _row_written(ctx, table, item["code"], record_id, cells)
+    out["updated"] += _write_updates(ctx, api, path, table, updates, errors)
     return out
+
+
+def _note_row_failure(
+    ctx: Ctx, table: str, item: dict[str, Any], exc: BaseException, errors: list[dict[str, str]]
+) -> None:
+    reason = f"{type(exc).__name__}: {exc}"[:300]
+    errors.append({"code": item["code"], "error": reason})
+    with ctx.db.tx() as conn:
+        conn.execute(
+            f"UPDATE {table} SET attempts = attempts + 1, last_error = ?, updated_at = ? WHERE code = ?",
+            (reason, now_iso(), item["code"]),
+        )
+
+
+def _row_written(ctx: Ctx, table: str, code: str, record_id: str, cells: dict[str, Any]) -> None:
+    with ctx.db.tx() as conn:
+        conn.execute(
+            f"UPDATE {table} SET record_id = ?, written_hash = ?, attempts = 0, last_error = NULL,"
+            " updated_at = ? WHERE code = ?",
+            (record_id, _hash(cells), now_iso(), code),
+        )
+
+
+def _write_updates(
+    ctx: Ctx,
+    api: feishu.Client,
+    path: str,
+    table: str,
+    updates: list[tuple[dict[str, Any], dict[str, Any]]],
+    errors: list[dict[str, str]],
+) -> int:
+    """已有行的程序列成批改（batch_update 一页 _PAGE 行；单条写一行要 3–4 秒，补一列上千行只能成批）。整页报错（多半是
+    哪一行被人删了）再逐行写，写不进的那一行记失败次数。返回改了几行。"""
+    params = {"user_id_type": "open_id"}
+    done = 0
+    for start in range(0, len(updates), _PAGE):
+        page = updates[start : start + _PAGE]
+        lease.take(ctx, feishu_table.LEASE_KEY, feishu_table.LEASE_SECONDS)
+        try:
+            api.call(
+                "POST",
+                f"{path}/batch_update",
+                params=params,
+                json={"records": [{"record_id": item["record_id"], "fields": cells} for item, cells in page]},
+            )
+            written = page
+        except _FAILURES:
+            written = []
+            for item, cells in page:
+                try:
+                    api.call("PUT", f"{path}/{item['record_id']}", params=params, json={"fields": cells})
+                    written.append((item, cells))
+                except _FAILURES as exc:
+                    _note_row_failure(ctx, table, item, exc, errors)
+        for item, cells in written:
+            _row_written(ctx, table, item["code"], item["record_id"], cells)
+        done += len(written)
+    return done
 
 
 def _main_image(ctx: Ctx, item: dict[str, Any]) -> bytes | None:
@@ -1059,6 +1711,21 @@ def _main_image(ctx: Ctx, item: dict[str, Any]) -> bytes | None:
     if not source_mooya(ctx):
         first = (item["snapshot"].get("images") or [{}])[0]
         return feishu_table.thumb_bytes(ctx, None, first["path"]) if first.get("path") else None
+    data = _ledger_main_image(ctx, item)
+    return images.thumbnail_jpeg(data) if data is not None else None
+
+
+def main_image(ctx: Ctx, item: dict[str, Any]) -> bytes | None:
+    """商品主图原图（定制订单的效果图拿它当底图）：本机底账读本机的上架图，mooya 底账同 _main_image；图没了返回 None。"""
+    if not source_mooya(ctx):
+        from . import pattern_jpg  # JPG 依赖本模块，用时再导入
+
+        first = (item["snapshot"].get("images") or [{}])[0]
+        return pattern_jpg.read_stored(ctx, first["path"]) if first.get("path") else None
+    return _ledger_main_image(ctx, item)
+
+
+def _ledger_main_image(ctx: Ctx, item: dict[str, Any]) -> bytes | None:
     found = (item.get("ledger") or {}).get("mainImage") or {}
     # 图没了（妙手会清图片空间，人工款的链接大多 404；mooya 也可能找不到）就不带主图建行，网络错照常重试
     if found.get("url"):
@@ -1078,7 +1745,7 @@ def _main_image(ctx: Ctx, item: dict[str, Any]) -> bytes | None:
             raise
     else:
         return None
-    return images.thumbnail_jpeg(data)
+    return data
 
 
 def sync_now(ctx: Ctx, *, batch: int | None = None) -> dict[str, Any]:
@@ -1103,6 +1770,26 @@ def sync_now(ctx: Ctx, *, batch: int | None = None) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------- 回读人填的列
+
+
+def _number_of(cell: Any) -> float | None:
+    if isinstance(cell, bool):
+        return None
+    if isinstance(cell, (int, float)):
+        return float(cell)
+    text = listing._text(cell)
+    try:
+        return float(text) if text is not None else None
+    except ValueError:
+        return None
+
+
+def _same_cell(cell: Any, want: Any) -> bool:
+    """飞书里的格子和程序要写的一样不一样：数字 / 日期按数值比（飞书把 1018.0 回成 1018），其余按文字比。"""
+    if isinstance(want, (int, float)) and not isinstance(want, bool):
+        number = _number_of(cell)
+        return number is not None and abs(number - float(want)) < 1e-6
+    return listing._text(cell) == listing._text(want)
 
 
 def _value(kind: str, cell: Any, ctx: Ctx) -> Any:
@@ -1180,6 +1867,8 @@ def _read_place(
     # 读 mooya 底账时人填的值不直接写本机，先攒着、按货号写回 mooya（回来的那一行再镜像）
     human_pushes: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
     row_columns: dict[str, dict[str, tuple[str, str]]] = {}
+    # 这一行原来人填、现在程序写的列（program_owned）：程序自己写进去的值不算人改
+    owned_rows: dict[str, set[str]] = {}
     with ctx.db.tx() as conn:
         for item in items:
             record_id = item["record_id"]
@@ -1206,7 +1895,12 @@ def _read_place(
             cells = records[record_id]["fields"]
             columns = _human_columns_row(ctx, item)
             row_columns[record_id] = columns
-            checked = (*CHECKED_PROGRAM, *(API_COLUMNS if _api_owned_row(ctx, item) else ()))
+            owned_rows[record_id] = set(program_owned(ctx, item))
+            checked = (
+                *CHECKED_PROGRAM,
+                *program_owned(ctx, item),
+                *(MONITOR_COLUMNS if _table_version(ctx, item) >= MONITOR_VERSION else ()),
+            )
             values = {column: _value(kind, cells.get(name), ctx) for name, (column, kind) in columns.items()}
             diff = {c: v for c, v in values.items() if v != item.get(c)}
             if diff:
@@ -1224,10 +1918,7 @@ def _read_place(
                 metrics.append({**item, **values})
             want = program_cells(ctx, item)
             wants[record_id] = want
-            if any(
-                listing._text(cells.get(name)) != listing._text(want.get(name))
-                for name in checked
-            ):
+            if any(not _same_cell(cells.get(name), want.get(name)) for name in checked):
                 conn.execute(
                     f"UPDATE {table} SET written_hash = NULL, updated_at = ? WHERE code = ?",
                     (now, item["code"]),
@@ -1245,7 +1936,7 @@ def _read_place(
 
     def program(record_id: str, name: str) -> Any:
         want = wants.get(record_id) or {}
-        if name in program_names:
+        if name in program_names or name in owned_rows.get(record_id, ()):
             return want.get(name)
         return cellmod.MISSING
 
@@ -1255,7 +1946,7 @@ def _read_place(
         table_id=meta["table_id"],
         records=records,
         refs=refs,
-        ignore=(F_THUMB, F_PACKAGE, F_TITLE_SYNC),
+        ignore=(F_THUMB, F_PACKAGE, F_PATTERN, F_SIZES, F_TITLE_SYNC),
         program=program,
         revert=set(program_names) - {F_TITLE},
         full=True,
@@ -1358,8 +2049,11 @@ def _title_to_mooya(ctx: Ctx, item: dict[str, Any], title: str, *, by: str) -> d
 
 
 def want_names() -> tuple[str, ...]:
-    """程序会写的列名（主图、上架图包这种附件 / 链接列除外）。"""
-    return (F_CODE, F_STORE, F_TITLE, F_DATE, F_ASSET, F_TASK, F_MAIN, F_ORDER, F_PRICES, F_DETAIL, F_STATUS, F_PRODUCT, F_URL)
+    """程序会写的列名（主图、上架图包、下载图案这种附件 / 链接列除外）。"""
+    return (
+        F_CODE, F_STORE, F_TITLE, F_DATE, F_ASSET, F_TASK, F_MAIN, F_ORDER, F_PRICES, F_DETAIL, F_STATUS, F_PRODUCT, F_URL,
+        *MONITOR_COLUMNS,
+    )
 
 
 def _retitle(ctx: Ctx, asset_id: str) -> None:
@@ -1454,6 +2148,12 @@ def status(ctx: Ctx) -> dict[str, Any]:
         key = f"{item['client']}/{item['store_key']}" if item.get("client") else item["store_key"]
         by_store[key] = by_store.get(key, 0) + 1
     extra = {"crafted": crafted.status(ctx)} if crafted.enabled(ctx) else {}
+    # 「下载图案」：每种来源 / 状态各几行（ok 有链接、none mooya 说没有图案、waiting 本机图案还没传上 OSS、error 问出错了）
+    patterns: dict[str, int] = {}
+    for item in items:
+        link = item.get("pattern")
+        key = f"{link['source']}/{link['state']}" if link else "missing"
+        patterns[key] = patterns.get(key, 0) + 1
     return {
         **extra,
         "enabled": enabled(ctx),
@@ -1461,6 +2161,8 @@ def status(ctx: Ctx) -> dict[str, Any]:
         "url": table_url(ctx),
         "rows": len(items),
         "by_store": by_store,
+        "patterns": patterns,
+        "patterns_due": len(_patterns_due(ctx, items)) if enabled(ctx) else 0,
         "pending": len(_pending(ctx)) if enabled(ctx) else 0,
         "read_at": ctx.db.get_meta(READ_META_KEY),
         "pulled_at": ctx.db.get_meta(PULLED_META_KEY) if source_mooya(ctx) else None,

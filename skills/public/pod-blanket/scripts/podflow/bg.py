@@ -34,8 +34,15 @@ KIND_LABELS = {
     "describe": "画面描述",
     "scenes": "出套图",
     "derive": "二次大变化策划",
+    "dna": "补 Pattern DNA",
     "temu": "Temu 上架",
     "ticks": "候选表店铺勾（撤销窗口）",
+    "dashboard": "每日看板",
+    "sizes": "规格图案",
+    "sizes-chat": "规格图案（对话框要的）",
+    "custom": "定制订单出图",
+    "patterns-jpg": "图案转 JPG",
+    "pull": "拉底账",
 }
 _STARTING_GRACE_SECONDS = 60
 
@@ -187,7 +194,15 @@ def _plan_summary(plan: dict[str, Any]) -> dict[str, Any]:
         "auto_error": plan.get("auto_confirm_error"),
         # 这一轮按字段策划（没有可变单元清单 / plan.unit 是 fields）的原因；按单元策划时为空
         "unit_reason": plan.get("unit_reason"),
+        # 画面丰富度（plan.richness）：主体少 / 画面丰富时记档位，适中为空
+        "richness": _richness_level(plan.get("richness")),
     }
+
+
+def _richness_level(richness: Any) -> str | None:
+    """批次记的画面丰富度（以原图为底的是 {level, …}，二次大变化是档位字符串）；适中、没记时为 None。"""
+    level = richness.get("level") if isinstance(richness, dict) else richness
+    return level if level in ("sparse", "rich") else None
 
 
 def summarize(kind: str, output: dict[str, Any]) -> dict[str, Any]:
@@ -208,6 +223,18 @@ def summarize(kind: str, output: dict[str, Any]) -> dict[str, Any]:
                 {k: s.get(k) for k in ("source", "reason")}
                 for s in output.get("skipped") or []
             ],
+        }
+    if kind == "dna":
+        # dna_backfill.run_due 给 {planned, failed, skipped}
+        return {
+            "plans": [_plan_summary(p) for p in output.get("planned") or []],
+            **{
+                key: [
+                    {k: s.get(k) for k in ("source", "reason")}
+                    for s in output.get(key) or []
+                ]
+                for key in ("failed", "skipped")
+            },
         }
     if kind in ("worker", "fix"):
         continued = output.get("continued") or {}
@@ -249,6 +276,11 @@ def summarize(kind: str, output: dict[str, Any]) -> dict[str, Any]:
             **(
                 {"description_error": str(output["description_error"])[:300]}
                 if output.get("description_error")
+                else {}
+            ),
+            **(
+                {"pattern_error": str(output["pattern_error"])[:300]}
+                if output.get("pattern_error")
                 else {}
             ),
             **({"units": output["units"][:12]} if output.get("units") else {}),

@@ -107,7 +107,9 @@ def test_qc_switched_off_sends_images_to_selection_unchecked(
     assert qc["reason"].startswith("质检已暂停") and qc["file_checks"]["exists"]
     item = review.list_reviews(ctx, types=["asset_selection"])[0]
     assert item["payload"]["qc_unchecked"].startswith("质检已暂停")
-    check = {c["check"]: c for c in doctor.run(ctx)["checks"]}["质检开着（qc.enabled）"]
+    check = {c["check"]: c for c in doctor.run(ctx)["checks"]}[
+        "质检（qc.enabled / sample / observe_only）"
+    ]
     assert check["ok"] is False and check["level"] == "warn"
 
 

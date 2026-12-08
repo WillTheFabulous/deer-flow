@@ -48,7 +48,10 @@ def _ensure_interpreter() -> None:
 _ensure_interpreter()
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from podflow import oom  # noqa: E402
 from podflow.cli import main  # noqa: E402
 
 if __name__ == "__main__":
+    # 和网关在同一个容器内存上限里：内存满时内核先杀 podctl，网关留到最后（podflow/oom.py）
+    oom.apply(sys.argv[1:])
     sys.exit(main())

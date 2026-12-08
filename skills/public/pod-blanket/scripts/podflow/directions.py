@@ -25,7 +25,7 @@ from .stages.common import (
     subject_label,
     variant_modes,
 )
-from .stages.job import backlog_count
+from .stages.job import backlog_count, review_backlog_limit
 from .stages.plan import (
     STATE_LABELS,
     direction_records,
@@ -94,6 +94,8 @@ def _candidates(conn, batch_id: str) -> list[dict[str, Any]]:
                 "keep": plan.get("keep") or "",
                 "axis": row["axis"],
                 "selection": (plan.get("selection") or {}).get("status") or "pending",
+                # 2026-11-06 起：构思一句话、覆盖改动统计（{units, changed, need, unchanged}）
+                **{k: plan[k] for k in ("concept", "coverage") if plan.get(k)},
             }
         )
     return out
@@ -340,9 +342,9 @@ def auto_confirm(ctx: Ctx, plan: dict[str, Any]) -> dict[str, Any]:
         result = confirm(ctx, plan["batch_id"], by=AUTO_BY, pick=["all"], start=True)
     except (StageError, ConfigError) as exc:
         return {"auto_confirm_error": str(exc)[:300]}
-    limit = int(ctx.setting("batch.review_backlog_limit", 50))
+    limit = review_backlog_limit(ctx)
     backlog = backlog_count(ctx)
-    if backlog >= limit:
+    if limit is not None and backlog >= limit:
         # 待审积压到上限时新任务出图前会停下，选款降下来后巡检自动接上：卡片上要说清楚
         result["backlog"] = {"count": backlog, "limit": limit}
     return {"auto_confirm": result}
@@ -584,6 +586,8 @@ def overview(ctx: Ctx, family_id: str) -> dict[str, Any]:
                 "hint": plan.get("hint"),
                 # 二次大变化批次：底图来自哪个原批次
                 "derived_from": plan.get("derived_from"),
+                # Pattern DNA 补批：补的是哪个原批次的 DNA
+                "dna_backfill_of": plan.get("dna_backfill_of"),
                 "picked": sum(1 for r in items if r["job_status"] is not None),
                 "directions": [
                     {

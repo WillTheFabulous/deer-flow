@@ -16,8 +16,16 @@
   （缺省 5 分钟，犹豫期；记在 store_tick_pending）回读仍勾着，就定为选中（确认人是勾的人）、记店铺、领货号、交 mooya 出套图、
   由程序确认上架；勾的只有没开全自动的店时等「选款完成」。已经选中的款勾店铺同上（当场处理，没出过套图的也交出去）。
   犹豫期里点了「选款完成」的，按点的那一刻勾没勾定下来，撤销窗口里的记录跟着删掉（forget_pending）。
+  定下来的选中时刻（store_listings.chosen_at）记人勾的那一刻（2026-11-10 起，事件到的时候；巡检补的按记录最后修改时间）。
   处理完以后人取消店铺勾（最后修改人是人）：这家店还没开始建箱就去掉（货号不回收），已经建箱 / 上了的把勾写回去。
+  同一次里取消一家、勾了另一家（换店）：先认新勾，去掉旧店后不改成没选中，接着记新店。
+- 程序自己写的格子（2026-11-10）：应用机器人的 open_id 也是 ou_ 开头，回读时最后修改人是它的按程序算（by 为空），
+  事件操作人是它的整批不处理（candidates.control_event）。原图行和套图行上程序照店铺记录写的勾不算人新勾的（_mirrored）；
+  程序写的行上勾没了、这家店还在的，删掉写过的记录，下次同步把勾写回去。
 - 巡检（每 POLL_MINUTES 分钟）整张读开着的候选表：补漏掉的勾、处理到点的撤销窗口、认出取消的勾，人改的格子记日志（cells.py）。
+- 「2D 标签」（label2d.py，2026-11-10）：定为选中、给已选中的款新勾店铺时，_apply 在交套图之前回读原图行那一格记下
+  （_label_choices → label2d.remember）；套图行上的勾不算。它不算店铺勾：只勾它不选中，但按钮行上勾它算点了按钮，
+  cleared 也一起清掉。
 """
 
 from __future__ import annotations
@@ -27,7 +35,7 @@ from typing import Any
 
 import httpx
 
-from . import bg, feishu, feishu_table, lease, store, stores, table_registry, trace
+from . import bg, feishu, feishu_table, label2d, lease, store, stores, table_registry, trace
 from .context import Ctx
 from .db import log_event
 from .stages.common import StageError
@@ -36,10 +44,19 @@ from .util import dumps, iso, loads, now_iso, parse_iso, utcnow
 META_KEY = "candidates.stores"
 CODE_FIELD = "货号"
 STORE_HELP = (
-    "要上这家店就在这一列打勾（可以勾几家）。还没选的款：勾了 5 分钟后自动定为选中，按勾的店铺领货号、出套图、上架，"
-    "5 分钟内取消勾算撤销（没开全自动的店要等点「选款完成」）。已经选中的款（这一行或表顶它的「套图」行）：勾了当场领货号、"
-    "上这家店，还没开始建箱时取消勾就去掉这家店。10-26 前的老格式套图不能自动上架，勾了会被取消。"
+    "要上这家店就在这一列打勾（可以勾几家）。勾上马上出现在画册「已选中」和「N店已选」里。还没选的款：勾了 5 分钟后"
+    "自动定为选中，按勾的店铺领货号、出套图、上架（这 5 分钟里「待选」里也还在），5 分钟内取消勾算撤销"
+    "（没开全自动的店要等点「选款完成」）。已经选中的款（这一行或表顶它的「套图」行）：勾了当场领货号、"
+    "上这家店；取消勾（在「N店已选」画册里最顺手）就去掉这家店，已经建进妙手 / 上架了的去不掉、勾会写回去；"
+    "全部店都去掉的款改成没选中（没出完的套图停掉，「选中的款」删掉这一行），之后再勾不算。"
+    "10-26 前的老格式套图不能自动上架，勾了会被取消。"
 )
+# 已经建箱 / 上了的店取消不了：勾写回去，备注里写一句（label 是店铺的 label）
+RETICK_NOTE = "{label}已经建进妙手 / 上架了，去不掉，勾写回去了"
+# 店铺全去掉的款改成没选中（review.withdraw 的 note，也写进备注）
+WITHDRAW_NOTE = "候选表里去掉了全部店铺，改成没选中"
+# `review restore` 恢复被程序误改的选中时，候选表备注里换上的话（{day} 是恢复那天的本地 MM-DD）
+RESTORE_NOTE = "程序误改成没选中，{day} 已恢复"
 # 已经选中的款勾店铺：巡检多久回读一次兜底（事件漏掉的勾）
 POLL_MINUTES = 30
 TICKS_META = "candidates.store_ticks"
@@ -106,6 +123,17 @@ def present(ctx: Ctx, table_id: str) -> list[str]:
     return [c for c in column_map(ctx) if c in have]
 
 
+def present_by_table(ctx: Ctx) -> dict[str, list[str]]:
+    """各张表已经有的店铺列：{table_id: [列名…]}（同 present，一次读完给逐表判断用）；关着时为空。"""
+    columns = list(column_map(ctx))
+    if not columns:
+        return {}
+    return {
+        table_id: [c for c in columns if c in set(have or [])]
+        for table_id, have in (_meta(ctx).get("done") or {}).items()
+    }
+
+
 def has_code_column(ctx: Ctx, table_id: str) -> bool:
     return enabled(ctx) and CODE_FIELD in set((_meta(ctx).get("done") or {}).get(table_id) or [])
 
@@ -163,29 +191,39 @@ def sync_columns(
 # ---------------------------------------------------------------- 视图与按钮行
 
 
-def layout(ctx: Ctx, table_id: str, base: Any, *, check_field: str) -> Any:
+def layout(
+    ctx: Ctx, table_id: str, base: Any, *, check_field: str, beside: tuple[str, ...] = ()
+) -> Any:
     """这张表默认视图的列先后：有店铺列时店铺列和「货号」排在缩略图后面，「选中」藏起来；三个画册的卡片放店铺列
-    （画册「全部画册」「已选中」再放「货号」）。"""
+    （画册「全部画册」「已选中」再放「货号」）；每家店一个画册「N店已选」（stores，卡片是这家店的勾和 beside）；公式列
+    「算已选」也看店铺列的勾（picks）。beside 是紧跟店铺列的列（「2D 标签」：和店铺一起勾），每个画册的卡片上都放，
+    不进 picks。"""
     from . import views  # 同上
 
     cols = present(ctx, table_id)
     if not cols:
         return base
     code = (CODE_FIELD,) if has_code_column(ctx, table_id) else ()
-    front = tuple(n for n in base.front if n != check_field)
+    front = tuple(n for n in base.front if n != check_field and n not in beside)
 
     def cards(names: tuple[str, ...] | None) -> tuple[str, ...]:
-        return tuple(n for n in names or base.gallery or () if n != check_field)
+        return tuple(
+            n for n in names or base.gallery or () if n != check_field and n not in beside
+        )
 
     gallery, picked, whole = cards(base.gallery), cards(base.picked), cards(base.whole)
     return views.Layout(
-        front=(*front[:2], *cols, *code, *front[2:]),
+        front=(*front[:2], *cols, *beside, *code, *front[2:]),
         known=frozenset({*base.known, *cols, CODE_FIELD}),
         hidden=(*base.hidden, check_field),
-        gallery=(*gallery[:1], *cols, *gallery[1:]),
+        gallery=(*gallery[:1], *cols, *beside, *gallery[1:]),
         cover=base.cover,
-        picked=(*picked[:1], *cols, *code, *picked[1:]),
-        whole=(*whole[:1], *cols, *code, *whole[1:]),
+        picked=(*picked[:1], *cols, *beside, *code, *picked[1:]),
+        whole=(*whole[:1], *cols, *beside, *code, *whole[1:]),
+        stores=tuple(cols),
+        beside=tuple(beside),
+        pick_field=base.pick_field,
+        picks=(*base.picks, *cols),
     )
 
 
@@ -209,15 +247,20 @@ def control_text(ctx: Ctx, text: str) -> str:
 
 
 def checked(ctx: Ctx, table_id: str, values: dict[str, Any], check_field: str) -> bool:
-    """一行的「选中」或任意一个店铺列勾着。"""
+    """按钮行 / 交付包行勾没勾：「选中」、任意一个店铺列或「2D 标签」勾着（「任意一个勾选框」都算点了按钮）。
+    原图行算不算选中看 picks（不含「2D 标签」）。"""
     from .downloads import _ticked
 
-    return any(_ticked(values.get(name)) for name in (check_field, *present(ctx, table_id)))
+    names = (check_field, *present(ctx, table_id), *label2d.columns(ctx, table_id))
+    return any(_ticked(values.get(name)) for name in names)
 
 
 def cleared(ctx: Ctx, table_id: str, check_field: str) -> dict[str, bool]:
-    """把「选中」和这张表的店铺列都取消的格子。"""
-    return {name: False for name in (check_field, *present(ctx, table_id))}
+    """把「选中」、这张表的店铺列和「2D 标签」（表里有这一列时）都取消的格子。"""
+    return {
+        name: False
+        for name in (check_field, *present(ctx, table_id), *label2d.columns(ctx, table_id))
+    }
 
 
 def picks(ctx: Ctx, table_id: str, values: dict[str, Any]) -> list[str]:
@@ -301,6 +344,18 @@ def _changes(ctx: Ctx) -> dict[str, list[dict[str, Any]]]:
             out.setdefault(row["table_id"], []).append(
                 {**dict(row), "cells": cells, "value": value, "cache": cache_table}
             )
+    return out
+
+
+def _mirrored(ctx: Ctx) -> dict[str, set[str]]:
+    """各行程序上次照店铺记录写成勾着的店：{record_id: {店铺 key}}。回读到这些勾不算人新勾的——原图行和套图行是同一款的
+    两份镜像，人在其中一行取消了一家店，另一行还勾着，不能当成又勾上。"""
+    by_column = column_map(ctx)
+    out: dict[str, set[str]] = {}
+    for _, cache_table in _MIRRORS:
+        for r in ctx.db.q(f"SELECT record_id, value FROM {cache_table}"):
+            cells = loads(r["value"], {}) or {}
+            out[r["record_id"]] = {by_column[c].key for c, v in cells.items() if v is True and c in by_column}
     return out
 
 
@@ -403,8 +458,9 @@ def tick_targets(ctx: Ctx, table_id: str, record_ids: list[str]) -> list[dict[st
 def _read_rows(
     api: feishu.Client, info: dict[str, Any], table_id: str, record_ids: list[str]
 ) -> dict[str, dict[str, Any]]:
-    """回读几行：{record_id: {"fields", "by"}}（by 是最后修改人 feishu:ou_…）；表里已经没有的行不在结果里。"""
+    """回读几行：{record_id: {"fields", "by"}}（by 是最后修改人 feishu:ou_…，最后是程序写的为空）；表里已经没有的行不在结果里。"""
     path = f"/bitable/v1/apps/{table_registry.app_for(info, table_id)}/tables/{table_id}/records/batch_get"
+    program = api.program_ids()
     out: dict[str, dict[str, Any]] = {}
     for i in range(0, len(record_ids), _BATCH_GET):
         data = api.call(
@@ -421,7 +477,7 @@ def _read_rows(
             out[item["record_id"]] = {
                 "fields": item.get("fields") or {},
                 "by": f"feishu:{modifier}"
-                if isinstance(modifier, str) and modifier.startswith("ou_")
+                if isinstance(modifier, str) and modifier.startswith("ou_") and modifier not in program
                 else None,
             }
     return out
@@ -443,14 +499,15 @@ def _refusal(ctx: Ctx, asset_id: str) -> str | None:
     return f"套图图位对不上（{problems[0]}），不能自动上架"
 
 
-def _enqueue_scenes(ctx: Ctx, asset_ids: list[str], *, by: str) -> dict[str, Any]:
-    """定了店铺的款里还没出过套图的交给 mooya（出过、在出的跳过；没出成的不在这里重出，交给套图自愈）。"""
+def _enqueue_scenes(ctx: Ctx, asset_ids: list[str], *, by: str, retry_failed: bool = False) -> dict[str, Any]:
+    """定了店铺的款里还没出过套图的交给 mooya（出过、在出的跳过；没出成的缺省不在这里重出，交给套图自愈；
+    retry_failed 时停掉 / 没出成的也重出，`review restore` 恢复的款用）。"""
     from . import scenes  # 套图模块依赖本模块之外的很多表，用时再导入
 
     if not scenes.enabled(ctx) or not asset_ids:
         return {"enabled": scenes.enabled(ctx), "queued": 0}
     try:
-        got = scenes.enqueue(ctx, by=by, asset_ids=asset_ids, retry_failed=False)
+        got = scenes.enqueue(ctx, by=by, asset_ids=asset_ids, retry_failed=retry_failed)
     except StageError as exc:
         return {"error": str(exc)[:300]}
     task = scenes.kick(ctx) if got["queued"] else None
@@ -459,6 +516,43 @@ def _enqueue_scenes(ctx: Ctx, asset_ids: list[str], *, by: str) -> dict[str, Any
         "skipped": len(got["skipped"]),
         "sync_task": (task or {}).get("task_id"),
     }
+
+
+def _label_choices(
+    ctx: Ctx,
+    api: feishu.Client,
+    info: dict[str, Any],
+    table_id: str,
+    asset_ids: list[str],
+    *,
+    errors: list[dict[str, str]],
+) -> dict[str, bool]:
+    """这几款原图行此刻「2D 标签」勾没勾：{asset_id: 勾没勾}（套图行上的勾不算）。表里还没有这一列、或这几款最近一套
+    在出 / 出完了（记下的不再改）时不读表；回读失败记进 errors、这几款不记（交套图时按没勾）。"""
+    from . import scenes  # 套图模块依赖本模块之外的很多表，用时再导入
+
+    if not label2d.columns(ctx, table_id) or not asset_ids:
+        return {}
+    latest = scenes.latest_sets(ctx, asset_ids)
+    open_ids = [
+        a for a in asset_ids if (latest.get(a) or {}).get("status") not in (*scenes.ACTIVE, *scenes.OK_FINAL)
+    ]
+    if not open_ids:
+        return {}
+    marks = ",".join("?" * len(open_ids))
+    rows = {
+        r["record_id"]: r["asset_id"]
+        for r in ctx.db.q(
+            f"SELECT asset_id, record_id FROM candidate_rows WHERE record_id IS NOT NULL AND asset_id IN ({marks})",
+            tuple(open_ids),
+        )
+    }
+    try:
+        seen = _read_rows(api, info, table_id, list(rows))
+    except _FAILURES as exc:
+        errors.append({"asset_ids": ",".join(open_ids), "error": f"2D 标签没读到：{type(exc).__name__}: {exc}"[:300]})
+        return {}
+    return {asset_id: label2d.ticked((seen.get(rid) or {}).get("fields")) for rid, asset_id in rows.items() if rid in seen}
 
 
 def _apply(
@@ -471,14 +565,18 @@ def _apply(
     errors: list[dict[str, str]],
 ) -> dict[str, Any]:
     """picked = {asset_id: {"keys": {店铺 key}, "records": [record_id], "by": 人}}：不能上的取消勾写备注，
-    能上的记店铺（只加不减）、领货号、还没出过套图的交给 mooya、拉起上架准备（全自动的店由程序确认上架），
-    再把两行和「选中的款」写成店铺记录的样子。"""
+    能上的记店铺（只加不减）、领货号、记下原图行的「2D 标签」（_label_choices，没在出 / 出完套图的才记）、
+    还没出过套图的交给 mooya、拉起上架准备（全自动的店由程序确认上架），再把两行和「选中的款」写成店铺记录的样子。"""
     from . import temu  # 上架模块依赖本模块，用时再导入
     from .candidates import NOTE_FIELD
 
     out: dict[str, Any] = {"chosen": {}, "refused": {}}
     path = f"/bitable/v1/apps/{table_registry.app_for(info, table_id)}/tables/{table_id}/records"
+    approved = _approved(ctx, list(picked))
     for asset_id, item in picked.items():
+        if asset_id not in approved:
+            # 已经不是选中的款（如这一次刚因为店铺全去掉改成没选中）：勾店铺不算，不写店铺记录
+            continue
         reason = _refusal(ctx, asset_id)
         if reason:
             for record_id in item["records"]:
@@ -496,13 +594,17 @@ def _apply(
                 log_event(conn, asset_id, "store_tick_refused", {"by": item["by"], "reason": reason})
                 trace.record(conn, asset_id, "tick", to="refused", actor=item["by"], source="table", reason=reason)
             continue
-        added = stores.choose(ctx, asset_id, sorted(item["keys"]), by=item["by"], source="table")
+        added = stores.choose(ctx, asset_id, sorted(item["keys"]), by=item["by"], source="table", at=item.get("at"))
         if added:
             out["chosen"][asset_id] = added
     if out["chosen"]:
         ids = list(out["chosen"])
         out["codes"] = stores.allocate_codes(ctx, asset_ids=ids)
         by = next(iter(picked.values()))["by"]
+        # 选中这一刻原图行的「2D 标签」：交套图时按它选预设（先记再入队）
+        out["label_2d"] = label2d.remember(
+            ctx, _label_choices(ctx, api, info, table_id, ids, errors=errors), by=by, source="table"
+        )
         out["scenes"] = _enqueue_scenes(ctx, ids, by=by)
         confirmed = temu.auto_confirm(ctx, ids)
         if confirmed.get("queued"):
@@ -519,6 +621,21 @@ def _apply(
     else:
         feishu_table.kick(ctx)
         out["cells"] = "等下一次表格同步"
+    return out
+
+
+def _approved(ctx: Ctx, asset_ids: list[str]) -> set[str]:
+    """这几款里现在是选中的（assets.human_decision = approved）。"""
+    out: set[str] = set()
+    for i in range(0, len(asset_ids), 500):
+        chunk = asset_ids[i : i + 500]
+        out |= {
+            r["asset_id"]
+            for r in ctx.db.q(
+                f"SELECT asset_id FROM assets WHERE human_decision = 'approved' AND asset_id IN ({','.join('?' * len(chunk))})",
+                tuple(chunk),
+            )
+        }
     return out
 
 
@@ -552,7 +669,8 @@ def _select(ctx: Ctx, picked: dict[str, dict[str, Any]]) -> tuple[dict[str, dict
 def _pending_picks(
     ctx: Ctx, table_id: str, targets: list[dict[str, str]], seen: dict[str, dict[str, Any]], by: str
 ) -> dict[str, dict[str, Any]]:
-    """还没选的行里勾了开着全自动的店的：{asset_id: {keys, records, by}}（keys 是勾的全部店，没开全自动的也一起记）。"""
+    """还没选的行里勾了开着全自动的店的：{asset_id: {keys, records, by, at}}（keys 是勾的全部店，没开全自动的也一起记；
+    at 是回读到的最后修改时间，巡检补漏掉的勾时当作勾的时刻，没有就不带）。"""
     from . import temu  # 上架模块依赖本模块，用时再导入
 
     auto_keys = temu.auto_stores(ctx)
@@ -567,7 +685,15 @@ def _pending_picks(
         item = out.setdefault(target["asset_id"], {"keys": set(), "records": [], "by": got.get("by") or by})
         item["keys"].update(ticked)
         item["records"].append(target["record_id"])
+        if got.get("at"):
+            item["at"] = _earliest(item.get("at"), got["at"])
     return out
+
+
+def _earliest(*stamps: str | None) -> str | None:
+    """几个时间戳里最早的那个（写法不同的也按时刻比）；都空为 None。"""
+    moments = [(when, s) for s in stamps if s and (when := parse_iso(s)) is not None and when.tzinfo is not None]
+    return min(moments)[1] if moments else None
 
 
 def _select_and_apply(
@@ -596,30 +722,52 @@ def apply_ticks(
     *,
     by: str,
 ) -> dict[str, Any]:
-    """记录变更事件里勾上店铺列的行（tick_targets 认出来的）：回读确认勾着，按款处理。已经选中的款：新勾的店当场记下
-    （_apply）；还没选的款（全自动）：撤销窗口开着时记下等到点（store_tick_pending + 后台 `table ticks`），没开就当场定为选中再处理。
-    已经记下的店铺不再处理（程序自己写这两行的勾也会发事件）。"""
+    """记录变更事件里改了勾选框的行（tick_targets 认出来的）：回读，按款处理。已经选中的款：先认出新勾的店（程序照店铺记录
+    写在这一行的勾不算新勾），再把取消了的店按 _unticks 去掉（开着全自动时；全去掉、又没勾新店的改成没选中，换店不撤回），
+    最后把新勾的店当场记下（_apply）；还没选的款（全自动）：撤销窗口开着时记下等到点（store_tick_pending + 后台
+    `table ticks`），没开就当场定为选中再处理。已经记下的店铺不再处理（程序自己写这两行的勾也会发事件）。"""
     seen = _read_rows(api, info, table_id, [t["record_id"] for t in targets])
+    errors: list[dict[str, str]] = []
     have = {
         a: {r["store_key"] for r in items}
         for a, items in stores.by_asset(ctx, [t["asset_id"] for t in targets]).items()
     }
+    mirrored = _mirrored(ctx)
     picked: dict[str, dict[str, Any]] = {}
     for target in targets:
         if target["row"] == "pending":
             continue
-        got = seen.get(target["record_id"])
-        keys = set(picks(ctx, table_id, (got or {}).get("fields") or {})) - have.get(target["asset_id"], set())
+        got = seen.get(target["record_id"]) or {}
+        keys = (
+            set(picks(ctx, table_id, got.get("fields") or {}))
+            - have.get(target["asset_id"], set())
+            - mirrored.get(target["record_id"], set())
+        )
         if not keys:
             continue
-        item = picked.setdefault(target["asset_id"], {"keys": set(), "records": [], "by": by})
+        item = picked.setdefault(target["asset_id"], {"keys": set(), "records": [], "by": got.get("by") or by})
         item["keys"].update(keys)
         item["records"].append(target["record_id"])
+    gone: dict[str, Any] = {"removed": {}, "reticked": [], "withdrawn": [], "healed": []}
+    if auto_on(ctx):
+        gone = _unticks(
+            ctx,
+            api,
+            info,
+            table_id,
+            [t for t in targets if t["row"] != "pending"],
+            seen,
+            errors=errors,
+            keep=set(picked),
+        )
     pending = _pending_picks(ctx, table_id, targets, seen, by)
-    if not picked and not pending:
-        return {"ignored": "店铺列没有新勾的店"}
-    errors: list[dict[str, str]] = []
+    untick = bool(gone["removed"] or gone["reticked"] or gone["healed"])
+    if not picked and not pending and not untick:
+        return {"ignored": "店铺列没有新勾或取消的店", **({"errors": errors} if errors else {})}
     out = _apply(ctx, api, info, table_id, picked, errors=errors) if picked else {"chosen": {}, "refused": {}}
+    if untick:
+        out["unticked"] = gone
+        _after_unticks(ctx, [gone])
     if pending:
         if grace_minutes(ctx) > 0:
             out["pending"] = _remember_pending(ctx, table_id, pending)
@@ -719,8 +867,12 @@ def process_pending(ctx: Ctx) -> dict[str, Any]:
                 continue
             targets = [{"asset_id": r["asset_id"], "record_id": r["record_id"], "row": "pending"} for r in items]
             by = {r["asset_id"]: r.get("ticked_by") or "feishu:选款表" for r in items}
+            # 选中时刻记人勾的那一刻（事件到的时候），不是犹豫期满的时候：23:55 以后勾的不算到第二天
+            ticked_at: dict[str, str | None] = {}
+            for r in items:
+                ticked_at[r["asset_id"]] = _earliest(ticked_at.get(r["asset_id"]), r["first_seen_at"])
             pending = {
-                a: {**item, "by": by.get(a) or item["by"]}
+                a: {**item, "by": by.get(a) or item["by"], "at": ticked_at.get(a) or item.get("at")}
                 for a, item in _pending_picks(ctx, table_id, targets, seen, "feishu:选款表").items()
             }
             withdrawn = sorted({r["asset_id"] for r in items} - set(pending))
@@ -811,12 +963,12 @@ def _open_tables(ctx: Ctx) -> list[dict[str, str]]:
 
 
 def _candidate_ignore() -> set[str]:
-    """候选表里程序写的列（不看人改）：选中、店铺列、没选原因、备注和人加的列以外的。"""
+    """候选表里程序写的列（不看人改）：选中、店铺列、2D 标签、没选原因、备注和人加的列以外的。"""
     from . import candidates  # 候选表模块依赖本模块，用时再导入
 
     names = {f["field_name"] for f in candidates.FIELDS}
-    names -= {candidates.CHECK_FIELD, candidates.REASON_FIELD, candidates.NOTE_FIELD}
-    return names | {candidates.PACKAGE_FIELD, CODE_FIELD}
+    names -= {candidates.CHECK_FIELD, label2d.FIELD, candidates.REASON_FIELD, candidates.NOTE_FIELD}
+    return names | {candidates.PACKAGE_FIELD, CODE_FIELD, candidates.PICK_FIELD}
 
 
 def _candidate_program(ctx: Ctx, table_id: str) -> Any:
@@ -852,25 +1004,59 @@ def _candidate_program(ctx: Ctx, table_id: str) -> Any:
     return program
 
 
+def _cancel_remote(ctx: Ctx, listing: dict[str, Any], *, by: str) -> bool:
+    """排队中、已经交给 mooya 的（temu.engine: mooya）先在 mooya 取消；取消不了（mooya 那边已经建箱）返回 False。"""
+    from . import mooya_listing, temu  # 上架模块依赖本模块，用时再导入
+
+    if listing["state"] != "queued" or not temu._mooya_engine(ctx):
+        return True
+    return mooya_listing.cancel(ctx, listing, by=by)
+
+
+def _append_note(fields: dict[str, Any], text: str) -> str:
+    """备注原来的内容后面接上这一句（已经写过就不再接）。"""
+    from .candidates import NOTE_FIELD
+    from .listing import _text
+
+    old = _text(fields.get(NOTE_FIELD)) or ""
+    if text in old:
+        return old
+    return f"{old}；{text}" if old else text
+
+
 def _unticks(
     ctx: Ctx,
+    api: feishu.Client,
+    info: dict[str, Any],
     table_id: str,
     rows: list[dict[str, Any]],
     seen: dict[str, dict[str, Any]],
+    *,
+    errors: list[dict[str, str]],
+    keep: set[str] | frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
-    """全自动时人在候选表取消了店铺勾（程序上次写的是勾着、最后修改人是人）：这家店还没开始建箱就去掉，
-    已经建箱 / 上了的勾写回去（删掉写过的记录，下次同步重写）。返回 {removed: {asset: [店]}, reticked: [asset]}。"""
+    """全自动时人在候选表取消了店铺勾（程序上次写的是勾着、最后修改人是人）：这家店还没开始建箱就去掉（排队中、已经交给
+    mooya 的先在 mooya 取消），已经建箱 / 上了的勾写回去（删掉写过的记录，下次同步重写）、备注写一句；去掉以后一家店都
+    不剩的款改成没选中（_withdraw）。keep 里的款这一次还勾了新店（换店），去掉旧店后不改成没选中、由调用方记新店。
+    最后是程序写的行（by 为空，应用机器人改的）不当成人取消：这家店还在，就删掉那一行写过的记录，下次同步把勾写回去。
+    返回 {removed: {asset: [店]}, reticked: [asset], withdrawn: [asset], healed: [asset]}。"""
+    from .candidates import NOTE_FIELD
+
     by_column = column_map(ctx)
     cached: dict[str, dict[str, Any]] = {}
     for cache in ("candidate_codes", "candidate_scene_codes"):
         for r in ctx.db.q(f"SELECT asset_id, record_id, value FROM {cache}"):
             cached[r["record_id"]] = {"asset_id": r["asset_id"], "cache": cache, "cells": loads(r["value"], {}) or {}}
     groups = stores.by_asset(ctx, sorted({r["asset_id"] for r in rows}))
-    out: dict[str, Any] = {"removed": {}, "reticked": []}
+    out: dict[str, Any] = {"removed": {}, "reticked": [], "withdrawn": [], "healed": []}
+    notes: dict[str, str] = {}
+    by_asset: dict[str, str] = {}
+    unticked: dict[str, set[str]] = {}
+    heal: set[str] = set()
     for row in rows:
         got = seen.get(row["record_id"])
         mine = cached.get(row["record_id"])
-        if not got or not got.get("by") or not mine:
+        if not got or not mine:
             continue
         ticked = set(picks(ctx, table_id, got.get("fields") or {}))
         for column, value in mine["cells"].items():
@@ -880,7 +1066,10 @@ def _unticks(
             listing = next((r for r in groups.get(row["asset_id"]) or [] if r["store_key"] == store_.key), None)
             if listing is None:
                 continue
-            if listing["state"] in stores.UNSTARTED:
+            if not got.get("by"):
+                heal.add(row["record_id"])
+                continue
+            if listing["state"] in stores.UNSTARTED and _cancel_remote(ctx, listing, by=got["by"]):
                 removed = stores.remove(
                     ctx,
                     row["asset_id"],
@@ -892,6 +1081,8 @@ def _unticks(
                 )
                 if removed:
                     out["removed"].setdefault(row["asset_id"], []).extend(removed)
+                    by_asset[row["asset_id"]] = got["by"]
+                    unticked.setdefault(row["record_id"], set()).add(column)
             else:
                 with ctx.db.tx() as conn:
                     conn.execute(f"DELETE FROM {mine['cache']} WHERE record_id = ?", (row["record_id"],))
@@ -907,6 +1098,330 @@ def _unticks(
                         reason="这家店已经建进妙手 / 上架了，取消不了，勾写回去",
                     )
                 out["reticked"].append(row["asset_id"])
+                notes[row["record_id"]] = _append_note(
+                    {NOTE_FIELD: notes.get(row["record_id"], (got.get("fields") or {}).get(NOTE_FIELD))},
+                    RETICK_NOTE.format(label=store_.label),
+                )
+    if notes:
+        _write_notes(ctx, api, info, table_id, notes, errors)
+    if heal or unticked:
+        now = now_iso()
+        with ctx.db.tx() as conn:
+            for record_id in sorted(heal):
+                conn.execute(f"DELETE FROM {cached[record_id]['cache']} WHERE record_id = ?", (record_id,))
+            for record_id, columns in unticked.items():
+                if record_id in heal:
+                    continue
+                # 人取消的勾记成这一行上次写的值：紧接着又勾上算人新勾的，不当成程序写的镜像
+                cells = {**cached[record_id]["cells"], **dict.fromkeys(columns, False)}
+                conn.execute(
+                    f"UPDATE {cached[record_id]['cache']} SET value = ?, updated_at = ? WHERE record_id = ?",
+                    (dumps(cells), now, record_id),
+                )
+        out["healed"] = sorted({cached[r]["asset_id"] for r in heal})
+    left = stores.by_asset(ctx, sorted(out["removed"]))
+    for asset_id in sorted(out["removed"]):
+        if left.get(asset_id) or asset_id in keep:
+            continue
+        if _withdraw(ctx, api, info, table_id, asset_id, by=by_asset[asset_id], seen=seen, errors=errors):
+            out["withdrawn"].append(asset_id)
+    return out
+
+
+def _write_notes(
+    ctx: Ctx,
+    api: feishu.Client,
+    info: dict[str, Any],
+    table_id: str,
+    notes: dict[str, str],
+    errors: list[dict[str, str]],
+) -> None:
+    from .candidates import NOTE_FIELD
+
+    path = f"/bitable/v1/apps/{table_registry.app_for(info, table_id)}/tables/{table_id}/records"
+    for record_id, text in notes.items():
+        try:
+            api.call("PUT", f"{path}/{record_id}", params={"user_id_type": "open_id"}, json={"fields": {NOTE_FIELD: text}})
+        except _FAILURES as exc:
+            errors.append({"record_id": record_id, "error": f"{type(exc).__name__}: {exc}"[:300]})
+
+
+def _withdraw(
+    ctx: Ctx,
+    api: feishu.Client,
+    info: dict[str, Any],
+    table_id: str,
+    asset_id: str,
+    *,
+    by: str,
+    seen: dict[str, dict[str, Any]],
+    errors: list[dict[str, str]],
+) -> bool:
+    """这一款的店铺全去掉了：改成没选中（review.withdraw），还没出完的套图停掉；候选表里它的原图行当场改成「没选中」、
+    取消勾、备注写一句，表顶的「套图」行取消店铺勾（写不成的原图行交给下一次表格同步的 _sync_states）；「选中的款」那一行
+    由下一次表格同步删掉（feishu_table._remove_stale）。不是选中的款返回 False。"""
+    from . import candidates, review, scenes  # 都依赖本模块，用时再导入
+
+    if review.withdraw(ctx, asset_id, by=by, note=WITHDRAW_NOTE) is None:
+        return False
+    latest = scenes.latest_sets(ctx, [asset_id]).get(asset_id)
+    if latest and latest["status"] not in scenes.FINAL:
+        try:
+            scenes.cancel(ctx, latest["set_id"], by=by)
+        except StageError as exc:
+            errors.append({"asset_id": asset_id, "error": f"套图没停掉：{exc}"[:300]})
+    path = f"/bitable/v1/apps/{table_registry.app_for(info, table_id)}/tables/{table_id}/records"
+    blank = {CODE_FIELD: ""} if has_code_column(ctx, table_id) else {}
+    design = ctx.db.q1("SELECT seed_id, record_id FROM candidate_rows WHERE asset_id = ?", (asset_id,))
+    scene = ctx.db.q1("SELECT record_id FROM candidate_scene_rows WHERE asset_id = ?", (asset_id,))
+    if design and design["record_id"]:
+        cells = {
+            candidates.state_field(ctx, table_id): candidates.STATE_REJECTED,
+            **cleared(ctx, table_id, candidates.CHECK_FIELD),
+            **blank,
+            candidates.NOTE_FIELD: _append_note((seen.get(design["record_id"]) or {}).get("fields") or {}, WITHDRAW_NOTE),
+        }
+        try:
+            api.call("PUT", f"{path}/{design['record_id']}", params={"user_id_type": "open_id"}, json={"fields": cells})
+            state = candidates.STATE_REJECTED
+        except _FAILURES as exc:
+            errors.append({"asset_id": asset_id, "error": f"{type(exc).__name__}: {exc}"[:300]})
+            # 记成待选：下一次表格同步按选款结果（已经是没选中）重写这一行
+            state = candidates.STATE_PENDING
+        candidates._mark(ctx, asset_id, design["seed_id"], state=state, synced_at=now_iso())
+    if scene and scene["record_id"]:
+        try:
+            api.call(
+                "PUT",
+                f"{path}/{scene['record_id']}",
+                params={"user_id_type": "open_id"},
+                json={"fields": {**{c: False for c in present(ctx, table_id)}, **blank}},
+            )
+        except _FAILURES as exc:
+            errors.append({"asset_id": asset_id, "error": f"{type(exc).__name__}: {exc}"[:300]})
+    with ctx.db.tx() as conn:
+        for cache in ("candidate_codes", "candidate_scene_codes"):
+            conn.execute(f"DELETE FROM {cache} WHERE asset_id = ?", (asset_id,))
+    return True
+
+
+# ---------------------------------------------------------------- 被程序误改的选中恢复（2026-11-10，`review restore`）
+
+
+def _human(actor: Any, bot_by: str | None) -> bool:
+    """轨迹里的操作人是不是人（飞书里点的 feishu:ou_…，不是应用机器人自己）。"""
+    text = str(actor or "")
+    return text.startswith("feishu:ou_") and text != bot_by
+
+
+def _restore_plan(ctx: Ctx, asset_id: str, bot_by: str | None) -> dict[str, Any]:
+    """一款怎么恢复（只读）：action 是 restore（被误撤回成没选中的改回选中）、fix_chosen_by（还选中着，选中人却记在
+    机器人名下）或 skip（reason 说为什么不动）。都按轨迹认：当初人勾的店、勾的人和时刻，撤回是谁做的、撤回后又写上了哪家店。"""
+    asset = ctx.db.q1("SELECT human_decision FROM assets WHERE asset_id = ?", (asset_id,))
+    if not asset:
+        return {"asset_id": asset_id, "action": "skip", "reason": "没有这款"}
+    traces = [dict(r) for r in ctx.db.q("SELECT * FROM trace_events WHERE asset_id = ? ORDER BY trace_id", (asset_id,))]
+    rows = [dict(r) for r in ctx.db.q("SELECT * FROM store_listings WHERE asset_id = ? ORDER BY store_key", (asset_id,))]
+    first_pick: dict[str, dict[str, Any]] = {}
+    for t in traces:
+        if t["stage"] == "store" and t["to_state"] == stores.STATE_CHOSEN and _human(t["actor"], bot_by):
+            first_pick.setdefault(t["store_key"], t)
+    approvals = [t for t in traces if t["stage"] == "select" and t["to_state"] == "approved" and _human(t["actor"], bot_by)]
+
+    def change(row: dict[str, Any], state: str, chosen_by: str, chosen_at: str) -> dict[str, Any]:
+        return {
+            "store": row["store_key"],
+            "code": row.get("code"),
+            "state": [row["state"], state],
+            "chosen_by": [row["chosen_by"], chosen_by],
+            "chosen_at": [row["chosen_at"], chosen_at],
+        }
+
+    if asset["human_decision"] == "approved":
+        fallback = approvals[-1]["actor"] if approvals else None
+        changes = []
+        for row in rows:
+            if row["state"] == stores.STATE_CANCELLED or not bot_by or row["chosen_by"] != bot_by:
+                continue
+            pick = first_pick.get(row["store_key"])
+            human_by = pick["actor"] if pick else fallback
+            if human_by:
+                changes.append(change(row, row["state"], human_by, row["chosen_at"]))
+        if not changes:
+            return {"asset_id": asset_id, "action": "skip", "reason": "还选中着，选中人也不是机器人"}
+        return {"asset_id": asset_id, "action": "fix_chosen_by", "stores": changes}
+    if asset["human_decision"] != "rejected":
+        return {"asset_id": asset_id, "action": "skip", "reason": f"现在是 {asset['human_decision'] or '待选'}，不是被撤回的选中"}
+    withdrawals = [
+        t
+        for t in traces
+        if t["stage"] == "select" and t["from_state"] == "approved" and t["to_state"] == "rejected" and t["reason"] == WITHDRAW_NOTE
+    ]
+    if not withdrawals:
+        return {"asset_id": asset_id, "action": "skip", "reason": "不是「候选表里店铺全去掉」撤回的没选中"}
+    withdrawal = withdrawals[-1]
+    approval = next((t for t in reversed(approvals) if t["trace_id"] < withdrawal["trace_id"]), None)
+    if approval is None:
+        return {"asset_id": asset_id, "action": "skip", "reason": "撤回前没有人选中它的记录"}
+    rechosen = any(
+        t["stage"] == "store" and t["to_state"] == stores.STATE_CHOSEN and t["trace_id"] > withdrawal["trace_id"] for t in traces
+    )
+    if not (bot_by and withdrawal["actor"] == bot_by) and not rechosen:
+        return {"asset_id": asset_id, "action": "skip", "reason": "人自己去掉了全部店铺、之后没再勾：确实是没选中"}
+    changes = []
+    live = 0
+    for row in rows:
+        pick = first_pick.get(row["store_key"])
+        human_by = pick["actor"] if pick else approval["actor"]
+        picked_at = pick["ts"] if pick else row["chosen_at"]
+        if row["state"] != stores.STATE_CANCELLED:
+            live += 1
+            if not _human(row["chosen_by"], bot_by):
+                changes.append(change(row, row["state"], human_by, picked_at))
+            continue
+        cancels = [
+            t
+            for t in traces
+            if t["stage"] == "store" and t["store_key"] == row["store_key"] and t["to_state"] == stores.STATE_CANCELLED
+        ]
+        # 只复活机器人取消的店；人自己取消的（换店时去掉的旧店）不动
+        if cancels and bot_by and cancels[-1]["actor"] == bot_by:
+            live += 1
+            changes.append(change(row, stores.STATE_CHOSEN, human_by, picked_at))
+    if not live:
+        return {"asset_id": asset_id, "action": "skip", "reason": "没有能恢复的店铺"}
+    payload = loads(withdrawal.get("payload_json"), {}) or {}
+    return {
+        "asset_id": asset_id,
+        "action": "restore",
+        "withdrawn": {"by": withdrawal["actor"], "at": withdrawal["ts"]},
+        "review": {
+            "review_id": payload.get("review_id") or "",
+            "decided_by": approval["actor"],
+            "decided_at": approval["ts"],
+            "note": approval.get("reason") or AUTO_TICK_NOTE,
+        },
+        "stores": changes,
+    }
+
+
+def restore(ctx: Ctx, asset_ids: list[str], *, by: str, dry_run: bool = False) -> dict[str, Any]:
+    """`podctl review restore IMG… [--dry-run]`：被程序误改的选中按轨迹恢复（2026-11-10：11-06 程序把自己写的格子当成人取消
+    店铺勾撤回了 9 款，换店的款被撤回后又写成排队上架）。restore：选款待审改回选中（确认人、时间用当初的），机器人取消的店复活、
+    选中人和选中时刻改回当初勾的人和那一刻，候选表那一行改回已选中、备注写一句，套图重出、自动确认上架，「选中的款」由表格同步
+    补回；fix_chosen_by：只把记在机器人名下的选中人改回勾的人。dry_run 只给计划。"""
+    from . import candidates, review, temu  # 都依赖本模块，用时再导入
+
+    bot = feishu.bot_open_id(ctx, fetch=True)
+    bot_by = f"feishu:{bot}" if bot else None
+    plans = [_restore_plan(ctx, a, bot_by) for a in dict.fromkeys(asset_ids)]
+    out: dict[str, Any] = {"dry_run": dry_run, "bot": bot, "plans": plans}
+    if dry_run:
+        return out
+    from zoneinfo import ZoneInfo
+
+    day = utcnow().astimezone(ZoneInfo(str(ctx.setting("timezone", "Asia/Shanghai")))).strftime("%m-%d")
+    note = RESTORE_NOTE.format(day=day)
+    restored: list[str] = []
+    fixed: list[str] = []
+    for plan in plans:
+        asset_id = plan["asset_id"]
+        if plan["action"] == "skip":
+            continue
+        if plan["action"] == "restore":
+            rv = plan["review"]
+            if not review.reinstate(
+                ctx,
+                asset_id,
+                review_id=rv["review_id"],
+                decided_by=rv["decided_by"],
+                decided_at=rv["decided_at"],
+                note=rv["note"],
+                by=by,
+                reason=note,
+            ):
+                plan["error"] = "已经不是没选中了，没改"
+                continue
+        now = now_iso()
+        with ctx.db.tx() as conn:
+            for item in plan["stores"]:
+                conn.execute(
+                    "UPDATE store_listings SET state = ?, chosen_by = ?, chosen_at = ?, updated_at = ?"
+                    " WHERE asset_id = ? AND store_key = ? AND state = ?",
+                    (item["state"][1], item["chosen_by"][1], item["chosen_at"][1], now, asset_id, item["store"], item["state"][0]),
+                )
+                trace.record(
+                    conn,
+                    asset_id,
+                    "store",
+                    frm=item["state"][0],
+                    to=item["state"][1],
+                    store=item["store"],
+                    code=item.get("code"),
+                    actor=by,
+                    source="repair",
+                    reason=note if plan["action"] == "restore" else "选中人记在机器人名下，改回勾的人",
+                    payload={"chosen_by": item["chosen_by"], "chosen_at": item["chosen_at"]},
+                )
+            if plan["action"] == "restore":
+                for _, cache_table in _MIRRORS:
+                    conn.execute(f"DELETE FROM {cache_table} WHERE asset_id = ?", (asset_id,))
+        (restored if plan["action"] == "restore" else fixed).append(asset_id)
+    if restored:
+        for asset_id in restored:
+            seed_id = ctx.db.scalar("SELECT seed_id FROM candidate_rows WHERE asset_id = ?", (asset_id,))
+            if seed_id:
+                # 记成待选：下一次表格同步按选款结果（已经改回选中）重写这一行，店铺列和货号照店铺记录写
+                candidates._mark(ctx, asset_id, seed_id, state=candidates.STATE_PENDING, attempts=0)
+        out["notes"] = _restore_notes(ctx, restored, note)
+        out["codes"] = stores.allocate_codes(ctx, asset_ids=restored)
+        out["scenes"] = _enqueue_scenes(ctx, restored, by=by, retry_failed=True)
+        out["confirmed"] = temu.auto_confirm(ctx, restored).get("queued") or []
+    if restored or fixed:
+        out["selected"] = temu.write_now(ctx, restored + fixed)
+        feishu_table.kick(ctx)
+        temu.kick(ctx)
+    out["restored"] = restored
+    out["fixed"] = fixed
+    return out
+
+
+def _restore_notes(ctx: Ctx, asset_ids: list[str], note: str) -> dict[str, Any]:
+    """恢复的款在候选表原图行的备注：撤回时写的那句换成「程序误改成没选中，MM-DD 已恢复」，人写的留着。"""
+    from .candidates import NOTE_FIELD
+    from .listing import _text
+
+    marks = ",".join("?" * len(asset_ids))
+    rows = [
+        dict(r)
+        for r in ctx.db.q(
+            "SELECT c.asset_id, c.record_id, t.table_id FROM candidate_rows c JOIN candidate_tables t ON t.seed_id = c.seed_id"
+            f" WHERE c.record_id IS NOT NULL AND c.asset_id IN ({marks})",
+            tuple(asset_ids),
+        )
+    ]
+    info = feishu_table.base(ctx) or {}
+    out: dict[str, Any] = {"written": 0, "errors": []}
+    if not rows or not info:
+        return out
+    by_table: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        by_table.setdefault(row["table_id"], []).append(row)
+    try:
+        with feishu.Client(ctx) as api:
+            for table_id, items in by_table.items():
+                seen = _read_rows(api, info, table_id, [r["record_id"] for r in items])
+                texts: dict[str, str] = {}
+                for row in items:
+                    old = _text(((seen.get(row["record_id"]) or {}).get("fields") or {}).get(NOTE_FIELD)) or ""
+                    new = old.replace(WITHDRAW_NOTE, note) if WITHDRAW_NOTE in old else _append_note({NOTE_FIELD: old}, note)
+                    if new != old:
+                        texts[row["record_id"]] = new
+                if texts:
+                    _write_notes(ctx, api, info, table_id, texts, out["errors"])
+                    out["written"] += len(texts)
+    except _FAILURES as exc:
+        out["errors"].append({"error": f"{type(exc).__name__}: {exc}"[:300]})
     return out
 
 
@@ -955,10 +1470,15 @@ def poll(ctx: Ctx) -> dict[str, Any] | None:
                 a: {r["store_key"] for r in items}
                 for a, items in stores.by_asset(ctx, [r["asset_id"] for r in approved]).items()
             }
+            mirrored = _mirrored(ctx)
             picked: dict[str, dict[str, Any]] = {}
             for row in approved:
                 got = records.get(row["record_id"]) or {}
-                keys = set(picks(ctx, table_id, got.get("fields") or {})) - have.get(row["asset_id"], set())
+                keys = (
+                    set(picks(ctx, table_id, got.get("fields") or {}))
+                    - have.get(row["asset_id"], set())
+                    - mirrored.get(row["record_id"], set())
+                )
                 if not keys:
                     continue
                 item = picked.setdefault(
@@ -966,6 +1486,11 @@ def poll(ctx: Ctx) -> dict[str, Any] | None:
                 )
                 item["keys"].update(keys)
                 item["records"].append(row["record_id"])
+            if auto:
+                # 先认取消的勾，再记新勾的店：换店的款不撤回，新店的勾写回表里时旧店已经去掉
+                gone = _unticks(ctx, api, info, table_id, approved, records, errors=out["errors"], keep=set(picked))
+                if gone["removed"] or gone["reticked"] or gone["healed"]:
+                    out.setdefault("unticked", []).append(gone)
             if picked:
                 done = _apply(ctx, api, info, table_id, picked, errors=out["errors"])
                 out["chosen"].update(done["chosen"])
@@ -986,9 +1511,6 @@ def poll(ctx: Ctx) -> dict[str, Any] | None:
                     part = _select_and_apply(ctx, api, info, table_id, pending, errors=out["errors"])
                     out["chosen"].update(part["chosen"])
                     out.setdefault("selected_rows", []).extend(part["selected_rows"])
-                gone = _unticks(ctx, table_id, approved, records)
-                if gone["removed"] or gone["reticked"]:
-                    out.setdefault("unticked", []).append(gone)
             refs = {
                 r["record_id"]: {"asset_id": r["asset_id"]}
                 for source in ("candidate_rows", "candidate_scene_rows")
@@ -1010,13 +1532,19 @@ def poll(ctx: Ctx) -> dict[str, Any] | None:
             if edits:
                 out["edits"] = out.get("edits", 0) + len(edits)
     if out.get("unticked"):
-        from . import temu  # 上架模块依赖本模块，用时再导入
-
-        removed = sorted({a for g in out["unticked"] for a in g["removed"]})
-        if removed:
-            temu.write_now(ctx, removed)
-        feishu_table.kick(ctx)
+        _after_unticks(ctx, out["unticked"])
     return out
+
+
+def _after_unticks(ctx: Ctx, groups: list[dict[str, Any]]) -> None:
+    """取消勾处理完：「选中的款」先按店铺记录写（还选中的款），再拉起表格同步（写回勾、删掉改成没选中的行）。"""
+    from . import temu  # 上架模块依赖本模块，用时再导入
+
+    withdrawn = {a for g in groups for a in g.get("withdrawn") or []}
+    removed = sorted({a for g in groups for a in g["removed"]} - withdrawn)
+    if removed:
+        temu.write_now(ctx, removed)
+    feishu_table.kick(ctx)
 
 
 def status(ctx: Ctx) -> dict[str, Any]:

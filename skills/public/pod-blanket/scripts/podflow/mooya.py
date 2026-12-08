@@ -168,6 +168,113 @@ class Client:
     def health(self) -> dict[str, Any]:
         return self._request("GET", "/health").json()
 
+    def compile_pattern_dna(
+        self,
+        *,
+        data: bytes,
+        filename: str,
+        similarity_levels: list[str] | None = None,
+        generation_modes: list[str] | None = None,
+        target_model: str = "gpt_image_25_sunburst",
+        category: str = "blanket",
+        output_intent: str = "auto",
+        user_requirement: str = "",
+        english_text_only: bool = False,
+        idempotency_key: str = "",
+        client_ref: str = "",
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """识图 + 编译 Pattern DNA 提示词（不出图）。返回 {dna, items, target_model, output_intent, count}。
+
+        mooya 那边同步做完才回：识图一次、每条提示词各调一次 LLM（6 条实测约 3 分钟），比 mooya.timeout_seconds（60）长，
+        timeout 只给这一个请求放长（连接超时仍是 30 秒）。
+        output_intent 为 auto 时请求里不带这个键，由 mooya 按识图定；不认识 auto 的旧版 mooya 也照常回（按四方连续编）。
+        english_text_only（参考图有中文字，2026-11-25）：mooya 把中文字改成英文、提示词里不留汉字；为 false 时不带这个键，
+        旧版 mooya 不认识它也照常回（中文祝福会逐字保留）。"""
+        meta: dict[str, Any] = {
+            "target_model": target_model,
+            "category": category,
+            "user_requirement": user_requirement,
+            "client_ref": client_ref,
+            "idempotency_key": idempotency_key,
+        }
+        if output_intent and output_intent != "auto":
+            meta["output_intent"] = output_intent
+        if english_text_only:
+            meta["english_text_only"] = True
+        if similarity_levels:
+            meta["similarity_levels"] = list(similarity_levels)
+        if generation_modes:
+            meta["generation_modes"] = list(generation_modes)
+        resp = self._request(
+            "POST",
+            "/pattern-dna/compile",
+            data={"meta": json.dumps(meta, ensure_ascii=False)},
+            files={"image": (filename, data, "application/octet-stream")},
+            **({"timeout": httpx.Timeout(timeout, connect=30.0)} if timeout else {}),
+        )
+        return resp.json()
+
+    def crop_line_fit(
+        self,
+        *,
+        data: bytes,
+        filename: str,
+        targets: list[str],
+        keep_tolerance: float | None = None,
+        client_ref: str = "",
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """叠线逐档裁切适配（2026-11-23，规格图用）：一张图改到几个目标比例各要裁多少、拉到多大（不生图、不回图）。
+        返回 {size, decision, plans[{target, ratio, mode, pair, need, cut, final}], model}；mooya 判档失败不报错，
+        写在 decision.error 里（那对边不裁）。一次视觉调用十几秒到一分钟，timeout 只给这一个请求放长。"""
+        meta: dict[str, Any] = {"targets": list(targets), "client_ref": client_ref}
+        if keep_tolerance is not None:
+            meta["keep_tolerance"] = keep_tolerance
+        resp = self._request(
+            "POST",
+            "/crop-line-fit",
+            data={"meta": json.dumps(meta, ensure_ascii=False)},
+            files={"image": (filename, data, "application/octet-stream")},
+            **({"timeout": httpx.Timeout(timeout, connect=30.0)} if timeout else {}),
+        )
+        return resp.json()
+
+    def direct_edit(
+        self,
+        *,
+        data: bytes,
+        filename: str,
+        intent: str,
+        kind: str,
+        expect_text: str = "",
+        photo: bytes | None = None,
+        photo_name: str = "photo.jpg",
+        photo_note: str = "",
+        client_ref: str = "",
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """直接编辑（2026-11-30，定制订单用）：mooya 焕新版的「直接编辑」按意图改一张图（策划一个方案 + 出一张，尺寸同底图）。
+        kind 是 text / photo / mockup；photo 时带客户照片。文字（含照片款的名字）mooya 出完读回核对，对不上重出一次。
+        返回 {image(base64), mime, width, height, kind, prompt, planTitle, planPath, model, historyId, check, attempts}；
+        策划、出图要一两分钟（核对重出时更久），timeout 只给这一个请求放长。"""
+        meta: dict[str, Any] = {"intent": intent, "kind": kind, "client_ref": client_ref}
+        if expect_text:
+            meta["expect_text"] = expect_text
+        if photo_note:
+            meta["photo_note"] = photo_note
+        files: dict[str, Any] = {"image": (filename, data, "application/octet-stream")}
+        if photo is not None:
+            files["ref_photo"] = (photo_name, photo, "application/octet-stream")
+        resp = self._request(
+            "POST",
+            "/direct-edit",
+            data={"meta": json.dumps(meta, ensure_ascii=False)},
+            files=files,
+            **({"timeout": httpx.Timeout(timeout, connect=30.0)} if timeout else {}),
+        )
+        return resp.json()
+
     def submit(
         self,
         *,
@@ -231,9 +338,14 @@ class Client:
 
     # ---- Temu 上架与四家店底账（2026-10-30，mooya feature-plans/temu-listing-unify，接口见 mooya api/service_temu.py）
 
-    def temu_stores(self) -> dict[str, Any]:
-        """这个客户端的租户在 mooya 配的 Temu 店铺：{tenant, stores: [{key, label, name, column, prefix, enabled, ui, temuOpen…}]}。"""
-        return self._request("GET", "/temu/stores").json()
+    def temu_stores(self, *, timeout: float | None = None) -> dict[str, Any]:
+        """这个客户端的租户在 mooya 配的 Temu 店铺：{tenant, stores: [{key, label, name, column, prefix, enabled, ui, temuOpen…}]}。
+        timeout 给了就只这一个请求用它（停单提醒在每分钟的定时器里问 orders.seenAt）。"""
+        return self._request(
+            "GET",
+            "/temu/stores",
+            **({"timeout": httpx.Timeout(timeout, connect=min(timeout, 10.0))} if timeout else {}),
+        ).json()
 
     def temu_create_listing(self, body: dict[str, Any]) -> dict[str, Any]:
         """建上架单（同一 ref 幂等）：返回 {listing, created}。没过预检抛 MooyaError(status=409)，problems 里是原因。"""
@@ -274,12 +386,29 @@ class Client:
     def temu_listed_image(self, product_id: int) -> bytes:
         return self._request("GET", f"/temu/listed/{int(product_id)}/image").content
 
+    def temu_listed_pattern(self, product_id: int) -> dict[str, Any]:
+        """这一款的图案下载链接（2026-11-09，mooya 签好的 OSS 链接，交付生产用）：{url, expiresAt, filename}。对不上图案
+        管线任务的款 404（body 的 reason 是 no_pattern，见 no_pattern）；mooya 还没上这个接口也是 404（没有 reason）。"""
+        return self._request("GET", f"/temu/listed/{int(product_id)}/pattern").json()
+
     def temu_listed_human(self, code: str, fields: dict[str, Any], **body: Any) -> dict[str, Any]:
         return self._request("POST", f"/temu/listed/{code}/human", json={"fields": fields, **body}).json()
 
     def temu_listed_title(self, code: str, title: str, **body: Any) -> dict[str, Any]:
         """已上架的款改标题：不合规 409（body 里 state = invalid、problems）。"""
         return self._request("POST", f"/temu/listed/{code}/title", json={"title": title, **body}).json()
+
+    def temu_sales_daily(self, day: str, *, timeout: float | None = None) -> dict[str, Any]:
+        """这个客户端的租户北京自然日 day（YYYY-MM-DD）的销量（2026-11-13，mooya `monitor.daily_sales`）：
+        {date, ordersSyncedAt, complete, stores: [{key, label, column, shopId, units, orders, activeCodes, newCodes,
+        unmatchedUnits…}], codes: [{code, store, label, column, units, orders, isNew, unitsTotal…}]}。
+        mooya 还没上这个端点时 404（`unsupported`）。timeout 给了就只这一个请求用它（每分钟定时器里调，别拖住巡检）。"""
+        return self._request(
+            "GET",
+            "/temu/sales/daily",
+            params={"date": day},
+            **({"timeout": httpx.Timeout(timeout, connect=min(timeout, 10.0))} if timeout else {}),
+        ).json()
 
 
 ACTION_REGENERATE_MISSING = "regenerate_missing"
@@ -289,6 +418,15 @@ ACTION_RESUME = "resume"
 def unsupported(exc: MooyaError) -> bool:
     """mooya 没有这个端点（还没上 2026-10-30 的版本）：404 / 405。"""
     return exc.status in (404, 405)
+
+
+# 底账那一款找不到图案（`/temu/listed/<id>/pattern` 404 时 body 的 reason）
+NO_PATTERN = "no_pattern"
+
+
+def no_pattern(exc: MooyaError) -> bool:
+    """mooya 有图案接口、只是这一款对不上图案管线任务（回填的人工款）：404 且 body 的 reason 是 no_pattern。"""
+    return exc.status == 404 and isinstance(exc.body, dict) and exc.body.get("reason") == NO_PATTERN
 
 
 def baseline_info(job: dict[str, Any]) -> dict[str, Any] | None:

@@ -142,6 +142,19 @@ def pending_count(ctx: Any) -> int:
     )
 
 
+def exhausted(ctx: Any) -> int:
+    """传了 MAX_UPLOAD_ATTEMPTS 次都没传上、停下等 `storage sync --retry` 的文件数；不是 OSS 模式为 0。"""
+    if not oss_enabled(ctx):
+        return 0
+    return int(
+        ctx.db.scalar(
+            "SELECT COUNT(*) FROM storage_objects WHERE status <> 'uploaded' AND attempts >= ?",
+            (MAX_UPLOAD_ATTEMPTS,),
+        )
+        or 0
+    )
+
+
 def uploader_active(ctx: Any) -> bool:
     return lease.active(ctx, UPLOADER_LEASE_KEY)
 

@@ -10,7 +10,11 @@
 - 抽样（pick_pair_sets）：每个单元总机会相同（权重 ÷ 这个单元的组合数；同一个组下的成员单元合起来只占一份），
   少改过的组合优先，同维度 ×0.15，做过的组合 ×0.2，同一批里选中一次组合 ×0.5、这个单元所在的族（组与它的成员算一族）
   ×0.7；组合太多时改成按权重抽样再核对。must / forbid 限定一组里的处：must 至少有一处满足（小变化的换主体组），
-  forbid 一处都不能满足（其余组）。
+  forbid 一处都不能满足（其余组）。boost 给每处再乘一个倍数（plan.focus_weights：动态、换画法、配色、布局这几类
+  被挑中的机会翻倍）。
+- 删元素（D63，0.6）：一个槽位最多删一处，被删的单元不和别的处重叠（同一单元、组与成员都不行）。
+- 画面丰富度（richness）：中 / 大档、不是文字的单元个数（组和成员都算），不超过 plan.richness.sparse_max 算主体少，
+  不少于 plan.richness.rich_min 算丰富，其余适中；没有单元清单、或开关关着时算适中。
 
 没有清单（画面描述关着、没写成、2026-10-23 前的旧描述）或 plan.unit 设成 fields 时，策划按字段（plan.py 的旧路径）。
 """
@@ -27,7 +31,7 @@ from typing import Any
 from . import fields
 from .config import ConfigError
 from .context import Ctx
-from .stages import profile
+from .stages import known, locks, profile
 
 CANVAS = "canvas"
 UNIT_MODE, FIELD_MODE = "pairs", "fields"
@@ -44,6 +48,10 @@ PICKED_UNIT_DECAY = 0.7
 # 全枚举的组合数上限：超过就按权重抽样再核对（单元很多的图三处组合会到几十万种）
 ENUM_LIMIT = 120_000
 SAMPLE_ATTEMPTS = 400
+# 画面丰富度的缺省阈值：可见单元（中 / 大档、非文字）不超过 3 个算主体少，不少于 15 个算丰富
+SPARSE_MAX = 3
+RICH_MIN = 15
+VISIBLE_SALIENCE = ("large", "medium")
 
 
 def unit_mode(ctx: Ctx) -> str:
@@ -76,11 +84,16 @@ def inventory(ctx: Ctx, analysis_id: str | None) -> list[dict[str, Any]] | None:
     """这份拆解的可变单元（不含整幅）；没有画面描述、或描述里没有 change_units（旧版）时为 None。
 
     类型 / 显著度不认识的单元丢掉；not_applicable 归到在用字段（停用编号按并入的字段算）。
+    S02K 认出来的既有角色单元（角色 / 物件）与作品关联文字（文字单元）带 known：{source, evidence}，策划时每个方向都强制改掉。
+    S02H 认出来的中文字（plan.fission_locks.chinese_text 开着）落在哪个文字单元，那个单元带 chinese_text：[原文]，
+    策划时每个方向都强制改成英文。
     """
     desc = profile.get_description(ctx, analysis_id)
     if not desc or "change_units" not in (desc["result"] or {}):
         return None
     result = desc["result"]
+    flagged = known.flagged(ctx, analysis_id)
+    chinese = locks.chinese_by_unit(locks.for_analysis(ctx, analysis_id))
     names = _member_names(result)
     subject_ids = {
         str(s["object_id"])
@@ -119,9 +132,71 @@ def inventory(ctx: Ctx, analysis_id: str | None) -> list[dict[str, Any]] | None:
                 "members": [names.get(o, o) for o in objects],
                 "not_applicable": denied,
                 "en": str(u.get("en") or ""),
+                # 单元的大类（P13 2026-11-06 起标注：人物 / 动物 / 拟人物件 / 虚构生物、物件的大类）；换主体只在同一大类里换
+                "category": str(u.get("category") or ""),
+                # 单元本身绑定的主题、季节、节日或题材（P13 2026-11-19 起标注；旧描述为空）：改主题叙事时要换成新主题里的对应物
+                "theme_tie": profile.theme_tags(u.get("theme_tie")),
+                **(
+                    {"known": flagged[uid]}
+                    if uid in flagged and u["kind"] in known.KNOWN_KINDS
+                    else {}
+                ),
+                **(
+                    {"chinese_text": chinese[uid]}
+                    if uid in chinese and u["kind"] == locks.TEXT_KIND
+                    else {}
+                ),
             }
         )
     return units
+
+
+def _threshold(ctx: Ctx, key: str, default: int) -> int:
+    raw = ctx.setting(f"plan.richness.{key}", default)
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise ConfigError(f"plan.richness.{key} 要是不小于 0 的整数，现在是 {raw!r}")
+    return raw
+
+
+def richness_enabled(ctx: Ctx) -> bool:
+    """plan.richness.enabled（缺省 false）：按画面丰富度分档（数量、配额按 plan.by_richness 覆盖，增删元素按档开）。"""
+    return bool(ctx.setting("plan.richness.enabled", False))
+
+
+def richness_thresholds(ctx: Ctx) -> tuple[int, int]:
+    """(主体少的上限, 丰富的下限)：plan.richness.sparse_max / rich_min，缺省 3 / 15；上限要小于下限。"""
+    sparse_max = _threshold(ctx, "sparse_max", SPARSE_MAX)
+    rich_min = _threshold(ctx, "rich_min", RICH_MIN)
+    if sparse_max >= rich_min:
+        raise ConfigError(
+            f"plan.richness.sparse_max（{sparse_max}）要小于 rich_min（{rich_min}）"
+        )
+    return sparse_max, rich_min
+
+
+def visible_units(units: list[dict[str, Any]]) -> int:
+    """缩略图里看得见的单元个数：中 / 大档、不是文字的（组和成员都算，十只企鹅的组加成员就是十一个）。"""
+    return sum(
+        1
+        for u in units
+        if u.get("salience") in VISIBLE_SALIENCE and u.get("kind") != "text"
+    )
+
+
+def richness(ctx: Ctx, units: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """这张图的画面丰富度 {level, count, label}：没有单元清单（按字段策划）或开关关着时算适中，count 为 None。"""
+    if units is None or not richness_enabled(ctx):
+        level, count = fields.NORMAL, None
+    else:
+        sparse_max, rich_min = richness_thresholds(ctx)
+        count = visible_units(units)
+        if count <= sparse_max:
+            level = fields.SPARSE
+        elif count >= rich_min:
+            level = fields.RICH
+        else:
+            level = fields.NORMAL
+    return {"level": level, "count": count, "label": fields.RICHNESS_LABELS[level]}
 
 
 def canvas_unit() -> dict[str, Any]:
@@ -137,6 +212,8 @@ def canvas_unit() -> dict[str, Any]:
         "members": [],
         "not_applicable": {},
         "en": "",
+        "category": "",
+        "theme_tie": [],
     }
 
 
@@ -155,8 +232,29 @@ def _pair(unit: dict[str, Any], info: dict[str, Any], tier: str) -> dict[str, An
         "parent": unit.get("parent"),
         "objects": frozenset(unit["object_ids"]),
         "members": unit["members"],
+        "category": unit.get("category") or "",
+        "theme_tie": list(unit.get("theme_tie") or []),
         "region": fields.region(fid),
         "tier": tier,
+    }
+
+
+def forced_pair(
+    unit: dict[str, Any], info: dict[str, Any], reason: str
+) -> dict[str, Any]:
+    """强制要改的一处（既有角色单元的换主体、中文字改英文）：和组合池里的处同样的形状，另带 forced（原因）与
+    known（出处、特征）；文字单元里有中文字时另带 chinese_text（原文）。
+
+    不看单元否决和显著度：这一处不是挑出来的，是必须改的。"""
+    return {
+        **_pair(unit, info, unit["salience"]),
+        "forced": reason,
+        "known": dict(unit.get("known") or {}),
+        **(
+            {"chinese_text": list(unit["chinese_text"])}
+            if unit.get("chinese_text")
+            else {}
+        ),
     }
 
 
@@ -230,7 +328,14 @@ def slot_ok(pairs: list[dict[str, Any]], *, units_present: bool = True) -> bool:
     """这几处能不能放进一个槽位（小变化两处 / 三处组合三处）。"""
     if units_present and sum(p["unit_id"] == CANVAS for p in pairs) > 1:
         return False
+    if sum(fields.is_remove(p["field_id"]) for p in pairs) > 1:
+        return False
     for p, q in itertools.combinations(pairs, 2):
+        if fields.is_remove(p["field_id"]) or fields.is_remove(q["field_id"]):
+            # 删掉的单元整个没了：它和组、成员上都不能再有别的改动
+            if p["unit_id"] != CANVAS and q["unit_id"] != CANVAS and _overlap(p, q):
+                return False
+            continue
         if p["unit_id"] == CANVAS or q["unit_id"] == CANVAS:
             # 整幅字段的互斥对整个槽位生效：整体配色和任何一处单元配色都不同槽
             if p["key"] == q["key"] or _conflict(p, q):
@@ -375,10 +480,12 @@ def pick_pair_sets(
     legacy_done: set[frozenset] | None = None,
     must: PairTest | None = None,
     forbid: PairTest | None = None,
+    boost: Callable[[dict[str, Any]], float] | None = None,
 ) -> list[list[dict[str, Any]]]:
     """随机挑 count 组、每组 size 处：只挑合法的组合（slot_ok），同一批不重复。
 
-    must：每组至少一处满足（如「是换主体」）；forbid：每组一处都不能满足。基础权重仍按整个池算。"""
+    must：每组至少一处满足（如「是换主体」）；forbid：每组一处都不能满足。基础权重仍按整个池算。
+    boost：每处基础权重再乘的倍数（不给就是 1）。"""
     if count <= 0 or len(pool) < size:
         return []
     used, legacy_used = used or Counter(), legacy_used or Counter()
@@ -388,6 +495,8 @@ def pick_pair_sets(
     if len(allowed) < size or (must and not anchors):
         return []
     base = _base_weights(pool, used, legacy_used)
+    if boost is not None:
+        base = [w * boost(p) for w, p in zip(base, pool)]
     if math.comb(len(allowed), size) > ENUM_LIMIT:
         return _sample_sets(
             pool,
@@ -498,7 +607,8 @@ def pair_label(pair: dict[str, Any]) -> str:
 
 
 def unit_for_prompt(pair: dict[str, Any]) -> dict[str, Any]:
-    """给 P05 的单元信息：整幅只写名字；单元写类型、显著度、成员（对象编号可在 reference_profile 里查到细节）。"""
+    """给 P05 的单元信息：整幅只写名字；单元写类型、显著度、成员（对象编号可在 reference_profile 里查到细节），
+    标了大类的带 category（换主体只在同一大类里换），绑定了主题的带 theme_tie（换主体、换皮都不把它带离这个主题）。"""
     if pair["unit_id"] == CANVAS:
         return {"name": pair["unit_name"], "kind": CANVAS}
     return {
@@ -507,13 +617,21 @@ def unit_for_prompt(pair: dict[str, Any]) -> dict[str, Any]:
         "salience": pair["salience"],
         "object_ids": sorted(pair["objects"]),
         "members": pair["members"],
+        **({"category": pair["category"]} if pair.get("category") else {}),
+        **({"theme_tie": list(pair["theme_tie"])} if pair.get("theme_tie") else {}),
     }
 
 
 def unit_overview(units: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """批次里记下当时的单元清单（追溯用）。"""
+    """批次里记下当时的单元清单（追溯用）；绑定了主题的另带 theme_tie。"""
     return [
-        {k: u[k] for k in ("unit_id", "name", "kind", "salience", "key", "parent")}
+        {
+            **{
+                k: u[k]
+                for k in ("unit_id", "name", "kind", "salience", "key", "parent")
+            },
+            **({"theme_tie": list(u["theme_tie"])} if u.get("theme_tie") else {}),
+        }
         for u in units
     ]
 
@@ -526,5 +644,26 @@ def missing_inventory(ctx: Ctx) -> list[str]:
         " ON d.analysis_id = s.latest_analysis_id WHERE s.status != 'blocked' ORDER BY s.seed_id"
     ):
         if '"change_units"' not in (row["result_json"] or ""):
+            out.append(row["seed_id"])
+    return out
+
+
+def missing_theme_tags(ctx: Ctx) -> list[str]:
+    """有可变单元清单、但画面描述是 2026-11-19 前写的（没有 theme_tie）的参考图：主题叙事槽位不带 theme_bound，
+    主题大改只靠合理性复核兜底；归档了的不列。"""
+    from . import shelf  # 归档模块依赖任务视图，放到用时再导入
+
+    archived = shelf.archived_seeds(ctx)
+    out = []
+    for row in ctx.db.q(
+        "SELECT s.seed_id, d.result_json FROM seeds s JOIN seed_descriptions d"
+        " ON d.analysis_id = s.latest_analysis_id WHERE s.status != 'blocked' ORDER BY s.seed_id"
+    ):
+        text = row["result_json"] or ""
+        if (
+            '"change_units"' in text
+            and '"theme_tie"' not in text
+            and row["seed_id"] not in archived
+        ):
             out.append(row["seed_id"])
     return out

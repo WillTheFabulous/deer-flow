@@ -17,6 +17,7 @@ from . import (
     bg,
     candidates,
     directions,
+    dna as dnamod,
     feishu_table,
     images,
     labels,
@@ -26,6 +27,7 @@ from . import (
     scenes,
     shelf,
     store,
+    table_links,
     tasks,
 )
 from .context import Ctx
@@ -36,6 +38,7 @@ from .stages.common import (
     EDIT_LABEL,
     EDIT_SUFFIX,
     MODE_LABELS,
+    fanout_models,
     fanout_slots,
     get_family,
     model_label,
@@ -147,6 +150,13 @@ DROP_REASON_LABELS = {
     "duplicate_slot": "同一个槽位出了两个",
     "slot_mismatch": "没把槽位里的字段都改到",
     "duplicate_swap": "同一批里换成了同一个主体",
+    "duplicate_technique": "同一批里换成了同一种画法",
+    "duplicate_palette": "同一批里换成了同一种色彩基调",
+    "known_not_swapped": "没把既有角色换掉",
+    "low_coverage": "其余单元改得不够（覆盖改动）",
+    "theme_conflict": "带主题的单元没处理（主题大改）",
+    "coherence_rejected": "合理性复核不过",
+    "chinese_text_left": "中文字没改成英文",
     "combo_mismatch": "组合没凑齐两个不同维度的可变字段",
     # 梳理字段（2026-10-16）之前的丢弃原因，旧批次还会显示
     "outside_variable_domains": "超出系列变化域",
@@ -225,6 +235,8 @@ _STATUS_LABELS = {
 
 _REASON_CHARS = 160
 _ITEM_CHARS = 120
+# 质检只记不修时模型原本的判定（选款卡「质检抽检」一行）
+_QC_OBSERVED_LABELS = {"repair": "需修复", "reject": "淘汰", "needs_review": "存疑"}
 _THUMB_SIDE = 512
 
 
@@ -328,7 +340,8 @@ def _review_type_counts(ctx: Ctx) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------- 工作台
 
 
-def dashboard(ctx: Ctx) -> dict[str, Any]:
+def dashboard(ctx: Ctx, viewer: str | None = None) -> dict[str, Any]:
+    """viewer 是看这张卡的人（open_id，可带 feishu:），「选款表」按钮按他给链接（table_links）。"""
     snap = report.snapshot(ctx)
     lines: list[str] = []
     if snap["paused"]:
@@ -389,8 +402,8 @@ def dashboard(ctx: Ctx) -> dict[str, Any]:
         "worker_alive": bool(worker and worker.get("alive")),
         "trial_active": trial["active"],
         "schedule_enabled": bool(ctx.setting("schedule.enabled", True)),
-        # 选款表（飞书多维表格）建好后，固定按钮里多一个「选款表」直接打开它
-        "table_url": feishu_table.table_url(ctx),
+        # 固定按钮里的「选款表」：看卡的人这周最近一次上传那天的候选表，没有就今天的仪表盘
+        "table_url": table_links.selection_url(ctx, viewer),
         **_guidance(ctx, snap, review_types),
     }
 
@@ -730,6 +743,13 @@ def review_view(ctx: Ctx, item: dict[str, Any]) -> dict[str, Any]:
     if kind == "asset_selection":
         if payload.get("qc_unchecked"):
             lines.append("未经质检：" + _clip(payload["qc_unchecked"], _ITEM_CHARS))
+        if payload.get("qc_observed"):
+            # 质检只记不修（qc.observe_only）：模型判了修复 / 淘汰 / 存疑，图照常进选款，这里标出来给人看
+            lines.append(
+                "质检抽检：观察判定「"
+                + _QC_OBSERVED_LABELS.get(payload["qc_observed"], payload["qc_observed"])
+                + "」，未自动修复"
+            )
         if payload.get("qc_flags"):
             lines.append(
                 "质检存疑：" + _clip("；".join(payload["qc_flags"]), _REASON_CHARS)
@@ -947,7 +967,13 @@ def _seed_subjects(ctx: Ctx, seed_id: str) -> str:
 
 
 def _slots_text(ctx: Ctx, task_type: str | None = None) -> str:
-    """一个方向出几张图：「6 张图（3 个模型 × 图生图 / 图生图 Edit）」；小变化按 small_change_modes。"""
+    """一个方向出几张图：「6 张图（3 个模型 × 图生图 / 图生图 Edit）」；小变化按 small_change_modes。
+
+    写了 plan.mode_ratio 时小变化以外的方向只出抽中的那一种：「1 张图（文生图或图生图）」。
+    """
+    if task_type != "small" and dnamod.mode_ratio(ctx) is not None:
+        counts = sorted({len(fanout_slots(ctx, [m])) for m in ("t2i", "i2i")})
+        return f"{' 或 '.join(map(str, counts))} 张图（{len(fanout_models(ctx))} 个模型 · 文生图或图生图）"
     slots = fanout_slots(ctx, variant_modes(ctx, {"task_type": task_type}))
     models = len({model.removesuffix(EDIT_SUFFIX) for _, model, _ in slots})
     kinds = [MODE_LABELS[m] for m in ("t2i", "i2i") if any(s[2] == m for s in slots)]
@@ -1017,10 +1043,16 @@ def directions_view(ctx: Ctx, batch_id: str) -> dict[str, Any]:
     by_unit = any(
         isinstance(b, dict) and b.get("unit_id") for c in smalls for b in c["brief"]
     )
+    # 2026-11-06 起带覆盖改动（plan.coverage）：两处锚点之外其余看得见的单元也各改至少一处
+    covered = any(c.get("coverage") for c in cands)
     small_fields = (
         "两个字段" if any(len(c["brief"]) > 1 for c in smalls) else "一个字段"
     )
-    if by_unit:
+    if by_unit and covered:
+        small_head = "按可变单元策划"
+        small_how = "两处锚点 + 其余单元换皮：每处是一个单元上的一个字段，其余看得见的单元也各改一处"
+        small_section = "两处锚点 + 其余单元换皮"
+    elif by_unit:
         small_head = "按可变单元策划"
         small_how = "改两处：每处是一个单元上的一个字段，单元里的成员一起改"
         small_section = "改两处（单元·字段）"
@@ -1096,7 +1128,11 @@ def directions_view(ctx: Ctx, batch_id: str) -> dict[str, Any]:
                 if tiered
                 else None,
                 "tag": tag.split(" · ", 1)[1] if tiered and " · " in tag else tag,
-                "lines": [brief_line(b) for b in c["brief"]],
+                # 2026-11-06 起方向带构思（concept）：放在改动之前，一句话知道这是改成什么样的一组
+                "lines": (
+                    [f"构思：{_clip(c['concept'], _ITEM_CHARS)}"] if c.get("concept") else []
+                )
+                + [brief_line(b) for b in c["brief"]],
                 "keep": "" if small else c["keep"],
                 "picked": c["picked"],
                 "state": state,
@@ -1495,7 +1531,9 @@ def tasks_view(
         "hint": "一张参考图一个任务。出图是选中的方向出完了几个；选款只显示待选 / 选中张数，不影响完成。"
         "方向确认后「候选表」里就按出图张数占好了行（未生成），出图后原行补上图。选款在候选表里勾店铺："
         "勾了 5 分钟后自动定为选中、出套图（场景图）、上架（5 分钟内取消勾算撤销）；"
-        "看完这一批点「选款完成」（或勾表最上面那一行）：勾上的算选中、没勾的算没选中（刚进表的新图留到下次），表名改成【选款完成】。"
+        "候选表表名前面是出图进度：【未出完】【未出完·已选N张】【已出完】【已出完·已选N张】。"
+        "看完这一批点「选款完成」（或勾表最上面那一行）：勾上的算选中、没勾的算没选中（刚进表的新图留到下次），"
+        "图都出完时表名是【已出完·选款完成】。"
         "每个批次出完打一个交付包（每款一个文件夹），点「交付包 B…」下载，下载后点「B… 已下载」"
         "（或勾候选表最上面那一行），任务从「套图完成」到「套图已下载」。"
         "已完成的任务可以写一句这次想要的方向（可不填），点「继续裂变」再策划一轮。"
@@ -1754,6 +1792,8 @@ def history_view(
         head = f"**{batch['batch_id']}**　{_local_time(ctx, batch['created_at'])} · {_status('batches', batch['status'])}"
         if batch.get("derived_from"):
             head += f" · 二次大变化（底图来自 {batch['derived_from']}）"
+        if batch.get("dna_backfill_of"):
+            head += f" · 补 Pattern DNA（{batch['dna_backfill_of']} 策划时没编成）"
         if batch["jobs"]:
             head += f" · 选了 {batch['jobs']} 个，出完 {batch['jobs_done']} 个"
         bundle = bundles.get(batch["batch_id"])
@@ -2089,9 +2129,14 @@ def _scene_line(row: dict[str, Any] | None) -> str:
 
 
 def gallery(
-    ctx: Ctx, *, batch_id: str | None = None, offset: int = 0, limit: int = 3
+    ctx: Ctx,
+    *,
+    batch_id: str | None = None,
+    offset: int = 0,
+    limit: int = 3,
+    viewer: str | None = None,
 ) -> dict[str, Any]:
-    """人工选中的款（选款审核点了「选中」），带缩略图，按选中时间倒序。"""
+    """人工选中的款（选款审核点了「选中」），带缩略图，按选中时间倒序。viewer 同 dashboard。"""
     where, params = _APPROVED_SQL, []
     if batch_id:
         where += " AND j.batch_id = ?"
@@ -2146,8 +2191,8 @@ def gallery(
         "limit": limit,
         "batch_id": batch_id,
         "items": items,
-        # 选款表（飞书多维表格）建好后，渠道给一个「打开选款表」链接按钮
-        "table_url": feishu_table.table_url(ctx),
+        # 「打开选款表」链接按钮：同工作台的「选款表」
+        "table_url": table_links.selection_url(ctx, viewer),
     }
 
 

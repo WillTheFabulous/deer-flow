@@ -1,6 +1,7 @@
 """上架素材（2026-10-28）：把一款最近一套出完的套图转成妙手要的 10 张上架图，和原 Windows 流程逐项一致。
 
-- 图位：mooya 交付清单（scene_files）是交付工作台导出的顺序（001–002 是 04 / 05 那一对，先后按包抽签；
+- 图位：mooya 交付清单（scene_files）是交付工作台导出的顺序（001–002 是 04 / 05 那一对，05 沙发搭毯在前当主图，
+  2026-11-04 前建的旧包按包抽签、可能 04 在前；
   003–007 其余点缀；008 适用场景；009 机洗；010 尺码图）。人工上架的款（10-28 读了 8 个线上款）把尺码图挪到第 3 张，
   其余照清单先后，所以上架顺序 = 1–2 那一对、3 尺码图、4–8 其余点缀、9 适用场景、10 机洗。
   校验（`temu.images.check_slots`，缺省开）：正好 10 张，清单最后一张是尺码图（role insert），1–2 是 04 / 05，8 / 9 是 08 / 07；
@@ -77,8 +78,10 @@ def to_listing_jpeg(data: bytes) -> bytes:
 
 
 def _delivery(ctx: Ctx, set_id: str) -> list[dict[str, Any]]:
-    """交付清单 + 每张的方案 id（scene_images.plan_id；尺码图等插入图没有）。"""
-    return [
+    """交付清单 + 每张的方案 id（scene_images.plan_id；尺码图等插入图没有）。
+    包里换成派生版本的场景图（2D 标签的加字副本等：mooya 清单里是 `file-<id>`，role / title 照来源图给）
+    拉回来时没有方案 id：按同一套里标题唯一相同的管线场景图认（mooya `assets.plan_of` 按来源图认，口径一致）。"""
+    files = [
         dict(r)
         for r in ctx.db.q(
             "SELECT f.seq, f.image_id, f.file_name, f.role, f.title, i.plan_id, i.path, i.rev"
@@ -87,6 +90,25 @@ def _delivery(ctx: Ctx, set_id: str) -> list[dict[str, Any]]:
             (set_id,),
         )
     ]
+    if any(not f.get("plan_id") and f.get("role") == "scene" for f in files):
+        plans = _plans_by_title(ctx, set_id)
+        for f in files:
+            if not f.get("plan_id") and f.get("role") == "scene":
+                f["plan_id"] = plans.get((f.get("title") or "").strip())
+    return files
+
+
+def _plans_by_title(ctx: Ctx, set_id: str) -> dict[str, str]:
+    """{标题: 方案 id}：这一套的管线场景图里标题只对应一个方案的（重名的不认，免得认错）。"""
+    seen: dict[str, set[str]] = {}
+    for r in ctx.db.q(
+        "SELECT title, plan_id FROM scene_images WHERE set_id = ? AND role = ? AND plan_id IS NOT NULL",
+        (set_id, "scene"),
+    ):
+        title = (r["title"] or "").strip()
+        if title and r["plan_id"]:
+            seen.setdefault(title, set()).add(r["plan_id"])
+    return {title: next(iter(plans)) for title, plans in seen.items() if len(plans) == 1}
 
 
 def slot_problems(files: list[dict[str, Any]]) -> list[str]:
@@ -148,8 +170,8 @@ def current(ctx: Ctx, asset_id: str) -> dict[str, Any] | None:
     return found if found and found.get("prepared_at") else None
 
 
-def readiness(ctx: Ctx, asset_id: str) -> str | None:
-    """还不能准备上架素材的原因；None = 可以准备。"""
+def readiness(ctx: Ctx, asset_id: str, *, slots: bool = True) -> str | None:
+    """还不能准备上架素材的原因；None = 可以准备。slots=False 不查图位（mooya 上架时交给 mooya 建单预检）。"""
     row = scenes.latest_sets(ctx, [asset_id]).get(asset_id)
     if row is None:
         return "还没出套图"
@@ -161,7 +183,7 @@ def readiness(ctx: Ctx, asset_id: str) -> str | None:
         return "这套套图是在旧租户（platform_internal）出的，取不到带字标的图；重出套图后再上"
     if not store.oss_enabled(ctx):
         return "上架要开 OSS（storage.backend: oss），妙手要能下载到图"
-    problems = slot_check(ctx, row["set_id"])
+    problems = slot_check(ctx, row["set_id"]) if slots else []
     if problems:
         return "图位对不上：" + "；".join(problems)
     return None

@@ -9,6 +9,8 @@
 - 「选中」是人的输入，「选款结果」是程序写的结论（手改不算），两列在表头都带说明；2026-10-22 前建的表里
   「选款结果」叫「状态」，同步时改名、补说明（`_sync_fields`），没改成之前照旧按「状态」写。
 - 「没选原因」（多选，人填，2026-10-26 加）：验收读勾选时一起读，判了不要的图有原因的记进 selection_reasons（reasons.py）。
+- 「2D 标签」（勾选框，人填，2026-11-10 加，列版本 6）：选款时和店铺一起勾，选中那一刻读出、记进 selection_options，
+  勾了的款套图交 mooya 的 2D 预设（label2d.py）。只勾它不算选中；按钮行 / 交付包行上勾它算点了按钮。
 - 验收（`podctl table accept --seed S01`）：回读这张表的勾选，选款还开着的勾上算选中、没勾算不要（和在聊天框里点一样）；
   没勾的只有验收前就在表里、进选款也满 FRESH_MINUTES 分钟才算不要，其余是人多半还没看到的新图，留到下次；
   聊天框里已经定了的以聊天框为准；还没进表的留到下次。验收完不打包下载：选中的款接着交给 mooya 出套图（scenes.py）。
@@ -17,20 +19,27 @@
   多维表格记录变更事件经网关转来（`podctl table control`），巡检再回读一遍兜底；勾上后取消勾选，按种类处理：
   先出套图 / 选款完成拉起后台（选款完成要等确认过的方向全部出完图），交付包行当场标已下载（packages.py）。
   2026-10-26 前建在表最底下的「▶ 选款完成」控制行（candidate_controls）同步时搬成表顶的按钮行，记录不动。
+- 原图案行（table.original_row，缺省开，2026-11-04 用户定）：按钮行下面一行「【原图】S01 名字」，缩略图是这个任务的原图案
+  （提取过平面图案就是图案，否则是上传的参考图，stages.common.reference_path），「类型」是「原图」，画册「待选」靠它筛进来、
+  按「排序」排第一张，方便和候选图对照。记在 candidate_actions（kind = original），但不是按钮：勾了也不处理，验收、店铺勾、
+  套图都不碰它；图案重新提取或任务改名时这一行跟着改（缩略图重传）。
 - 预留行（table.reserve_rows）：方向确认后按出图槽位先占好行，选款结果「未生成」；图进选款时在原行补上图（待选），
   方向出完了这个槽位也没图是「没出成」；修改出的新版本另起一行。这两种行没有图，验收和先出套图都不碰。
 - 排序：所有默认视图按隐藏的「排序」列升序排（views.py），程序给每一行算好位置（order_*、_layout），
-  只写变了的：按钮行 → 待下载的交付包行 → 它们批次的套图行 → 候选行（新批次在前，同一批次按方向、出图槽位）
+  只写变了的：按钮行 → 原图案行 → 待下载的交付包行 → 它们批次的套图行 → 候选行（新批次在前，同一批次按方向、出图槽位）
   → 标了已下载的交付包行连同这个批次的套图行沉到最底。
 - 「套图交付包」列（开着交付包时）：每一行（候选行和套图行）写这一行所在批次的交付包链接（packages.py），
   包重打 / 续签 / 删掉时同一批次的行一起改。新建的表放第 2 列；之前建的表补在最后一列（接口改不了表里的列序），
   默认视图里它和另两个下载链接一起摆在「选中」后面（LAYOUT）。
-- 默认视图与表名前缀（table.views，views.py，视图版本 6）：第一个视图是表格「全部」（所有行，按钮行、交付包行、
+- 默认视图与表名前缀（table.views，views.py，视图版本 12）：第一个视图是表格「全部」（所有行，按钮行、交付包行、
   套图行和预留行也在，开头是素材、缩略图、「选中」和三个下载链接，其余列照原来的先后），接着是画册「全部画册」（有图的
-  原图行，卡片上多一个选款结果）、「已选中」（选中的原图，卡片上是「选中」或店铺勾、货号、改了什么、类型、出图方式）和
-  「待选」（还没选过的图）；程序给的链接打开「待选」；
-  表名前面写选款进度：没前缀 = 还没选过，「【已选N款】」= 选了 N 款、还没点选款完成，「【选款完成】」= 点过选款完成，
-  「【有新图】」= 点过选款完成后又进了新图。
+  原图行，卡片上多一个选款结果）、「已选中」（选中的原图和待选里已经勾了的，按公式列「算已选」筛，卡片上是「选中」或店铺勾、货号、改了什么、类型、出图方式）、
+  「待选」（还没选过的图，第一张是原图案行），有店铺列时最后是每家店一个「N店已选」（勾了这家店的原图，直接按勾选框筛、勾上
+  立刻出现，套图行不在，卡片上是这家店的勾和「2D 标签」）；
+  程序给的链接打开「待选」；
+  表名前面写出图进度和选款进度（2026-11-03，11-04 改）：「【未出完】」「【未出完·已选N张】」= 还有确认过的方向没出完，
+  「【已出完】」「【已出完·已选N张】」= 都出完了；点过选款完成、没有待选是「【未出完·选款完成】」「【已出完·选款完成】」，
+  点过之后又有待选是「【未出完·有新图】」「【已出完·有新图】」。
 - 归档（shelf.py）：任务归档后这张表挪进「已归档」文件夹，调出后挪回根目录（_sync_shelf，只在状态变化时挪一次）。
 - 和选款表同步共用租约，同一时刻只有一个进程写表格。
 """
@@ -42,6 +51,7 @@ import copy
 import datetime as dt
 import json
 import time
+import uuid
 from collections import defaultdict
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -55,6 +65,7 @@ from . import (
     feishu,
     feishu_table,
     images,
+    label2d,
     lease,
     listing,
     packages,
@@ -68,7 +79,15 @@ from . import (
 from .context import Ctx
 from .oss import OSSError
 from .db import log_event
-from .stages.common import MODE_LABELS, StageError, model_label, seed_name, slot_mode
+from .stages.common import (
+    MODE_LABELS,
+    StageError,
+    model_label,
+    reference_path,
+    seed_name,
+    slot_mode,
+    task_label,
+)
 from .stages.plan import (
     asset_label,
     asset_label_of,
@@ -114,6 +133,12 @@ FRESH_MINUTES = 10
 CHECK_FIELD = "选中"
 STATE_FIELD = "选款结果"
 OLD_STATE_FIELD = "状态"
+# 「类型」：候选行是小变化 / 大变化，原图案行是「原图」（画册「待选」按它把原图案行筛进来）
+TYPE_FIELD = "类型"
+TYPE_ORIGINAL = "原图"
+TYPE_OPTIONS = ("小变化", "大变化", TYPE_ORIGINAL)
+# 画册「待选」除了待选的图再放进来的行：(列名, 选项)
+ORIGINAL_PICK = (TYPE_FIELD, TYPE_ORIGINAL)
 CHECK_HELP = (
     "要的打勾。看完这一批在最上面「▶ 选款完成」那一行打勾（或在任务列表点「选款完成」）：勾上的算选中，出了图没勾的算没选中"
     f"（进选款不到 {FRESH_MINUTES} 分钟、或这次才进表的，没勾就留到下次）。已经定了的行再改勾不算。"
@@ -130,14 +155,17 @@ REASON_HELP = (
 )
 # 列名和说明已经跟上的候选表：{"done": [table_id], "versions": {table_id: 版本}, "attempts": {table_id: 失败次数},
 # "error": 最近的原因}。版本 2（2026-10-23）：「选中」说明加了控制行，补上套图三列；版本 3（2026-10-26）：补上「没选原因」；
-# 版本 4（2026-10-26）：补上「排序」列，「选款结果」补「未生成」「没出成」，两列说明改成按钮在最上面
+# 版本 4（2026-10-26）：补上「排序」列，「选款结果」补「未生成」「没出成」，两列说明改成按钮在最上面；
+# 版本 5（2026-11-04）：「类型」补「原图」（原图案行用，「待选」画册按它筛进来）；
+# 版本 6（2026-11-10）：补上「2D 标签」（label2d.SINCE；之前的表补在最后，视图版本 10 摆到店铺列后面）
 FIELDS_META_KEY = "candidates.fields"
-FIELDS_VERSION = 4
+FIELDS_VERSION = 6
 DATA_NOT_CHANGE = 1254606
 # 「选中」「选款结果」和店铺列的说明（candidates.help 记每张表改到哪一版）：2 = 2026-10-30 去掉「选中的先出套图」、
-# 勾店铺 5 分钟后自动走、「选款完成」随时能点
+# 勾店铺 5 分钟后自动走、「选款完成」随时能点；3 = 2026-11-03 店铺列写明取消勾去店、全去掉改没选中；
+# 4 = 2026-11-04 店铺列写明勾上马上出现在「已选中」「N店已选」
 HELP_META_KEY = "candidates.help"
-HELP_VERSION = 2
+HELP_VERSION = 4
 HELP_TABLES_PER_SYNC = 10
 
 # 按钮行（表最上面）：在它的「选中」打勾 = 点了这个按钮。2026-10-30 起只留「选款完成」（随时能点，是标记）；
@@ -147,8 +175,8 @@ DISPATCH_HELP = "勾上的、已经出了图的款定为选中，交给 mooya �
 CONTROL_TEXT = "▶ 选款完成：看完这一批后在这一行的「选中」打勾，标记选款完成"
 CONTROL_HELP = (
     "随时能点：勾上的算选中（接着出套图、上架），出了图没勾的算没选中"
-    f"（进选款不到 {FRESH_MINUTES} 分钟、或这次才进表的留到下次）；表名改成【选款完成】，"
-    "选中的款都上架后自动归档；之后又出了新图表名是【有新图】"
+    f"（进选款不到 {FRESH_MINUTES} 分钟、或这次才进表的留到下次）；点完表名是【已出完·选款完成】（还在出图是"
+    "【未出完·选款完成】），选中的款都上架后自动归档；之后又有新图表名是【…·有新图】，再点一次回到选款完成"
 )
 PACKAGE_ROW_TEXT = "▶ 交付包 {batch}（{items} 款）：下载后在这一行的「选中」打勾"
 PACKAGE_ROW_WAIT = "交付包 {batch}：套图还在出，出完自动打包"
@@ -162,7 +190,12 @@ DISPATCH_NOTE = "候选表提前出套图"
 KIND_DISPATCH = "dispatch"
 KIND_ACCEPT = "accept"
 KIND_PACKAGE = "package"
+# 原图案行（模块说明）：和按钮行记在一起、一起建改删，但不是按钮，勾了不处理
+KIND_ORIGINAL = "original"
 ACTION_LABELS = {KIND_DISPATCH: "提前出套图", KIND_ACCEPT: "验收"}
+ORIGINAL_TEXT = "【原图】{label}"
+ORIGINAL_NOTE_PATTERN = "原图案：参考图提取出的平面图案，候选图都照它改；放在最前面方便对照，不用勾"
+ORIGINAL_NOTE_UPLOAD = "原图：上传的参考图（这个任务没提取平面图案）；放在最前面方便对照，不用勾"
 # 表顶的行、各行的「排序」写不成的候选表：{"attempts": {table_id: 失败次数}, "error": 最近的原因}
 ACTIONS_META_KEY = "candidates.actions"
 ORDERS_META_KEY = "candidates.orders"
@@ -180,6 +213,7 @@ ORDER_FIELD = "排序"
 ORDER_HELP = "程序自动填，表按这一列排：按钮在最上面，下载过的交付包沉到最底下。不用改"
 ORDER_DISPATCH = 10
 ORDER_ACCEPT = 20
+ORDER_ORIGINAL = 30
 ORDER_PACKAGE = 100
 ORDER_SCENE = 100_000
 ORDER_CANDIDATE = 10_000_000
@@ -191,6 +225,8 @@ SCENE_LINK_FIELD = "下载套图"
 NOTE_FIELD = "备注"
 # 回读按钮行拿不到修改人时（巡检兜底、事件里没有操作人）记在确认人上的名字
 CONTROL_BY = "feishu:候选表"
+# 记录变更事件的操作人是应用机器人自己（程序以应用身份写格子也会发事件）：整批不处理，网关记下它、以后不再转
+PROGRAM_EVENT_NOTE = "机器人自己写的格子（程序的改动），不当成人操作"
 PACKAGE_FIELD = "套图交付包"
 PACKAGE_HELP = (
     "程序自动填，手改不算。这一行所在批次的交付包：选中的款出完套图后打的包，"
@@ -199,15 +235,28 @@ PACKAGE_HELP = (
 )
 # 已经有「套图交付包」列的候选表：{"done": [table_id], "attempts": {table_id: 失败次数}, "error": 最近的原因}
 PACKAGE_META_KEY = "candidates.package_field"
-# 已经建好默认视图的候选表：{"done": {table_id: {all, all_gallery, picked, pending}}, "versions": {table_id: 视图版本},
-# "attempts": {table_id: 失败次数}, "error": …}（视图版本 5 没有 all_gallery，之前 done 里是 {pending, all, gallery}）
+# 已经建好默认视图的候选表：{"done": {table_id: {all, all_gallery, picked, pending, "store:<列名>"…}},
+# "versions": {table_id: 视图版本}, "attempts": {table_id: 失败次数}, "error": …}（视图版本 5 没有 all_gallery，
+# 之前 done 里是 {pending, all, gallery}；版本 7 起每家店一个画册）
 VIEWS_META_KEY = "candidates.views"
 # 版本 2（2026-10-26）：「待选」也看未生成的预留行，「看图」只看待选，三个视图都按「排序」排；
 # 版本 3（2026-10-27）：表格视图的下载列挪到前面、「看图」卡片字段定下来（LAYOUT）；
 # 版本 4（同日）：版本 3 把可见列接口给的列名当成字段 id，表格视图没摆上（画册摆好了），再摆一次；
 # 版本 5（2026-10-30 用户定）：表格「全部」+ 画册「已选中」+ 画册「待选」（views.ensure_candidate_views 就地改）；
-# 版本 6（同日）：「全部」后面加画册「全部画册」（有图的原图行，不放套图行），已有的画册依次改名挪位置
-VIEWS_VERSION = 6
+# 版本 6（同日）：「全部」后面加画册「全部画册」（有图的原图行，不放套图行），已有的画册依次改名挪位置；
+# 版本 7（2026-11-03 用户定）：再加每家店一个画册「1店已选」…（卡片只有这家店的勾，取消勾就是从这家店去掉）；
+# 版本 8（2026-11-04 用户定）：画册「待选」也放「类型」是「原图」的原图案行（第一张就是原图案，方便对照）
+# 版本 9（2026-11-04 用户定）：「已选中」「N店已选」按勾筛（公式列「算已选」，勾上马上出现，犹豫期里「待选」也还在）
+# 版本 10（2026-11-10 用户定）：「2D 标签」摆到店铺列后面（表格「全部」和三个画册的卡片；「N店已选」不放）
+# 版本 11（2026-11-10 用户定）：「算已选」里的勾选框直接当条件（版本 9 写的 =TRUE 在飞书里不成立，勾上要等犹豫期过了才出现）；
+# 「N店已选」直接按勾选框筛（这家店勾着且选款结果不为空，套图行不在）；人手改过的「已选中」「N店已选」筛选一起改回来
+# 版本 12（2026-11-11 用户定）：「N店已选」的卡片在这家店的勾后面也放「2D 标签」（只摆卡片，不重写筛选，见 _FILTERS_SINCE）
+VIEWS_VERSION = 12
+# 从这一版起前四个视图就是现在这一套：更早的表就地改，这一版以后的只补店铺画册、重摆列和卡片
+_BOARDS_SINCE = 6
+# 从这一版起「已选中」「待选」「N店已选」的筛选就是现在这套：更新的版本（12 只改「N店已选」的卡片）和补店铺画册时
+# 不再重写已有画册的筛选，人手改过的不改回（2026-11-11 用户定）；新建的店铺画册照样写
+_FILTERS_SINCE = 11
 # 画册「全部画册」看的选款结果：有图的原图行（不放「未生成」「没出成」的空行；套图行、表顶几行的选款结果是空的）
 ALL_GALLERY_OPTIONS = [
     STATE_PENDING,
@@ -216,14 +265,32 @@ ALL_GALLERY_OPTIONS = [
     STATE_CHANGED,
     STATE_DISMISSED,
 ]
-# 表名前面的选款状态（table.views 开着时）：没前缀 = 还没选过；【已选N款】= 选了 N 款、还没点「选款完成」；
-# 【选款完成】= 点过「选款完成」、没有待选；【有新图】= 点过「选款完成」之后又进了新图
-MARK_DONE = "【选款完成】"
-MARK_NEW = "【有新图】"
+# 表名前面的出图进度和选款进度（table.views 开着时，2026-11-03 用户定，11-04 改）：还有确认过的方向没出完 →【未出完】，
+# 选了 N 张 →【未出完·已选N张】；都出完了 →【已出完】，选了 N 张 →【已出完·已选N张】。点过「选款完成」、没有待选
+# →【未出完·选款完成】/【已出完·选款完成】；点过之后又有待选（新出的图、点的时候刚进表没判的）→【…·有新图】，
+# 再点一次判完待选回到选款完成。继续裂变出了新方向回到【未出完…】
+MARK_UNFINISHED = "【未出完】"
+MARK_FINISHED = "【已出完】"
+MARK_FINISHED_DONE = "【已出完·选款完成】"
+MARK_UNFINISHED_DONE = "【未出完·选款完成】"
+MARK_FINISHED_NEW = "【已出完·有新图】"
+MARK_UNFINISHED_NEW = "【未出完·有新图】"
 
 
-def mark_picked(count: int) -> str:
-    return f"【已选{count}款】"
+def mark_picked(count: int, finished: bool) -> str:
+    return f"【{'已出完' if finished else '未出完'}·已选{count}张】"
+
+
+def mark_for(*, finished: bool, picked: int, accepted: bool, pending: int) -> str:
+    """一张候选表表名前面的标记：点过「选款完成」的，没有待选是「选款完成」、又有待选是「有新图」；没点过的看选了几张。
+    前半是出图进度（已出完 / 未出完）。"""
+    if accepted:
+        if pending:
+            return MARK_FINISHED_NEW if finished else MARK_UNFINISHED_NEW
+        return MARK_FINISHED_DONE if finished else MARK_UNFINISHED_DONE
+    if picked:
+        return mark_picked(picked, finished)
+    return MARK_FINISHED if finished else MARK_UNFINISHED
 
 
 def _help(text: str) -> dict[str, Any]:
@@ -241,6 +308,7 @@ FIELDS: list[dict[str, Any]] = [
     {"field_name": "素材", "type": 1},
     {"field_name": "缩略图", "type": 17},
     {"field_name": CHECK_FIELD, "type": 7, "description": _help(CHECK_HELP)},
+    copy.deepcopy(label2d.SPEC),
     {
         "field_name": STATE_FIELD,
         "type": 3,
@@ -252,9 +320,9 @@ FIELDS: list[dict[str, Any]] = [
     {"field_name": "方向", "type": 1},
     {"field_name": "改了什么", "type": 1},
     {
-        "field_name": "类型",
+        "field_name": TYPE_FIELD,
         "type": 3,
-        "property": {"options": [{"name": "小变化"}, {"name": "大变化"}]},
+        "property": {"options": [{"name": name} for name in TYPE_OPTIONS]},
     },
     {"field_name": "模型", "type": 3},
     {
@@ -289,29 +357,40 @@ PACKAGE_SPEC: dict[str, Any] = {
     "type": 15,
     "description": _help(PACKAGE_HELP),
 }
-# 默认视图里列的先后（views.Layout）：表格「全部」开头是素材、缩略图、「选中」和三个下载链接，其余列照原来的先后、
-# 「排序」藏起来；画册「已选中」「待选」卡片上是「选中」、改了什么、类型、出图方式，「全部画册」多一个选款结果（卡片标题
-# 是素材，封面是缩略图；有店铺列时「选中」换成店铺列，「已选中」「全部画册」再加货号，见 candidate_stores.layout）
+# 默认视图里列的先后（views.Layout）：表格「全部」开头是素材、缩略图、「选中」「2D 标签」和三个下载链接，其余列照原来的先后、
+# 「排序」藏起来；画册「已选中」「待选」卡片上是「选中」「2D 标签」、改了什么、类型、出图方式，「全部画册」多一个选款结果
+# （卡片标题是素材，封面是缩略图；有店铺列时「选中」换成店铺列、「2D 标签」紧跟店铺列，「已选中」「全部画册」再加货号，
+# 见 candidate_stores.layout）
 THUMB_FIELD = "缩略图"
 GRID_FRONT = (
     "素材",
     THUMB_FIELD,
     CHECK_FIELD,
+    label2d.FIELD,
     "下载原图",
     SCENE_LINK_FIELD,
     PACKAGE_FIELD,
 )
-GALLERY_FIELDS = ("素材", CHECK_FIELD, "改了什么", "类型", "出图方式")
-WHOLE_FIELDS = ("素材", CHECK_FIELD, STATE_FIELD, "改了什么", "类型", "出图方式")
+GALLERY_FIELDS = ("素材", CHECK_FIELD, label2d.FIELD, "改了什么", "类型", "出图方式")
+WHOLE_FIELDS = ("素材", CHECK_FIELD, label2d.FIELD, STATE_FIELD, "改了什么", "类型", "出图方式")
+# 「算已选」的公式列（视图版本 9，2026-11-04；11 改写法）：飞书当场算，选款结果是已选中、或待选且勾了「选中」/ 任意一家店的
+# 是「是」，画册「已选中」按它筛（勾上马上看得到，套图行的选款结果是空的、不在）；程序建、改公式，表格视图里藏起来，人不用管
+PICK_FIELD = "算已选"
+PICK_HELP = (
+    "程序建的公式列，不用填也别删：已选中的、或待选里勾了店铺（「选中」）的行是「是」，"
+    "画册「已选中」按它筛，所以勾上马上就出现在那里"
+)
 LAYOUT = views.Layout(
     front=GRID_FRONT,
     known=frozenset(
-        {*(f["field_name"] for f in FIELDS), PACKAGE_FIELD, OLD_STATE_FIELD}
+        {*(f["field_name"] for f in FIELDS), PACKAGE_FIELD, OLD_STATE_FIELD, PICK_FIELD}
     ),
-    hidden=(ORDER_FIELD,),
+    hidden=(ORDER_FIELD, PICK_FIELD),
     gallery=GALLERY_FIELDS,
     cover=THUMB_FIELD,
     whole=WHOLE_FIELDS,
+    pick_field=PICK_FIELD,
+    picks=(CHECK_FIELD,),
 )
 
 _FAILURES = (feishu.FeishuError, store.StorageError, OSError, httpx.HTTPError, KeyError)
@@ -334,8 +413,9 @@ def table_name(seed_id: str, name: str | None, mark: str = "") -> str:
 
 
 def name_marks(ctx: Ctx) -> dict[str, str]:
-    """各张候选表表名前面该写的选款状态（table.views 关着时为空）：点过「选款完成」、没有待选 →【选款完成】，
-    点过之后又有待选 →【有新图】；没点过、已经选中了 N 款 →【已选N款】；其余没有前缀。
+    """各张候选表表名前面该写的标记（table.views 关着时为空，见 mark_for）：确认过的方向有没出完的（出图任务不是
+    complete / failed，被待审积压挡住的也算没出完）是「未出完」，否则「已出完」；后面接选中了几张，点过「选款完成」的
+    换成「选款完成」（没有待选）或「有新图」（又有待选）。
     表名跟着任务名字改（seed_names 记着现在的表名），还没起名的任务不加前缀，起名后连名字一起改。"""
     if not views.enabled(ctx):
         return {}
@@ -361,15 +441,24 @@ def name_marks(ctx: Ctx) -> dict[str, str]:
             " WHERE a.human_decision = 'approved' GROUP BY f.seed_id"
         )
     }
-    out = {}
-    for seed_id, accepted_at in accepted.items():
-        if accepted_at:
-            out[seed_id] = MARK_NEW if pending.get(seed_id) else MARK_DONE
-        elif approved.get(seed_id):
-            out[seed_id] = mark_picked(approved[seed_id])
-        else:
-            out[seed_id] = ""
-    return out
+    unfinished = {
+        r[0]: r[1]
+        for r in ctx.db.q(
+            "SELECT f.seed_id, COUNT(*) FROM jobs j JOIN variants v ON v.variant_id = j.variant_id"
+            " JOIN families f ON f.family_id = v.family_id AND f.family_version = v.family_version"
+            f" WHERE j.status NOT IN ({','.join('?' for _ in JOB_DONE)}) GROUP BY f.seed_id",
+            JOB_DONE,
+        )
+    }
+    return {
+        seed_id: mark_for(
+            finished=not unfinished.get(seed_id),
+            picked=int(approved.get(seed_id) or 0),
+            accepted=bool(accepted_at),
+            pending=int(pending.get(seed_id) or 0),
+        )
+        for seed_id, accepted_at in accepted.items()
+    }
 
 
 def _renames(ctx: Ctx) -> list[dict[str, str]]:
@@ -417,8 +506,8 @@ def _views_done(
 
 
 def view_ids(ctx: Ctx, table_id: str) -> dict[str, str]:
-    """这张候选表的默认视图 id（视图版本 6：all / all_gallery / picked / pending；版本 5 没有 all_gallery，
-    之前那一套是 pending / all / gallery）；还没建为空。"""
+    """这张候选表的默认视图 id（视图版本 6：all / all_gallery / picked / pending，版本 7 再加 "store:<列名>"；版本 5
+    没有 all_gallery，之前那一套是 pending / all / gallery）；还没建为空。"""
     return (_views_meta(ctx).get("done") or {}).get(table_id) or {}
 
 
@@ -434,26 +523,46 @@ def _views_current(meta: dict[str, Any], table_id: str) -> bool:
     return _views_version(meta, table_id) >= VIEWS_VERSION
 
 
+def _store_boards_missing(ctx: Ctx, meta: dict[str, Any]) -> set[str]:
+    """有店铺列、记下的视图 id 里却缺这家店「N店已选」的表：视图版本和店铺列都对，只差画册（从建画册超时的「候选表模板」
+    复制出来的，2026-11-13 W46），也要重摆补上。"""
+    done = meta.get("done") or {}
+    return {
+        table_id
+        for table_id, columns in candidate_stores.present_by_table(ctx).items()
+        if isinstance(done.get(table_id), dict) and set(columns) - set(views.store_boards(done[table_id]))
+    }
+
+
 def _views_pending(ctx: Ctx) -> list[dict[str, str]]:
     """开着默认视图时，默认视图还没建或没跟上当前这套的候选表（失败满上限的不再试；要等列先跟上：
-    筛选要用「未生成」选项、排序要用「排序」列）：[{seed_id, table_id}]。"""
+    筛选要用「未生成」选项、排序要用「排序」列）：[{seed_id, table_id}]。没归档的在前、新建的在前：升视图版本时
+    人正在用的表先摆好（一张约 15 秒），归档的表排在后面慢慢补。"""
     if not views.enabled(ctx):
         return []
     meta = _views_meta(ctx)
     fields = _fields_meta(ctx)
     attempts = meta.get("attempts") or {}
-    return [
+    archived = {
+        r["seed_id"]
+        for r in ctx.db.q("SELECT seed_id FROM seed_shelf WHERE state = 'archived'")
+    }
+    boards_missing = _store_boards_missing(ctx, meta)
+    pending = [
         {"seed_id": r["seed_id"], "table_id": r["table_id"]}
         for r in ctx.db.q(
-            "SELECT seed_id, table_id FROM candidate_tables ORDER BY seed_id"
+            "SELECT seed_id, table_id FROM candidate_tables"
+            " ORDER BY created_at DESC, seed_id DESC"
         )
         if (
             not _views_current(meta, r["table_id"])
             or candidate_stores.layout_pending(ctx, r["table_id"])
+            or r["table_id"] in boards_missing
         )
         and _fields_current(fields, r["table_id"])
         and int(attempts.get(r["table_id"], 0)) < feishu_table.MAX_ATTEMPTS
     ]
+    return sorted(pending, key=lambda item: item["seed_id"] in archived)
 
 
 def table_link(ctx: Ctx, seed_id: str) -> str | None:
@@ -504,6 +613,14 @@ def state_field(ctx: Ctx, table_id: str) -> str:
     return STATE_FIELD if table_id in done else OLD_STATE_FIELD
 
 
+def fields_version(ctx: Ctx, table_id: str) -> int:
+    """这张候选表的列跟上到第几版（还没记过的是 0）：新加的列（如「2D 标签」）读写前先看它，老表里没有这一列。"""
+    meta = _fields_meta(ctx)
+    if table_id not in set(meta.get("done") or []):
+        return 0
+    return int((meta.get("versions") or {}).get(table_id, 1))
+
+
 def _fields_current(meta: dict[str, Any], table_id: str) -> bool:
     """列名、说明、套图三列都已跟上当前版本（2026-10-23 前改过列名的表记作版本 1）。"""
     if table_id not in set(meta.get("done") or []):
@@ -538,8 +655,10 @@ def table_fields(ctx: Ctx) -> list[dict[str, Any]]:
 
 
 def _layout_for(ctx: Ctx, table_id: str) -> views.Layout:
-    """这张候选表默认视图的列先后（有店铺列时店铺列在前、「选中」藏起来）。"""
-    return candidate_stores.layout(ctx, table_id, LAYOUT, check_field=CHECK_FIELD)
+    """这张候选表默认视图的列先后（有店铺列时店铺列在前、「2D 标签」紧跟店铺列、「选中」藏起来）。"""
+    return candidate_stores.layout(
+        ctx, table_id, LAYOUT, check_field=CHECK_FIELD, beside=(label2d.FIELD,)
+    )
 
 
 def _package_meta(ctx: Ctx) -> dict[str, Any]:
@@ -737,11 +856,13 @@ def order_scene(batch_id: str | None, index: int, *, done: bool) -> int:
 
 
 def order_action(kind: str, batch_id: str = "", *, done: bool = False) -> int:
-    """按钮行在最上面；交付包行在按钮下面（新批次在前），标了已下载沉到最底。"""
+    """按钮行在最上面，接着是原图案行；交付包行在它们下面（新批次在前），标了已下载沉到最底。"""
     if kind == KIND_DISPATCH:
         return ORDER_DISPATCH
     if kind == KIND_ACCEPT:
         return ORDER_ACCEPT
+    if kind == KIND_ORIGINAL:
+        return ORDER_ORIGINAL
     if done:
         return ORDER_DONE + _rank(batch_id) * 100_000
     return ORDER_PACKAGE + _rank(batch_id)
@@ -869,7 +990,8 @@ def default_views(
     ctx: Ctx, api: feishu.Client, info: dict[str, Any], table_id: str
 ) -> dict[str, str] | None:
     """新表（新建的或从模板复制的）的默认视图：开着 table.views 时第一个视图是表格「全部」，接着是画册「全部画册」
-    「已选中」「待选」，列和画册卡片按这张表的 layout 摆（有店铺列时店铺列在前、「选中」藏起来），返回四个视图的 id
+    「已选中」「待选」和每家店一个「N店已选」，列和画册卡片按这张表的 layout 摆（有店铺列时店铺列在前、「选中」藏起来），
+    返回视图的 id
     （没建成为 None，交给下一次同步的 _sync_views）；关着时补一个画册视图「看图」。从模板复制来的表视图都在，
     这里只是再写一遍筛选、排序和列（不会冲掉封面效果）。模板表升级视图也走这里（之前那一套就地改）。"""
     if views.enabled(ctx):
@@ -899,8 +1021,8 @@ def ensure_views(
     *,
     resort: bool = True,
 ) -> dict[str, str]:
-    """这张候选表（或候选表模板）的四个默认视图：表格「全部」、画册「全部画册」「已选中」「待选」
-    （views.ensure_candidate_views）。"""
+    """这张候选表（或候选表模板）的默认视图：表格「全部」、画册「全部画册」「已选中」「待选」（带原图案行），有店铺列时
+    再加每家店一个画册「N店已选」（views.ensure_candidate_views）。"""
     return views.ensure_candidate_views(
         api,
         info,
@@ -912,7 +1034,106 @@ def ensure_views(
         layout=layout,
         order_field=ORDER_FIELD,
         resort=resort,
+        original=ORIGINAL_PICK,
+        pick_help=PICK_HELP,
     )
+
+
+def arrange_views(
+    api: feishu.Client,
+    info: dict[str, Any],
+    table_id: str,
+    ids: dict[str, str],
+    layout: views.Layout,
+    *,
+    filters: bool = True,
+) -> dict[str, str]:
+    """前四个视图已经是现在这套（视图版本 6 起）的候选表：建好 / 改对公式列「算已选」、「已选中」按它筛（版本 9，
+    11 改公式写法），「待选」的筛选写成当前这样（版本 8 起带原图案行），补上缺的店铺画册（views.ensure_store_boards，
+    筛选一起重写成直接按勾选框筛，版本 11），再按 layout 摆「全部」的列（公式列藏起来）和全部画册的卡片、封面。
+    filters 时人手改过的筛选在这里改回来；不给（表已是 _FILTERS_SINCE 起的版本）时已有画册的筛选都不动，只给新建的
+    店铺画册写。返回新的视图 id（店铺画册按 layout.stores 重记）。"""
+    fields = _pick_field(
+        api, info, table_id, layout, views.list_fields(api, info, table_id)
+    )
+    if layout.pick_field and filters:
+        views.set_filter(
+            api, info, table_id, ids["picked"], views.picked_conditions(layout)
+        )
+    if filters:
+        views.set_pending_filter(
+            api,
+            info,
+            table_id,
+            ids["pending"],
+            state_field=STATE_FIELD,
+            pending_option=STATE_PENDING,
+            original=ORIGINAL_PICK,
+            fields=fields,
+        )
+    stores = views.ensure_store_boards(
+        api,
+        info,
+        table_id,
+        state_field=STATE_FIELD,
+        layout=layout,
+        order_field=ORDER_FIELD,
+        fields=fields,
+        refilter=filters,
+    )
+    views.apply_layout(
+        api,
+        info,
+        table_id,
+        layout,
+        grids=(ids["all"],),
+        galleries={
+            **dict(
+                zip(
+                    (ids["all_gallery"], ids["picked"], ids["pending"]),
+                    layout.boards(),
+                )
+            ),
+            **layout.store_galleries(stores),
+        },
+        fields=fields,
+    )
+    kept = {k: v for k, v in ids.items() if not k.startswith(views.STORE_KEY_PREFIX)}
+    return {**kept, **stores}
+
+
+def _pick_field(
+    api: feishu.Client,
+    info: dict[str, Any],
+    table_id: str,
+    layout: views.Layout,
+    fields: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    return views.ensure_pick_field(
+        api,
+        info,
+        table_id,
+        fields=fields,
+        state_field=STATE_FIELD,
+        picked_option=STATE_APPROVED,
+        pending_option=STATE_PENDING,
+        layout=layout,
+        help_text=PICK_HELP,
+    )
+
+
+def repair_pick_field(
+    ctx: Ctx, api: feishu.Client, info: dict[str, Any], table_id: str
+) -> None:
+    """从模板复制来的表：公式列里写死的表 id 可能还是模板的，按这张表重写（已经对的不写）。"""
+    if views.enabled(ctx):
+        _pick_field(
+            api,
+            info,
+            table_id,
+            _layout_for(ctx, table_id),
+            views.list_fields(api, info, table_id),
+        )
 
 
 def create_fresh(
@@ -954,8 +1175,8 @@ def _ensure_table(
 ) -> dict[str, Any]:
     """这张参考图的候选表，还没有就建（起过名的表名带名字）：开着 table.template 时从模板表复制结构（「看图」的
     封面效果这类只能在飞书里设的视图设置跟着走），复制不成照原样新建。
-    任务归到每周表格的某一天时（books.place），从那本周表格的「候选表模板」复制到那天的文件夹里；列、交付包、店铺列、
-    默认视图按模板当时的版本记，没跟上当前版本的交给后面的升级补上。"""
+    任务归到每周表格的某一天时（books.place），从那本周表格的「候选表模板」复制到那天的文件夹里（认得出上传人时进他在那天的
+    文件夹，books.move_home）；列、交付包、店铺列、默认视图按模板当时的版本记，没跟上当前版本的交给后面的升级补上。"""
     from . import books, table_template  # 都依赖本模块，放到用时再导入
 
     existing = table_info(ctx, seed_id)
@@ -967,7 +1188,16 @@ def _ensure_table(
     if day:
         where = books.ready_day(ctx, api, day)
         tpl = books.candidate_template(ctx, where)
-        table_id, name = books.copy_candidate(ctx, api, where, tpl, name)
+        try:
+            table_id, name = books.copy_candidate(ctx, api, where, tpl, name, seed_id)
+        except feishu.FeishuError as exc:
+            if exc.code != books.BLOCK_LIMIT:
+                raise
+            # 那一天所在的那本写满了：标满，这张表进续本里那天的「（续）」文件夹
+            books.mark_full(ctx, where["book_id"], f"{type(exc).__name__}: {exc}")
+            where = books.ready_day(ctx, api, day)
+            tpl = books.candidate_template(ctx, where)
+            table_id, name = books.copy_candidate(ctx, api, where, tpl, name, seed_id)
         copied: tuple[str, str] | None = (table_id, name)
         fields_version = int(tpl.get("fields_version") or 1)
         views_version = int(tpl.get("views_version") or 0)
@@ -975,7 +1205,15 @@ def _ensure_table(
         # 复制件的列、视图 id 和模板里的一样；默认视图已经按模板的店铺列摆过
         candidate_stores.mark_done(ctx, table_id, list(tpl.get("stores") or []))
         candidate_stores.layout_done(ctx, table_id)
-        view_set = (dict(tpl.get("views") or {}) or None) if views.enabled(ctx) else None
+        if views_version >= 9:
+            try:
+                repair_pick_field(ctx, api, info, table_id)
+            except _FAILURES:
+                # 公式列没改成：记成上一版，下一次同步的 _sync_views 重摆时再改
+                views_version = 8
+        view_set = (
+            (dict(tpl.get("views") or {}) or None) if views.enabled(ctx) else None
+        )
         url = f"{where['url']}?table={table_id}" if where.get("url") else None
     else:
         copied = table_template.copy(ctx, api, info, name)
@@ -1070,7 +1308,8 @@ def _add_rows(
     errors: list[dict[str, str]],
     items: list[dict[str, Any]] | None = None,
 ) -> tuple[int, int]:
-    """新进选款的图各进一行：这个出图槽位有预留行（还没补上图）就原地补上，没有就新增一行；
+    """新进选款的图各进一行：这个出图槽位有预留行（还没补上图）就原地补上，没有就新增一行——新增的同一张表攒满
+    _ROW_BATCH 行、或轮到下一张表时成批建（_create_batch，一批和一行一样要 3–4 秒）；
     返回 (新建的表数, 新增或补上的行数)。items（[{asset_id, seed_id}]）是每周选款表迁移时重写的行（已经定了的也在内，
     先按待选写，_sync_states 再改成定了的样子），走 _add_rows_batch。"""
     if items is not None:
@@ -1078,12 +1317,39 @@ def _add_rows(
     tables = added = 0
     pending = _pending(ctx)
     where = _asset_orders(ctx, [item["asset_id"] for item in pending])
+    # 这一轮建表失败过的参考图：它别的行照这个错记下，不再每行去建一次（表格写满时一轮几千行各复制一次，同步拖到一两个小时）
+    no_table: dict[str, BaseException] = {}
+    # 攒着等成批建的新行（同一张表的）：(参考图, 表) 和 [(素材, 字段, 链接到期时间, 排序)]
+    queued_at: tuple[str, str] | None = None
+    queued: list[tuple[str, dict[str, Any], str | None, int | None]] = []
+
+    def flush() -> None:
+        nonlocal added, queued_at, queued
+        if queued_at and queued:
+            added += _create_batch(ctx, api, info, *queued_at, queued, errors)
+        queued_at, queued = None, []
+
     for item in pending:
         asset_id, seed_id = item["asset_id"], item["seed_id"]
+        if seed_id in no_table:
+            errors.append(
+                {
+                    "asset_id": asset_id,
+                    "error": _fail(ctx, asset_id, seed_id, no_table[seed_id]),
+                }
+            )
+            lease.take(ctx, feishu_table.LEASE_KEY, feishu_table.LEASE_SECONDS)
+            continue
         try:
             created = table_info(ctx, seed_id) is None
-            table = _ensure_table(ctx, api, info, seed_id)
+            try:
+                table = _ensure_table(ctx, api, info, seed_id)
+            except _FAILURES as exc:
+                no_table[seed_id] = exc
+                raise
             tables += int(created)
+            if queued_at and queued_at[1] != table["table_id"]:
+                flush()
             fields, expires_at = _row_fields(
                 ctx,
                 api,
@@ -1132,37 +1398,36 @@ def _add_rows(
                         state=SLOT_FILLED,
                     )
             if not record_id:
-                data = api.call(
-                    "POST",
-                    _records_path(info, table["table_id"]),
-                    params={"user_id_type": "open_id"},
-                    json={"fields": fields},
+                queued_at = (seed_id, table["table_id"])
+                queued.append((asset_id, fields, expires_at, order))
+                if len(queued) >= _ROW_BATCH:
+                    flush()
+            else:
+                _mark(
+                    ctx,
+                    asset_id,
+                    seed_id,
+                    record_id=record_id,
+                    state=STATE_PENDING,
+                    link_expires_at=expires_at,
+                    synced_at=now_iso(),
+                    attempts=0,
+                    last_error=None,
                 )
-                record_id = data["record"]["record_id"]
-            _mark(
-                ctx,
-                asset_id,
-                seed_id,
-                record_id=record_id,
-                state=STATE_PENDING,
-                link_expires_at=expires_at,
-                synced_at=now_iso(),
-                attempts=0,
-                last_error=None,
-            )
-            if order is not None:
-                _remember_orders(ctx, seed_id, {record_id: order})
-            added += 1
+                if order is not None:
+                    _remember_orders(ctx, seed_id, {record_id: order})
+                added += 1
         except _FAILURES as exc:
             errors.append(
                 {"asset_id": asset_id, "error": _fail(ctx, asset_id, seed_id, exc)}
             )
         lease.take(ctx, feishu_table.LEASE_KEY, feishu_table.LEASE_SECONDS)
+    flush()
     return tables, added
 
 
-# 迁移重写行时一批建多少行：飞书写一行要 3–4 秒，一批几十行也差不多（2026-10-29 线上实测）
-_REBUILD_BATCH = 50
+# 新行一批建多少行（新进选款的图、迁移重写的行都是）：飞书写一行要 3–4 秒，一批几十行也差不多（2026-10-29 线上实测）
+_ROW_BATCH = 50
 
 
 def _add_rows_batch(
@@ -1185,7 +1450,12 @@ def _add_rows_batch(
             table = _ensure_table(ctx, api, info, seed_id)
         except _FAILURES as exc:
             for item in group:
-                errors.append({"asset_id": item["asset_id"], "error": _fail(ctx, item["asset_id"], seed_id, exc)})
+                errors.append(
+                    {
+                        "asset_id": item["asset_id"],
+                        "error": _fail(ctx, item["asset_id"], seed_id, exc),
+                    }
+                )
             continue
         tables += int(created)
         table_id = table["table_id"]
@@ -1205,14 +1475,16 @@ def _add_rows_batch(
                     package_column=package_column,
                 )
             except _FAILURES as exc:
-                errors.append({"asset_id": asset_id, "error": _fail(ctx, asset_id, seed_id, exc)})
+                errors.append(
+                    {"asset_id": asset_id, "error": _fail(ctx, asset_id, seed_id, exc)}
+                )
                 continue
             order = (where.get(asset_id) or {}).get("order") if ordered else None
             if order is not None:
                 fields[ORDER_FIELD] = order
             batch.append((asset_id, fields, expires_at, order))
             lease.take(ctx, feishu_table.LEASE_KEY, feishu_table.LEASE_SECONDS)
-            if len(batch) >= _REBUILD_BATCH or n == len(group):
+            if len(batch) >= _ROW_BATCH or n == len(group):
                 added += _create_batch(ctx, api, info, seed_id, table_id, batch, errors)
                 batch = []
         if batch:
@@ -1229,20 +1501,23 @@ def _create_batch(
     batch: list[tuple[str, dict[str, Any], str | None, int | None]],
     errors: list[dict[str, str]],
 ) -> int:
-    """建一批行并记下记录号；飞书偶发报错（如 1255002 RpcError）时等两秒再试一次，还不成就都记一次失败（下一次重写
-    接着建；报错的那一批飞书那边可能已经建了，迁移核对前会删掉业务库不认识的行）。"""
+    """建一批行并记下记录号；飞书偶发报错（如 1255002 RpcError）时等两秒再试一次，还不成就都记一次失败（下一次同步
+    接着建）。两次带同一个 client_token：报错时飞书那边可能已经建了，重试拿回的是那一批，不会建两遍。"""
     if not batch:
         return 0
     records = [fields for _, fields, _, _ in batch]
+    token = str(uuid.uuid4())
     try:
         try:
-            ids = _batch_create(api, info, table_id, records)
+            ids = _batch_create(api, info, table_id, records, token=token)
         except feishu.FeishuError:
             time.sleep(2)
-            ids = _batch_create(api, info, table_id, records)
+            ids = _batch_create(api, info, table_id, records, token=token)
     except _FAILURES as exc:
         for asset_id, *_ in batch:
-            errors.append({"asset_id": asset_id, "error": _fail(ctx, asset_id, seed_id, exc)})
+            errors.append(
+                {"asset_id": asset_id, "error": _fail(ctx, asset_id, seed_id, exc)}
+            )
         return 0
     now = now_iso()
     for (asset_id, _, expires_at, order), record_id in zip(batch, ids):
@@ -1386,6 +1661,8 @@ def _sync_names(
     ctx: Ctx, api: feishu.Client, info: dict[str, Any], errors: list[dict[str, str]]
 ) -> int:
     """候选表跟着任务名字改表名（飞书「更新数据表」）；失败记次数，满上限不再试。返回改了几张。"""
+    from . import books  # 每周选款表依赖本模块，放到用时再导入
+
     renamed = 0
     for item in _renames(ctx):
         try:
@@ -1416,7 +1693,13 @@ def _sync_names(
                 "candidate_table_renamed",
                 {"table_id": item["table_id"], "name": item["name"]},
             )
+        # 周表格的编辑者权限按表名记，改名后给新表名补可编辑
+        books.grant_editor_edit(
+            ctx, api, table_registry.app_for(info, item["table_id"]), item["name"]
+        )
         renamed += 1
+        # 表名前缀改了口径后第一次同步要把几十张表都改一遍：边改边续租约
+        lease.take(ctx, feishu_table.LEASE_KEY, feishu_table.LEASE_SECONDS)
     return renamed
 
 
@@ -1490,7 +1773,9 @@ def _sync_help(
     fields_meta = _fields_meta(ctx)
     todo = [
         dict(r)
-        for r in ctx.db.q("SELECT seed_id, table_id FROM candidate_tables ORDER BY seed_id")
+        for r in ctx.db.q(
+            "SELECT seed_id, table_id FROM candidate_tables ORDER BY seed_id"
+        )
         if done.get(r["table_id"]) != HELP_VERSION
         and _fields_current(fields_meta, r["table_id"])
         and int(attempts.get(r["table_id"], 0)) < feishu_table.MAX_ATTEMPTS
@@ -1500,15 +1785,23 @@ def _sync_help(
         table_id = item["table_id"]
         path = f"/bitable/v1/apps/{table_registry.app_for(info, table_id)}/tables/{table_id}/fields"
         try:
-            by_name = {f.get("field_name"): f for f in _list_fields(api, info, table_id)}
+            by_name = {
+                f.get("field_name"): f for f in _list_fields(api, info, table_id)
+            }
             for name, text in _help_texts(ctx, table_id).items():
                 field = by_name.get(name)
                 if not field:
                     continue
                 current = field.get("description")
-                if (current.get("text") if isinstance(current, dict) else current) == text:
+                if (
+                    current.get("text") if isinstance(current, dict) else current
+                ) == text:
                     continue
-                body: dict[str, Any] = {"field_name": name, "type": field["type"], "description": _help(text)}
+                body: dict[str, Any] = {
+                    "field_name": name,
+                    "type": field["type"],
+                    "description": _help(text),
+                }
                 if field.get("property"):
                     body["property"] = copy.deepcopy(field["property"])
                 try:
@@ -1518,7 +1811,12 @@ def _sync_help(
                         raise
         except _FAILURES as exc:
             attempts[table_id] = int(attempts.get(table_id, 0)) + 1
-            errors.append({"seed_id": item["seed_id"], "error": f"列说明没改成：{type(exc).__name__}: {exc}"[:300]})
+            errors.append(
+                {
+                    "seed_id": item["seed_id"],
+                    "error": f"列说明没改成：{type(exc).__name__}: {exc}"[:300],
+                }
+            )
             continue
         done[table_id] = HELP_VERSION
         attempts.pop(table_id, None)
@@ -1526,7 +1824,9 @@ def _sync_help(
         lease.take(ctx, feishu_table.LEASE_KEY, feishu_table.LEASE_SECONDS)
     if todo:
         with ctx.db.tx() as conn:
-            ctx.db.set_meta(conn, HELP_META_KEY, dumps({"done": done, "attempts": attempts}))
+            ctx.db.set_meta(
+                conn, HELP_META_KEY, dumps({"done": done, "attempts": attempts})
+            )
     return fixed
 
 
@@ -1534,7 +1834,7 @@ def upgrade_fields(
     api: feishu.Client, info: dict[str, Any], table_id: str
 ) -> dict[str, Any]:
     """把一张候选表（或模板表）的列跟上当前版本：「状态」改名「选款结果」，「选中」「选款结果」补上说明和选项，
-    缺的套图三列、「没选原因」「排序」加在最后。已经是这样的不报错。返回 {renamed, added}。"""
+    「类型」补上「原图」，缺的套图三列、「没选原因」「排序」「2D 标签」加在最后。已经是这样的不报错。返回 {renamed, added}。"""
     path = f"/bitable/v1/apps/{table_registry.app_for(info, table_id)}/tables/{table_id}/fields"
     by_name = {f.get("field_name"): f for f in _list_fields(api, info, table_id)}
     # 上一次只改成了一半时，「状态」已经叫「选款结果」
@@ -1562,9 +1862,20 @@ def upgrade_fields(
             # 字段已经是这个样子（上一版升级改过）时飞书报 DataNotChange，算改好了
             if exc.code != DATA_NOT_CHANGE:
                 raise
+    kind = by_name.get(TYPE_FIELD)
+    options = ((kind or {}).get("property") or {}).get("options") or []
+    if kind and TYPE_ORIGINAL not in {o.get("name") for o in options}:
+        # 原有选项连 id 一起带回（格子里的小变化 / 大变化不丢），只补「原图」
+        prop = copy.deepcopy(kind.get("property") or {})
+        prop["options"] = [*copy.deepcopy(options), {"name": TYPE_ORIGINAL}]
+        api.call(
+            "PUT",
+            f"{path}/{kind['field_id']}",
+            json={"field_name": TYPE_FIELD, "type": kind["type"], "property": prop},
+        )
     added = [
         s
-        for s in (*SCENE_FIELDS, REASON_SPEC, ORDER_SPEC)
+        for s in (*SCENE_FIELDS, REASON_SPEC, ORDER_SPEC, label2d.SPEC)
         if s["field_name"] not in by_name
     ]
     for spec in added:
@@ -1677,31 +1988,22 @@ def _sync_packages(
 def _sync_views(
     ctx: Ctx, api: feishu.Client, info: dict[str, Any], errors: list[dict[str, str]]
 ) -> int:
-    """之前建的候选表补上或改成当前这套默认视图（表格「全部」+ 画册「全部画册」「已选中」「待选」，按「排序」排，列和
-    画册卡片按 layout 摆）：没跟上这一版的就地改（之前已经按「排序」排好的——版本 2 起——只给新建的视图设排序，v3 排序
-    接口有频率限制）；已经是这一版、只是店铺列变了的只重摆列和卡片。失败记次数，满上限不再试。返回改了几张。"""
+    """之前建的候选表补上或改成当前这套默认视图（表格「全部」+ 画册「全部画册」「已选中」「待选」+ 每家店一个画册，
+    按「排序」排，列和画册卡片按 layout 摆）：前四个还不是现在这套的（版本 < 6）就地改（之前已经按「排序」排好的——
+    版本 2 起——只给新建的视图设排序，v3 排序接口有频率限制）；前四个已经是这套的只补店铺画册（新加的店也补）、重摆列和
+    卡片。失败记次数，满上限不再试。返回改了几张。"""
     done = 0
     for item in _views_pending(ctx):
         table_id = item["table_id"]
         meta = _views_meta(ctx)
         ids = (meta.get("done") or {}).get(table_id) or {}
         version = _views_version(meta, table_id)
-        arrange_only = version >= VIEWS_VERSION
+        arrange_only = version >= _BOARDS_SINCE
         layout = _layout_for(ctx, table_id)
         try:
             if arrange_only:
-                views.apply_layout(
-                    api,
-                    info,
-                    table_id,
-                    layout,
-                    grids=(ids["all"],),
-                    galleries=dict(
-                        zip(
-                            (ids["all_gallery"], ids["picked"], ids["pending"]),
-                            layout.boards(),
-                        )
-                    ),
+                ids = arrange_views(
+                    api, info, table_id, ids, layout, filters=version < _FILTERS_SINCE
                 )
             else:
                 ids = ensure_views(api, info, table_id, layout, resort=version < 2)
@@ -1735,7 +2037,8 @@ def _sync_shelf(
     ctx: Ctx, api: feishu.Client, info: dict[str, Any], errors: list[dict[str, str]]
 ) -> int:
     """归档了的任务把候选表挪进「已归档」文件夹，调出了的挪回根目录（只在状态变化时挪一次）。返回挪了几张。
-    每周表格里的候选表挪进那一天的「10-26 已归档」子文件夹，调出了挪回那一天的文件夹。"""
+    每周表格里的候选表挪进上传人文件夹旁边他自己的「张三 10-26 已归档」（认不出人的进那一天的「10-26 已归档」，books.move_archive），
+    调出了挪回它在那一天的家（上传人的文件夹或当天文件夹，books.move_home）。"""
     from . import books  # 每周选款表依赖本模块，放到用时再导入
 
     moves = shelf.pending_moves(ctx)
@@ -1763,12 +2066,17 @@ def _sync_shelf(
     for item in moves:
         day = days[item["table_id"]]
         into = item["want"] == shelf.FOLDER_IN
-        if day:
-            where, target = day, day["archive_folder_id"] if into else day["folder_id"]
-        else:
-            where, target = info, folder if into else None
         try:
-            feishu_table.move_table(api, where, item["table_id"], target)
+            if day and not into:
+                books.move_home(ctx, api, day["day"], item["table_id"], item["seed_id"])
+            elif day:
+                books.move_archive(
+                    ctx, api, day["day"], item["table_id"], item["seed_id"]
+                )
+            else:
+                feishu_table.move_table(
+                    api, info, item["table_id"], folder if into else None
+                )
         except _FAILURES as exc:
             reason = f"{type(exc).__name__}: {exc}"[:300]
             shelf.mark_folder(ctx, item["seed_id"], error=reason)
@@ -2166,6 +2474,47 @@ def control_enabled(ctx: Ctx) -> bool:
     return feishu_table.enabled(ctx) and bool(ctx.setting("table.control_row", True))
 
 
+def original_enabled(ctx: Ctx) -> bool:
+    """按钮行下面的原图案行开着（table.original_row，缺省开；跟着表顶一起管，table.control_row 关着时也不管它）。"""
+    return control_enabled(ctx) and bool(ctx.setting("table.original_row", True))
+
+
+def _original_spec(ctx: Ctx, seed_id: str) -> dict[str, Any] | None:
+    """这张表的原图案行：{kind, batch_id, fields, image}（image 是原图案的存储路径，缩略图在写表时才传）；
+    任务没有参考图为 None。"""
+    seed = ctx.db.q1(
+        "SELECT seed_id, original_path FROM seeds WHERE seed_id = ?", (seed_id,)
+    )
+    if not seed or not seed["original_path"]:
+        return None
+    path = reference_path(ctx, dict(seed))
+    return {
+        "kind": KIND_ORIGINAL,
+        "batch_id": "",
+        "fields": {
+            "素材": ORIGINAL_TEXT.format(label=task_label(ctx, seed_id)),
+            TYPE_FIELD: TYPE_ORIGINAL,
+            "改了什么": ORIGINAL_NOTE_UPLOAD
+            if path == seed["original_path"]
+            else ORIGINAL_NOTE_PATTERN,
+        },
+        "image": path,
+    }
+
+
+def _original_thumb(
+    ctx: Ctx, api: feishu.Client, info: dict[str, Any], seed_id: str, path: str
+) -> list[dict[str, str]]:
+    """原图案行的「缩略图」格子：传到这张候选表所在的表格（建这一行、图案换了、任务改名重写这一行时各传一次）。"""
+    token = feishu_table.upload_image(
+        api,
+        seed_app(ctx, info, seed_id),
+        f"{seed_id}_原图.jpg",
+        feishu_table.thumb_bytes(ctx, None, path),
+    )
+    return [{"file_token": token}]
+
+
 def _actions(ctx: Ctx, seed_id: str) -> dict[tuple[str, str], dict[str, Any]]:
     return {
         (r["kind"], r["batch_id"]): dict(r)
@@ -2439,8 +2788,8 @@ def _package_fields(
 def _top_specs(
     ctx: Ctx, seed_id: str, table_id: str, plan: dict[str, Any]
 ) -> list[dict[str, Any]]:
-    """这张表表顶该有的按钮行和交付包行：[{kind, batch_id, fields, key}]。
-    按钮行只管文字（备注是点了以后写的）；交付包行连备注和链接一起跟着交付包变。"""
+    """这张表表顶该有的按钮行、原图案行和交付包行：[{kind, batch_id, fields, key}]（原图案行另带 image）。
+    按钮行只管文字（备注是点了以后写的）；原图案行跟着任务名字和原图案变；交付包行连备注和链接一起跟着交付包变。"""
     # 「选中的先出套图」2026-10-30 起不再建，已有的那一行按 specs 里没有它删掉
     specs: list[dict[str, Any]] = [
         {
@@ -2449,6 +2798,9 @@ def _top_specs(
             "fields": {"素材": CONTROL_TEXT, "方向": CONTROL_HELP},
         },
     ]
+    original = _original_spec(ctx, seed_id) if original_enabled(ctx) else None
+    if original:
+        specs.append(original)
     column = package_field_ready(ctx, table_id)
     for view in plan["packages"].get(seed_id, []):
         specs.append(
@@ -2459,14 +2811,21 @@ def _top_specs(
             }
         )
     if candidate_stores.present(ctx, table_id):
-        # 有店铺列时「选中」藏起来了：说明里改成勾任意一个勾选框
+        # 有店铺列时「选中」藏起来了：说明里改成勾任意一个勾选框（原图案行不用勾，不改）
         for spec in specs:
+            if spec["kind"] == KIND_ORIGINAL:
+                continue
             spec["fields"] = {
                 k: candidate_stores.control_text(ctx, v) if isinstance(v, str) else v
                 for k, v in spec["fields"].items()
             }
     for spec in specs:
-        spec["key"] = dumps(spec["fields"])
+        # 原图案换了（重新提取）也要重写这一行：缩略图按存储路径算进去
+        spec["key"] = dumps(
+            {**spec["fields"], THUMB_FIELD: spec["image"]}
+            if "image" in spec
+            else spec["fields"]
+        )
     return specs
 
 
@@ -2558,7 +2917,7 @@ def _scene_thumb(
     if row and row.get("thumb_token") and row.get("thumb_set_id") == set_id:
         return row["thumb_token"]
     picture = ctx.db.q1(
-        "SELECT path FROM scene_images WHERE set_id = ?"
+        "SELECT path FROM scene_images WHERE set_id = ? AND role <> 'pattern'"
         " ORDER BY CASE role WHEN 'scene' THEN 0 ELSE 1 END, idx LIMIT 1",
         (set_id,),
     )
@@ -2620,15 +2979,20 @@ def _batch_create(
     info: dict[str, Any],
     table_id: str,
     records: list[dict[str, Any]],
+    *,
+    token: str | None = None,
 ) -> list[str]:
-    """新增几行，返回记录号（和传进去的顺序一致）。"""
+    """新增几行，返回记录号（和传进去的顺序一致）。token 是这一次的幂等键 client_token（uuid4），只在一页放得下时带。"""
     ids: list[str] = []
     path = _records_path(info, table_id) + "/batch_create"
+    params: dict[str, Any] = {"user_id_type": "open_id"}
+    if token and len(records) <= _PAGE:
+        params["client_token"] = token
     for i in range(0, len(records), _PAGE):
         data = api.call(
             "POST",
             path,
-            params={"user_id_type": "open_id"},
+            params=params,
             json={"records": [{"fields": f} for f in records[i : i + _PAGE]]},
         )
         ids += [r["record_id"] for r in data.get("records") or []]
@@ -2664,7 +3028,9 @@ def _read_records(
     table_id: str,
     record_ids: list[str],
 ) -> dict[str, dict[str, Any]]:
-    """回读几行的勾（「选中」或任意一个店铺列）和最后修改人：{record_id: {"checked", "by"}}；表里已经没有的行不在结果里。"""
+    """回读几行的勾（「选中」或任意一个店铺列）和最后修改人（最后是程序写的为空）：{record_id: {"checked", "by"}}；
+    表里已经没有的行不在结果里。"""
+    program = api.program_ids()
     data = api.call(
         "POST",
         _records_path(info, table_id) + "/batch_get",
@@ -2682,10 +3048,22 @@ def _read_records(
                 ctx, table_id, item.get("fields") or {}, CHECK_FIELD
             ),
             "by": f"feishu:{modifier}"
-            if isinstance(modifier, str) and modifier.startswith("ou_")
+            if isinstance(modifier, str) and modifier.startswith("ou_") and modifier not in program
             else None,
         }
     return out
+
+
+def _top_fields(
+    ctx: Ctx, api: feishu.Client, info: dict[str, Any], seed_id: str, spec: dict[str, Any]
+) -> dict[str, Any]:
+    """表顶一行要写的格子：原图案行这时才传缩略图。"""
+    if "image" not in spec:
+        return spec["fields"]
+    return {
+        **spec["fields"],
+        THUMB_FIELD: _original_thumb(ctx, api, info, seed_id, spec["image"]),
+    }
 
 
 def _apply_top(
@@ -2724,7 +3102,10 @@ def _apply_top(
             api,
             info,
             table_id,
-            [(s["record_id"], s["fields"]) for s in change["update"]],
+            [
+                (s["record_id"], _top_fields(ctx, api, info, seed_id, s))
+                for s in change["update"]
+            ],
         )
         for spec in change["update"]:
             values: dict[str, Any] = {"state_key": spec["key"]}
@@ -2743,7 +3124,7 @@ def _apply_top(
         ]
         records = []
         for spec, value in zip(change["create"], values_by_spec):
-            fields = _filled(spec["fields"])
+            fields = _filled(_top_fields(ctx, api, info, seed_id, spec))
             if ordered:
                 fields[ORDER_FIELD] = value
             records.append(fields)
@@ -3041,7 +3422,7 @@ def unfinished_images(ctx: Ctx, seed_id: str) -> dict[str, int]:
 
 
 def unfinished_text(left: dict[str, int]) -> str:
-    """还有图没出完怎么说（选款完成随时能点，之后再出的图表名是【有新图】）。"""
+    """还有图没出完怎么说（选款完成随时能点，没出完时表名是【未出完…】）。"""
     if left["images"]:
         return f"还有 {left['jobs']} 个方向 {left['images']} 张图没出完"
     return f"还有 {left['jobs']} 个方向在收尾（图在检查、入库）"
@@ -3104,6 +3485,8 @@ def trigger_action(
     """按钮行 / 交付包行勾上了。交付包行当场标已下载；「选款完成」（和删掉之前的「选中的先出套图」）取消勾选、写「…中」，
     拉起后台（做完发卡片）。这个任务正在验收或提前出套图时只取消勾选并提示。「选款完成」随时能点（2026-10-30 起不等图出完）。"""
     seed_id, kind = action["seed_id"], action["kind"]
+    if kind == KIND_ORIGINAL:
+        return {"ignored": "原图案行不是按钮", "seed_id": seed_id}
     if kind == KIND_PACKAGE:
         return _trigger_package(ctx, api, info, action, by=by)
     running = _busy(ctx, seed_id)
@@ -3151,9 +3534,16 @@ def control_event(
     「选中的款」里的勾是下载确认，交给 downloads。
 
     不是选款表、不认识的表、改的不是这几行，都直接返回，不调飞书；我们自己取消勾选也会发事件，回读是没勾。
+    操作人是应用机器人自己的（程序写格子发的事件）整批不处理，结果里带 program_operator 给网关记下。
     每周选款表：「选中的款」是旧表格的那一张或某一天的那一张，候选表在旧表格或某本周表格里（按 table_id 认）。
     """
     from . import books  # 每周选款表依赖本模块，放到用时再导入
+
+    def program_event() -> dict[str, Any] | None:
+        bot = feishu.bot_open_id(ctx, fetch=True)
+        if bot and by == f"feishu:{bot}":
+            return {"ignored": PROGRAM_EVENT_NOTE, "program_operator": bot}
+        return None
 
     info = feishu_table.base(ctx) or {}
     scope = books.scope_of_table(ctx, table_id)
@@ -3161,6 +3551,9 @@ def control_event(
         # 「选中的款」里勾上的可能是下载确认，也可能是确认上架：两边各自回读自己那一列
         from . import temu  # 上架模块依赖本模块，放到用时再导入
 
+        program = program_event()
+        if program:
+            return program
         result = downloads.table_event(ctx, record_ids=record_ids, by=by, info=scope)
         if temu.enabled(ctx):
             listed = temu.table_event(ctx, record_ids=record_ids, by=by, info=scope)
@@ -3177,8 +3570,13 @@ def control_event(
     ticks = candidate_stores.tick_targets(ctx, table_id, record_ids)
     stores_out: dict[str, Any] | None = None
     if ticks:
+        program = program_event()
+        if program:
+            return program
         with feishu.Client(ctx) as api:
-            stores_out = candidate_stores.apply_ticks(ctx, api, info, table_id, ticks, by=by)
+            stores_out = candidate_stores.apply_ticks(
+                ctx, api, info, table_id, ticks, by=by
+            )
     if not control_enabled(ctx):
         return _with_stores({"ignored": "按钮行关着（table.control_row）"}, stores_out)
     _adopt_legacy(ctx)
@@ -3187,13 +3585,16 @@ def control_event(
         dict(r)
         for r in ctx.db.q(
             "SELECT * FROM candidate_actions WHERE table_id = ? AND record_id IS NOT NULL"
-            " ORDER BY kind, batch_id",
-            (table_id,),
+            " AND kind <> ? ORDER BY kind, batch_id",
+            (table_id, KIND_ORIGINAL),
         )
         if r["record_id"] in wanted
     ]
     if not rows:
         return _with_stores({"ignored": "改的不是按钮行"}, stores_out)
+    program = program_event()
+    if program:
+        return program
     with feishu.Client(ctx) as api:
         seen = _read_records(ctx, api, info, table_id, [r["record_id"] for r in rows])
         results = [
@@ -3202,11 +3603,17 @@ def control_event(
             if (seen.get(row["record_id"]) or {}).get("checked")
         ]
     if not results:
-        return _with_stores({"ignored": "按钮行没勾", "seed_id": rows[0]["seed_id"]}, stores_out)
-    return _with_stores(results[0] if len(results) == 1 else {"results": results}, stores_out)
+        return _with_stores(
+            {"ignored": "按钮行没勾", "seed_id": rows[0]["seed_id"]}, stores_out
+        )
+    return _with_stores(
+        results[0] if len(results) == 1 else {"results": results}, stores_out
+    )
 
 
-def _with_stores(out: dict[str, Any], stores_out: dict[str, Any] | None) -> dict[str, Any]:
+def _with_stores(
+    out: dict[str, Any], stores_out: dict[str, Any] | None
+) -> dict[str, Any]:
     """control_event 的结果带上店铺勾的处理结果；店铺勾真处理了（不是忽略）就不再报「忽略」。"""
     if not stores_out or "ignored" in stores_out:
         return out
@@ -3223,7 +3630,8 @@ def kick_controls(ctx: Ctx) -> dict[str, Any] | None:
         return None
     controls = control_enabled(ctx) and bool(
         ctx.db.scalar(
-            "SELECT COUNT(*) FROM candidate_actions WHERE record_id IS NOT NULL"
+            "SELECT COUNT(*) FROM candidate_actions WHERE record_id IS NOT NULL AND kind <> ?",
+            (KIND_ORIGINAL,),
         )
         or ctx.db.scalar(
             "SELECT COUNT(*) FROM candidate_controls WHERE record_id IS NOT NULL"
@@ -3258,8 +3666,9 @@ def poll_controls(ctx: Ctx) -> dict[str, Any]:
     _adopt_legacy(ctx)
     by_table: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in ctx.db.q(
-        "SELECT * FROM candidate_actions WHERE record_id IS NOT NULL"
-        " ORDER BY seed_id, kind, batch_id"
+        "SELECT * FROM candidate_actions WHERE record_id IS NOT NULL AND kind <> ?"
+        " ORDER BY seed_id, kind, batch_id",
+        (KIND_ORIGINAL,),
     ):
         by_table[r["table_id"]].append(dict(r))
     if not info or not by_table:
@@ -3448,6 +3857,9 @@ def sync(ctx: Ctx, *, retry: bool = False) -> dict[str, Any]:
             conn.execute(
                 "UPDATE scene_packages SET table_attempts = 0 WHERE table_attempts > 0"
             )
+            conn.execute(
+                "UPDATE seed_names SET table_attempts = 0 WHERE table_attempts > 0"
+            )
             for key in failed:
                 ctx.db.set_meta(conn, key, dumps({}))
         meta = _fields_meta(ctx)
@@ -3496,25 +3908,27 @@ def _read_checks(
 ) -> tuple[dict[str, bool], dict[str, Any]]:
     """表里每一行勾没勾、没选原因填了什么：({record_id: 是否勾上}, {record_id: 原因格子})。
     没勾的勾选框、没填的原因接口里可能不返回，按没勾、没填算。"""
-    checks, cells, _ = _read_picks(None, api, info, table_id)
+    checks, cells, _, _ = _read_picks(None, api, info, table_id)
     return checks, cells
 
 
 def _read_picks(
     ctx: Ctx | None, api: feishu.Client, info: dict[str, Any], table_id: str
-) -> tuple[dict[str, bool], dict[str, Any], dict[str, list[str]]]:
-    """同 _read_checks，再加上每一行勾了哪几家店（开着店铺列时）：勾了任意一家店也算勾上。
-    返回 ({record_id: 是否勾上}, {record_id: 原因格子}, {record_id: [店铺 key]})。"""
+) -> tuple[dict[str, bool], dict[str, Any], dict[str, list[str]], dict[str, bool]]:
+    """同 _read_checks，再加上每一行勾了哪几家店（开着店铺列时）：勾了任意一家店也算勾上；和「2D 标签」勾没勾（表里有这一列时）。
+    返回 ({record_id: 是否勾上}, {record_id: 原因格子}, {record_id: [店铺 key]}, {record_id: 2D 勾没勾})。"""
     columns = candidate_stores.present(ctx, table_id) if ctx is not None else []
+    label_columns = label2d.columns(ctx, table_id)
     checks: dict[str, bool] = {}
     cells: dict[str, Any] = {}
     picks: dict[str, list[str]] = {}
+    labels: dict[str, bool] = {}
     token: str | None = None
     while True:
         params: dict[str, Any] = {
             "page_size": _PAGE,
             "field_names": json.dumps(
-                [CHECK_FIELD, REASON_FIELD, *columns], ensure_ascii=False
+                [CHECK_FIELD, REASON_FIELD, *columns, *label_columns], ensure_ascii=False
             ),
         }
         if token:
@@ -3526,13 +3940,17 @@ def _read_picks(
                 candidate_stores.picks(ctx, table_id, values) if columns and ctx else []
             )
             # 带 field_names 的列表接口里勾选框可能是文字 "false"（取消过的勾）：只认 true（2026-10-30 前用 bool() 会把它当勾上）
-            checks[item["record_id"]] = downloads._ticked(values.get(CHECK_FIELD)) or bool(picked)
+            checks[item["record_id"]] = downloads._ticked(
+                values.get(CHECK_FIELD)
+            ) or bool(picked)
             cells[item["record_id"]] = values.get(REASON_FIELD)
             if picked:
                 picks[item["record_id"]] = picked
+            if label_columns:
+                labels[item["record_id"]] = label2d.ticked(values)
         token = data.get("page_token")
         if not data.get("has_more") or not token:
-            return checks, cells, picks
+            return checks, cells, picks, labels
 
 
 def take_lease(ctx: Ctx, busy: str = "候选表正在同步，稍后再点「选款完成」") -> None:
@@ -3578,14 +3996,17 @@ def accept(
 ) -> dict[str, Any]:
     """选款完成：回读候选表的勾选，勾上的选中、没勾的不要。不打包下载，选中的款由调用方接着交给套图。
 
-    随时能点（2026-10-30 起不等图出完，之后再出的图表名是【有新图】）；勾着的含还在犹豫期里的店铺勾，
+    随时能点（2026-10-30 起不等图出完，表名的「选款完成」要等图都出完、没有待选）；勾着的含还在犹豫期里的店铺勾，
     这些款撤销窗口里的记录删掉。没勾的行只有验收前就在表里、进选款也满 FRESH_MINUTES 分钟才算不要；
     验收时才补进表的（含刚补上图的预留行）、刚进选款的多半人还没看到，留到下次（选款待审还开着，表里还是待选），
     记在 fresh。「未生成」「没出成」的预留行没有图，不算。
     结果写进「选款完成」那一行的备注；定下来的图让待审积压降了，被积压挡住的出图马上接着出（不等巡检）。
     source 是从哪提交的（table = 候选表的按钮行），卡片上写明。
     """
-    from .stages.job import backlog_count  # 阶段模块依赖表格同步，放到用时再导入
+    from .stages.job import (
+        backlog_count,
+        review_backlog_limit,
+    )  # 阶段模块依赖表格同步，放到用时再导入
 
     if not feishu_table.enabled(ctx):
         raise StageError("table.enabled 为 false：候选表没有打开")
@@ -3597,7 +4018,7 @@ def accept(
     except StageError as exc:
         _note_failure(ctx, seed_id, exc)
         raise
-    limit = int(ctx.setting("batch.review_backlog_limit", 50))
+    limit = review_backlog_limit(ctx)
     backlog_before = backlog_count(ctx)
     errors: list[dict[str, str]] = []
     approved: list[str] = []
@@ -3611,7 +4032,7 @@ def accept(
             shown = _record_ids(ctx, seed_id)
             # 先把新进选款的图补进表、把聊天框里定了的同步过去
             synced = _sync_locked(ctx, api, info, errors)
-            checks, reason_cells, picks = _read_picks(ctx, api, info, table["table_id"])
+            checks, reason_cells, picks, labels = _read_picks(ctx, api, info, table["table_id"])
             fresh_after = iso(utcnow() - dt.timedelta(minutes=FRESH_MINUTES))
             rows = ctx.db.q(
                 "SELECT c.asset_id, c.record_id, r.review_id, r.created_at FROM candidate_rows c"
@@ -3646,6 +4067,10 @@ def accept(
             reason_counts = reasons.save(ctx, seed_id, reason_cells)
             # 犹豫期里的店铺勾这次已经定了：到点不再处理
             candidate_stores.forget_pending(ctx, approved + rejected)
+            # 选中的款「2D 标签」勾没勾：接着入队出套图时按它选预设（已经在出 / 出完套图的款不改）
+            label_out = label2d.remember(
+                ctx, label2d.for_records(ctx, seed_id, labels), by=by, source="accept"
+            )
             # 选中的款勾了哪几家店：记下店铺、当场领货号（之后交套图就用货号当编号）
             store_out = candidate_stores.apply(ctx, seed_id, picks, by=by)
             synced["updated"] += _sync_states(ctx, api, info, errors)
@@ -3706,6 +4131,7 @@ def accept(
                 "reasons": reason_counts,
                 "source": source,
                 "stores": {a: k for a, k in (store_out.get("chosen") or {}).items()},
+                "label_2d": label_out,
             },
         )
     # 选中的款接着出套图；directions 和 scenes 依赖本模块之外的表格与通知，放到用时再导入
@@ -3785,7 +4211,7 @@ def dispatch(
         with feishu.Client(ctx) as api:
             info = feishu_table.base(ctx) or {}
             synced = _sync_locked(ctx, api, info, errors)
-            checks, _, picks = _read_picks(ctx, api, info, table["table_id"])
+            checks, _, picks, labels = _read_picks(ctx, api, info, table["table_id"])
             for row in ctx.db.q(
                 "SELECT c.asset_id, c.record_id, c.state, r.review_id FROM candidate_rows c"
                 " LEFT JOIN reviews r ON r.subject_type = 'asset_selection'"
@@ -3809,6 +4235,8 @@ def dispatch(
                     continue
                 approved.append(row["asset_id"])
                 picked.append(row["asset_id"])
+            # 选中的款「2D 标签」勾没勾（交套图时按它选预设）
+            label2d.remember(ctx, label2d.for_records(ctx, seed_id, labels), by=by, source="dispatch")
             # 选中的款勾了哪几家店：记下店铺、当场领货号（交套图前要有货号）
             store_out = candidate_stores.apply(ctx, seed_id, picks, by=by)
             synced["updated"] += _sync_states(ctx, api, info, errors)

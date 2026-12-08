@@ -50,7 +50,7 @@ def test_seed_stages_enforce_program_truth(ctx, fake, seed_image) -> None:
     analysis = seedmod.latest_analysis(ctx, seed["seed_id"])
     assert analysis["analysis_id"] == "S01-A01"
     # 梳理后在用 40 个字段（60 个编号里停用了 20 个，绘制技法 D42–D44 并进 D41）
-    assert len(loads(analysis["result_json"])["fields"]) == 40
+    assert len(loads(analysis["result_json"])["fields"]) == 43
     hyp = ctx.db.q1("SELECT result_json FROM hypotheses")
     assert {h["status"] for h in loads(hyp["result_json"])["hypotheses"]} == {
         "unvalidated"

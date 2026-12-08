@@ -13,7 +13,8 @@ from conftest import (
     slot_changes,
 )
 from podflow import review, state
-from podflow.db import next_id
+from podflow import directions
+from podflow.db import next_id, open_review
 from podflow.stages import plan as planmod
 from podflow.stages import seed as seedmod
 from podflow.tick import tick
@@ -161,6 +162,24 @@ def test_zero_budget_blocks_without_calls_then_resumes(ctx, fake, seed_image) ->
     assert tick(back, spawn=False)["decision"] == "dispatch"
     summary = Worker(back, max_minutes=5).run()
     assert summary["jobs"][0]["status"] == "complete"
+
+
+def test_unlimited_backlog_keeps_generating(ctx, fake, seed_image) -> None:
+    """false = 不设上限：已有待选也不挡新出图，因积压阻断的方向马上可恢复。"""
+    set_config(ctx.home, "batch.review_backlog_limit", False)
+    ctx = reopen(ctx.home)
+    plan = bootstrap(ctx, seed_image, limit=1)
+    job_id = plan["confirmed"]["jobs"][0]
+    with ctx.db.tx() as conn:
+        open_review(conn, "asset_selection", "IMG99999", "积压中的候选")
+        conn.execute(
+            "UPDATE jobs SET status = 'blocked', blocked_reason = 'review_backlog' WHERE job_id = ?",
+            (job_id,),
+        )
+    assert directions.pending_jobs(ctx) == [job_id]
+    summary = Worker(ctx, max_minutes=5).run()
+    assert summary["jobs"][0]["status"] == "complete"
+    assert ctx.db.scalar("SELECT COUNT(*) FROM provider_calls WHERE kind = 'image'") > 0
 
 
 def test_review_backlog_stops_new_generation(ctx, fake, seed_image) -> None:

@@ -41,6 +41,10 @@ image_generation:
     - model: gpt-image-2.5-sunburst       # 与 flare 同一后端渠道，慢约 2.4 倍
       n: 1
       enabled: true
+  # 条目可加 modes: [t2i] 或 [i2i]，这个模型只出这一种（缺省两种都出）。比如图生图另用一个模型：
+  #   - {model: gpt-image-2.5-sunburst, n: 1, modes: [t2i]}
+  #   - {model: gpt-image-2.5-sunburst-c, n: 1, modes: [i2i]}
+  # 用到的每种出图方式都要有模型（doctor 会查）；改了之后，还没发过请求的旧槽位开工时按新配置换掉
   # 出图方式：t2i = 文生图（只给提示词）；i2i = 图生图（同一个模型 + 参考图原图）。两种一起跑，互不依赖
   # 参考图「授权受限」时不做图生图；修复始终编辑自产图
   modes: [t2i, i2i]
@@ -117,24 +121,59 @@ batch:
   auto_confirm_directions: false
   gen_concurrency: 9          # CFG10 单个方向里几个槽位同时发（3 个模型 × 文生图 / 图生图 / 图生图 Edit = 9）
   # 出图 worker：一个进程里开 workers 条工位，每条一次推进一个方向；所有工位共用生图名额 image_concurrency、
-  # LLM 名额 llm_concurrency（P06 写生成指令、P11 批次反馈）。连接数估算 workers + image_concurrency + 6 别超过库角色上限
+  # LLM 名额 llm_concurrency（P06 写生成指令、P11 批次反馈）。连接数估算 workers + image_concurrency + 6 别超过库角色上限。
+  # 加名额看 429 / 5xx 和每小时出完几个方向（单个请求每秒出几个 token 跟并发无关）；生图名额一直占满时别再加 LLM 名额
   workers: 8
   image_concurrency: 8
   llm_concurrency: 3
-  queue_order: fair           # fair = 选款里要求的修改最先、其余按任务轮流（在出最少的任务先领）；fifo = 先来先到
+  # 领取顺序：day_person = 选款里要求的修改最先，其余先出更早那天上传的、同一天按人轮流（在出最少的人先领，
+  # 一样多时排得最久的先领，同一个人按上传先后）；fair = 修改最先、其余按任务轮流；fifo = 先来先到
+  queue_order: day_person
   worker_idle_seconds: 60     # 后台 worker 没活时等多久新活（刚确认的方向、刚点的修改直接接上）再退出
   worker_lifetime_minutes: 120  # 跑满这么久交接给新的 worker（先拉起接班的，自己做完手上几步再退出）
   worker_reload_check: true   # podflow.yaml / secrets.env / 引擎代码有变化也交接，新进程读新配置、跑新代码
   repair_limit: 2             # CFG11 每个候选的修复上限
   transient_retry_limit: 3    # CFG12 瞬时错误重试上限（不含结果未知的重付费）
   wake_interval_minutes: 10   # CFG13 巡检间隔
-  review_backlog_limit: 50    # CFG15 待人工审核积压上限
+  review_backlog_limit: 50    # CFG15 待人工审核积压上限；false = 不设上限（待选多少都不停出图）。0 = 新出图全部停，不要拿来表示不限制
   auto_plan: false            # 队列不足时 worker 自动跑 P05（M3 再开）
+  # 收图后的拆解排队（2026-11-30）：在跑的拆解类后台（拆解及拆完接着的自动策划、图案提取、画面描述，含下面长重试拉起的）
+  # 满这么多个、或下面 memory_guard 说内存不够时，新的 seed analyze --detach（网关收图、人设、命令行）先排队，有空位按先后
+  # 自动拉起（拆解做完时、每分钟巡检）。拆解时每个进程约 0.35–0.45G：2026-11-29 一次 26 张同时拆把 6G 吃满，网关 worker 被
+  # OOM 杀掉。11-30 中午起缺省 8（同日网关容器 6G → 7G、加了按内存放行）。false = 不排队（以前的做法）
+  analyze_max_running: 8
+  # 按容器内存实占放行（2026-11-30，memguard.py）：实占 = 进程 RSS + 换出去的（不含可回收的文件缓存），加上在跑的同类重活
+  # 离峰值还差的、这一个的峰值（拆解 450MB、对话框规格图 200MB），不超过容器上限 × 比例才起，不够就排着 / 等着。
+  # start_ratio：拆解、长重试的拆解 / 策划 / 二次大变化；chat_ratio：对话框规格图；idle_ratio：一个拆解都没在跑时也放 1 个。
+  # 读不到容器内存（不在容器里）时只按个数。false = 关掉，只按个数
+  memory_guard:
+    enabled: true
+    start_ratio: 0.70
+    chat_ratio: 0.80
+    idle_ratio: 0.85
+  # 后台长时间重试（2026-11-19 起全局）：各处短重试用完、因为线路（5xx、429、连不上、超时、断开）没做成的，巡检按
+  # delays_minutes 隔着重试（第 n 次前等第 n 个，用完按最后一个重复），从第一次失败起满 give_up_hours 小时放弃，doctor 里列出来。
+  # 管：拆解 / 策划（seed analyze S… / plan --family F…）、出图任务（P06 写指令、出图槽位）、二次大变化（plan --derive-from B…）、
+  # 飞书表格（table sync --retry）、OSS 上传（storage sync --retry）；DNA 补批（plan.dna.backfill）、套图自愈（scenes.auto_heal）
+  # 也按这个节奏。只看 window_hours 小时内的失败；拆解 / 策划 / 二次大变化同时最多 max_running 个在跑。
+  # 预算不够、授权受限、HTTP 4xx（额度不足、请求不对）、安全审核、程序出错、结果未知的出图请求不重试。false = 关掉
+  auto_retry:
+    enabled: true
+    delays_minutes: [15, 60, 120, 180]
+    give_up_hours: 24
+    window_hours: 72
+    max_running: 3
 
 # 质检（S07 / P07 与自动修复 T01R）：false = 暂停，新图只做文件检查、标「未经质检」直接进选款，
-# 之前判了修复的图也不再修（选款里人工要求的修改照常做）；质检代码保留，改回 true 就恢复
+# 之前判了修复的图也不再修（选款里人工要求的修改照常做）；质检代码保留，改回 true 就恢复。
+# sample：按方向类型抽样（small / big / combo / derived 各 0–1，按任务号确定性抽，没列的类型不抽、标「未经质检」）；
+# 空 = 全部质检。observe_only：抽中的只记结论不修——判了修复 / 淘汰 / 存疑的照常进选款，选款卡标「质检抽检：观察判定…」，
+# `podctl report qc --days 7` 看判定分布与 fail 最多的检查项，误判率可接受再改回 false 开自动修复。
+# 线上 2026-11-06 起：sample: {small: 0.3}、observe_only: true
 qc:
   enabled: true
+  sample: {}
+  observe_only: false
 
 # 参考图接入确认（S01 看不清或模型拿不准时停下，开「参考图接入」待审等人点接入）：false = 冻结，
 # 不停下、直接图案提取 → 拆解 → 自动策划第一轮方向，模型原本的疑点记在接入记录里；授权受限照旧停下。
@@ -156,38 +195,129 @@ plan:
   # 陪衬角色）：三处组合全收，单字段大改与二次大变化只收其中的动态字段，出图时可以连带调整布局；被门控关掉的维度、
   # 系列锁定的字段不用。false = 只按拆解判定（三处组合只用小变化池 + 绘制技法）
   combo_layout_fields: true
-  small_count: 12             # 每轮小变化几个
+  # 2026-11-13 裂变升级（线上）：每方向 1 张、整轮硬顶 50 = DNA6 + S9 + B22 + D13；图生图:文生图≈2:1
+  round_image_cap: 0          # 0 = 不限制；线上 50（含待补的 DNA）
+  # 整批出图方式目标比：小变化固定 i2i，DNA 按链路，其余抽签，每个方向只出抽中的一种。
+  # 写成 null = 不抽签，大变化照 image_generation.modes 双开（回退用；只删掉这一行会用这里的 2:1）
+  mode_ratio: {i2i: 2, t2i: 1}
+  dna:                        # Pattern DNA：mooya /pattern-dna/compile 编译提示词，POD 出图（跳过 P05/P06）
+    enabled: false
+    levels: [low, medium, high]
+    modes: [dna_only_generation, dna_plus_reference_image_generation]
+    target_model: gpt_image_25_sunburst
+    category: blanket
+    # auto（缺省）= 跟随 mooya 识图：单幅 → 独立图案，花型 → 四方连续，其他 → 按识图的组织方式。
+    # 写 seamless_pattern / standalone_pattern / other_organization 是整批强制；单幅参考图强制四方连续会平铺成 2×2
+    output_intent: auto
+    # 等 mooya 编译完的秒数，从策划开头算（编译在后台线程里和 P05 同时跑）；不用 mooya.timeout_seconds（60）
+    timeout_seconds: 600
+    # 编译没做成（超时 / mooya 出错）：普通方向照常出图，DNA 由巡检拉起的 `plan --dna-due` 单独补一批。
+    # 补的节奏跟 batch.auto_retry（15 分钟、1 小时、2 小时、3 小时、之后每 3 小时，满 24 小时放弃）；mooya 回 4xx 这类
+    # 不是线路问题的不再补。enabled: false = 不补
+    backfill:
+      enabled: true
+  small_count: 12             # 每轮小变化几个（线上裂变升级后 9）
   # 小变化里换主体（D09：单元里的主体整个换成同主题的另一种）的比例：0 = 不分组、照旧随机挑；
   # 比如 0.8 = 八成的小变化至少一处换主体（P14 先给每个要换的单元一份互不相同的新主体清单），其余不换主体。
   # 这张图没有能换的主体时自动全部照旧，卡片写原因
   small_swap_ratio: 0
-  big_count: 8                # 每轮大变化几个（单字段大改 + 三处组合）
-  big_single_count: 4         # 大变化里单字段大改几个，其余是三处组合；大字段不够时多出三处组合
+  # 既有角色原创化：拆解后 S02K（P16）认出可识别的既有角色单元（动画、电影、游戏里的角色），每个方向都把它们
+  # 整个换成原创主体（不算在几处改动里）；false = 拆解不识别、策划不强制换
+  known_characters: true
+  known_cast_count: 6         # 每个既有角色单元一轮要几套原创主体（P14 给），方向之间轮流用
+  # 节日锁与中文字（2026-11-25）：拆解后 S02H（P20）认这张图是不是某个公共节日的主题图、印花里有没有中文字（按拆解存，
+  # podctl seed locks 看 / 人工改节日）。holiday：节日图的每个方向（含二次大变化、Pattern DNA）都守住这个节日，主题 / 叙事 /
+  # 季节的大改只在同一个节日里换场景、情节或地点，P18 / P19 把「换了节日」当冲突；chinese_text：中文字每个方向都换成意思
+  # 相近的英文（对得上文字单元的强制改 D49），出图指令不许有汉字，DNA 编译带 english_text_only。
+  # 写成 false 两项一起关；关掉的那一项策划时不用（已有的识别结果留着），两项都关时拆解不识别
+  fission_locks:
+    holiday: true
+    chinese_text: true
+  big_count: 8                # 每轮大变化几个（单字段大改 + 三处组合；线上裂变升级后 22）
+  big_single_count: 4         # 大变化里单字段大改几个，其余是三处组合；大字段不够时多出三处组合（线上 13）
   big_single_repeat: 1        # 单字段大改里同一个大字段一轮最多几次（大字段少的图想多出单字段大改时调成 2）
-  # 大变化的配额：dynamic = 动态字段，technique = 绘制技法，各占几成（0–1，合计不超过 1；0 = 不限定、照旧随机挑）。
-  # 这一类的字段不够时由其余补。换画法的槽位（单字段大改 / 二次大变化）由程序从画法大类里各分一种不重复的，
-  # 避开原图同类的和这个系列做过的；三处组合里的绘制技法是同一画法大类内整幅调整
+  # 大变化的配额：各类各占几成（0–1，合计不超过 1；0 = 不限定、照旧随机挑）。dynamic = 动态字段，technique = 绘制技法，
+  # color = 配色（整体配色 / 单元配色），layout = 布局（整体构图 / 排列重复），story = 主题季节（主题叙事），
+  # add = 加元素 / 加背景，remove = 删元素（只在三处组合里）。这一类的字段不够时由其余补。换画法的槽位（单字段大改 /
+  # 二次大变化）由程序从画法大类里各分一种不重复的，避开原图同类的和这个系列做过的；三处组合里的绘制技法是同一画法
+  # 大类内整幅调整；plan.palette 开着时换配色的槽位同样按配色基调清单各分一种
   big_single_quota:           # 单字段大改
     dynamic: 0
     technique: 0
-  combo_quota:                # 三处组合：含动态字段的 / 含技法调整的
+  combo_quota:                # 三处组合：含动态字段的 / 含技法调整的 / …
     dynamic: 0
     technique: 0
+  # 小变化里不换主体的那些另分加元素 / 删元素组（add / remove 各占几成，和 small_swap_ratio 合计不超过 1）；
+  # 删元素只给画面丰富的图，只出现在它的组里（没配就一个都不出）
+  small_quota: {}
+  # 随机挑选加权（类同配额，0 < 倍数 ≤ 10，没写的按 1）：小变化里换主体之外的另一处、各配额组内部、二次大变化选字段时，
+  # 这几类被挑中的机会乘这个倍数，个数不受影响。例：{dynamic: 2, technique: 2, color: 2, layout: 2}
+  focus_weights: {}
+  # 配色基调清单：开着时整体配色也进单字段大改与二次大变化（整套配色连同明暗、冷暖、饱和度换一种色彩基调，构图和画法
+  # 不变），整批每一处改整体配色的都从字典的「色彩基调」里分一种不重复的，避开原图同基调的和这个系列做过的
+  palette:
+    enabled: false
+  # 增删元素（字段字典 0.6：D61 加元素 / D62 加背景挂整幅，D63 删元素把一个装饰群或道具整个去掉）：开着时进字段池，
+  # 加元素 / 加背景给主体少与适中的图，删元素只给画面丰富的图
+  elements:
+    enabled: false
+  # 画面丰富度：按画面描述里中 / 大档、不是文字的可变单元个数（组和成员都算）分档：不超过 sparse_max 算主体少，
+  # 不少于 rich_min 算丰富，其余适中；没有单元清单的图算适中。开着时 by_richness 按档覆盖这一节的数量与配额
+  richness:
+    enabled: false
+    sparse_max: 3
+    rich_min: 15
+  # 按档覆盖（sparse / normal / rich），写了的键覆盖上面的同名键（字典逐层合并，配额建议写全免得合计超过 1）。例：
+  # by_richness:
+  #   sparse: {small_count: 8, small_quota: {add: 0.2}, big_count: 33, big_single_count: 18, derived: {count: 21, per_parent: 3}}
+  #   rich: {small_quota: {remove: 0.1}}
+  by_richness: {}
+  # 覆盖改动（2026-11-06）：小变化 / 三处组合不止改程序挑的那几处锚点——槽位另带 coverage（这张图其余看得见的单元和
+  # 各自能改的字段，换主体与增删元素除外），P05 按同一个构思给每个单元至少改一处（文字随构思改写），整幅像换了一套皮，
+  # 构图、位置、大小、画法照旧。被改到的单元不足 min_ratio 的方向先退回重写一次，仍不够丢掉（dropped 里 low_coverage）。
+  # kinds 只能是 small / combo；salience 是哪几档显著度的单元进覆盖池；per_call 是带 coverage 的槽位每次 P05 写几个
+  # （每个方向要写十几处，比 slots_per_call 少）。false = 和以前一样只改锚点
+  coverage:
+    enabled: true
+    kinds: [small, combo]
+    min_ratio: 0.7
+    salience: [large, medium]
+    per_call: 2
+  # 策划时把底图附给 P05（以原图为底是参考图 / 提取的平面图案，二次大变化是各槽位的底图），让它看图核对元素关系与
+  # 图文对应；false = 只按画面档案写（省一张图的 token）
+  p05_image: true
+  # 出图前的合理性复核（P18，2026-11-19）：P05 每组写完，另一个模型带着同一张底图专门挑语义冲突——带主题的单元或配色
+  # 留在冲突的主题里（季节、节日标志物放错地方）、文字和画面主体指向不同题材、装饰道具与主题冲突、季节时段矛盾、
+  # 承托遮挡不成立。不过的方向连同意见退回 P05 重写一次，第二次仍不过丢弃（dropped 里 coherence_rejected）；复核调用
+  # 本身失败时放行。kinds：复核哪几类（small / big / combo / derived，缺省都复核）；模型走 llm.stage_models.P18。
+  # 每组 P05 多 1–2 次文本调用。主题叙事槽位的 theme_bound / theme_fit 核对（theme_conflict）不受这个开关影响
+  coherence_review:
+    enabled: true
+    kinds: [small, big, combo, derived]
   slots_per_call: 4           # 每次 P05 调用写几个槽位（每次调用受 llm.timeout_seconds 限制）
   concurrency: 4              # 同时跑几次 P05
-  # 二次大变化：一批小变化出完后，挑几个换了主体的小变化，以它们出的图为底图再各策划一个单字段大改
-  # （图生图的输入图是这张小变化图）。只自动接 small_swap_ratio 开着时策划的批次，只做一层
+  # 二次大变化：一批小变化出完后，挑几个换了主体的小变化（主体少的图另收加了元素 / 背景的），以它们出的图为底图再各策划
+  # 一个单字段大改（图生图的输入图是这张小变化图）。只自动接 small_swap_ratio 开着时策划的批次，只做一层
   derived:
     enabled: false
     count: 8                  # 每个原批次最多几个二次大变化
     per_parent: 1             # 每个小变化最多当几次底图
-    quota:                    # 二次大变化里动态字段 / 换画法各占几成（同上）
+    # 底图合理性检查（P19，2026-11-19）：挑底图前先看小变化图本身成不成立（文字和主体是不是一类、季节或节日的标志物
+    # 有没有放错），不过的不当底图（它自己照常留在选款里）；结论按图记下不重复查，检查失败的照常能当底图。
+    # 手动指定底图（plan --derive-from B --parents V…）时不查
+    base_check: true
+    quota:                    # 二次大变化里各类各占几成（类同上，不含 remove）
       dynamic: 0
       technique: 0
 
 review:
   # 选款拼图的中文字体（TTF / OTF 路径），用来写方向标题、文生图 / 图生图；不填或读不到时只写 ASCII
   sheet_font: null
+
+# 飞书应用机器人自己的 open_id（2026-11-10）：它也是 ou_ 开头，程序以应用身份写的格子、发的记录变更事件都记在它名下，
+# 判断「人改的」要排除它。留空时程序问一次 GET /bot/v3/info、记进业务库 meta（feishu.bot）；问不到才需要手填
+feishu:
+  bot_open_id: ""
 
 # 选中的款同步到飞书多维表格（程序自动建表，加选款的人为可管理协作者）；
 # 要先在飞书开放平台给应用开 bitable:app（建表、写行、传缩略图、加协作者都用它）并发布版本。
@@ -196,14 +326,19 @@ table:
   enabled: false
   name: POD 毛毯选款表
   share_with: []              # 加为可管理协作者的 open_id；空 = 最近在卡片上选款的人
+  share_edit: []              # 每本新周表格复制后加成可编辑的 open_id（公开知识库加不了成员时用）
   link_days: 90               # 原图下载链接（OSS 签名，不占飞书空间）的有效天数
   link_refresh_days: 15       # 剩不到这么多天就续签
   wiki_space_id: ""           # 飞书知识库 space_id；空 = 留在云空间。填了就把这本表（候选表和选中的款）挪进知识库
   # 每张候选表最底下的「▶ 选款完成」控制行：在它的「选中」打勾 = 点了选款完成（订阅了记录变更事件时几秒内，
   # 否则巡检兜底最多 10 分钟）；控制行下面每个选中的款一行套图状态和下载链接。false = 不建、不处理
   control_row: true
+  # 按钮行下面一行原图案（「【原图】S01 名字」，提取过平面图案就是图案，类型「原图」）：画册「待选」的第一张，方便和
+  # 候选图对照；勾了不处理。跟着 control_row（它关着时也不管这一行）。false = 删掉这一行
+  original_row: true
   # 默认视图：候选表打开只看「待选」（另有「全部」），选中的款打开只看「待上架」（另有「已上架」「全部」）；
-  # 候选表表名前面写选没选过（【已选】【有新图】）。程序给的链接直接打开这个视图。false = 不建视图、不加前缀
+  # 候选表表名前面写出图进度和选款进度（【未出完】【未出完·已选N张】【已出完】【已出完·已选N张】【已出完·选款完成】）。
+  # 程序给的链接直接打开这个视图。false = 不建视图、不加前缀
   views: true
   # 「选中的款」的下载确认：一款一个「下载确认」勾（下载好这一款的套图后打勾），表按隐藏的「排序」排：新出完的
   # 套图在最上面、确认过的沉底；一个批次的款都勾了就算这个批次的交付包已下载（任务照常自动归档），反过来交付包标了
@@ -220,6 +355,23 @@ table:
   # podctl maintenance migrate-week；搬完再打开。false = 照旧一本表格
   weekly: false
   weekly_since: "2026-10-26"  # 上传日期早于这一天的任务留在旧表格
+  # 单本周表格的上限：一本多维表格的数据表 + 仪表盘 + 文档最多 300 个（blocks）、文件夹最多 100 个（folders）。新的一天要开在
+  # 这一周最后一本里时，它至少要剩下 day_blocks 个块、day_folders 个文件夹（一天最多传过 105 张，每张一张候选表），不够就续开
+  # 一本「POD 选款表 W47（11.16–11.22）续 2」放这一天和之后几天；已经建在某本里的那一天，那本写满后剩下的候选表进续本里的
+  # 「11-20 周五（续）」文件夹。一般不用改
+  book_limits: {blocks: 300, folders: 100, day_blocks: 120, day_folders: 15}
+  # 周表格里每天的文件夹下按上传人再分一层「张三 10-26」文件夹（同一本表格里文件夹不能重名，所以带日期）放候选表，旁边并排一个他自己的「张三 10-26 已归档」放归档的候选表（文件夹只能套两层）
+  # （「选中的款」、当天的「已归档」（只放认不出上传人的）仍在当天这一层）。上传人在
+  # seed add 时从飞书上传的路径认（渠道会话表 uploader_store，空 = $DEER_FLOW_HOME/channels/store.json）。名字先看
+  # uploader_names（手填，{ou_…: 张三}），没填的取飞书通讯录（姓名要应用身份开 contact:user.base:readonly「获取用户基本
+  # 信息」，通讯录范围包含成员；取不到时候选表先放当天文件夹，开了之后自动补挪）。每日仪表盘的上传人名字也用这两处。
+  # 补登记的老任务也按人放（seed uploaders backfill / seed uploader 之后下一次表格同步挪）。false = 照旧都放在当天文件夹
+  uploader_folders: true
+  uploader_store: ""
+  uploader_names: {}
+  # 补登记上线前任务的上传人（podctl seed uploaders backfill）时去哪找原上传文件：deer-flow 的用户目录
+  # （<账号>/threads/<会话>/user-data/uploads），空 = $DEER_FLOW_HOME/users。补登记的也按上传人放候选表
+  uploader_users: ""
   # 人在表里改的格子落库（table_cells / table_cell_log：旧值、新值、修改人、修改时间、程序怎么处理的）：「选中的款」
   # 巡检每隔 cells_read_minutes 整张读一次（改了「上架标题」的同步到店铺，改了程序写的上架列下次写表改回）；
   # 「已上架的款」、候选表在各自回读时记。false = 不读「选中的款」（另外两张照记）
@@ -247,6 +399,8 @@ mooya:
   base_url: http://host.docker.internal:5173   # 生产（nginx 反代到 mooya backend）；联调 dev 用 http://host.docker.internal:5006
   token_name: MOOYA_SERVICE_TOKEN              # 服务令牌写在 secrets.env；mooya 那边只存它的 sha256
   preset: pod_blanket                          # mooya 侧的预设名（毯子、图案管线默认参数）
+  preset_2d: pod_blanket_2d                    # 候选表勾了「2D 标签」的款用这个预设：出图同上，mooya 入包时给 7 张场景图
+                                               # 加左下角「2D flat printing」（07 机洗 / 08 适用场景和尺码图不加），见 label2d.py
   timeout_seconds: 60                          # 单次请求超时（建任务要上传一张原图）
   # 另加的客户端（每个绑 mooya 的一个租户，令牌各写在 secrets.env）。每套套图记着交它的客户端，查进度、取图都用它；
   # 老客户端 legacy（上面的 token_name，platform_internal）留着查以前交的套图
@@ -258,12 +412,15 @@ scenes:
   enabled: true
   auto_after_accept: true     # 点「选款完成」后自动给这个任务里选中、还没出过套图的款出
   max_in_flight: 2            # 同时最多几款在 mooya 上跑（mooya 管线是客户作业共用的）
+  # 排着的先交哪些：day_person = 先交更早那天上传的、同一天按人轮流（在出最少的人先交）；fifo = 按入队先后
+  queue_order: day_person
   poll_seconds: 30            # 后台进程查一次进度的间隔
   sync_max_minutes: 40        # 一个后台进程最多跑这么久，没出完的由下一次巡检接着查
   max_attempts: 6             # 一款拉图 / 存图连续出错这么多次就记「没出成」；mooya 连不上、5xx 不算次数，等下一次查
   batch_packages: true        # 每个裂变批次打一个交付包（每款一个文件夹）：链接在任务列表开头、候选表「套图交付包」列、套图出完卡片
   # 自愈（只管定了店铺、还没进采集箱的款）：缺图且图位对不上 → 让 mooya 补缺图（最多 2 次，老 mooya 没有动作端点就整套重出）；
-  # 没出成 → 整套重出 auto_retry_failed 次；mooya 熔断暂停超过 auto_resume_minutes 分钟 → 让它接着跑（最多 2 次）。
+  # 没出成 → 马上整套重出 auto_retry_failed 次，之后线路类失败（5xx、连不上、断开）按 batch.auto_retry 的节奏继续重出，
+  # 满 24 小时放弃；mooya 熔断暂停超过 auto_resume_minutes 分钟 → 让它接着跑（最多 2 次）。
   # 用完次数还不行的进「POD 待办」的「上架要你看」。false = 都等人
   auto_heal: true
   auto_retry_failed: 1
@@ -303,14 +460,27 @@ temu:
   brand_recheck_hours: 6      # 品牌写满次数还没写上的，之后每隔这么久再核对一次
   alert_stuck_hours: 6        # 一款在同一环节卡这么久（建箱 / 品牌 / 发布中 / 套图）进「上架要你看」
   alert_failures: true        # 上架后台这一轮有没上成的发红卡（每款一次）
+  # mooya 模式的「上架卡住」提醒（2026-11-27）：发到推送群，notify.style: brief 下也发。样板缺必填属性整店在等 →
+  # 按店发（还卡着最多每 repeat_hours 小时再发，恢复发一行）；mooya 重试用尽判了没上成的 → 按店铺 + 原因汇总一张卡
+  # （alert_failures 关着不发这一类）。enabled: false 退回上面那张红卡（精简通知下不发）
+  # 2026-11-30 加一类：确认了、套图出完超过 stuck_hours 小时还没交给 mooya 的 → 按店铺 + 还在等什么汇总一张卡，
+  # 同一组最多每 stuck_repeat_hours 小时再发；stuck_hours: 0 关掉这一类
+  alerts:
+    enabled: true
+    repeat_hours: 6
+    stuck_hours: 24
+    stuck_repeat_hours: 24
   stores: []                  # 每家店：{key, label, name, prefix, shop_id, template_detail_id, brand, brand_id}，顺序 = 候选表店铺列的顺序
-  # 例（2026-11-02 起线上四家店；同一款几家店时交付包用排在最前的那家的货号起名）：
+  # 例（2026-11-02 起线上四家店，2026-11-13 起六家；同一款几家店时交付包用排在最前的那家的货号起名）：
   # - {key: s1, label: 1店, name: 毛毯pod, prefix: FLRP, shop_id: "整数店铺 ID", template_detail_id: "样板的采集箱 ID", brand: MIANDUDU, brand_id: "妙手 brandId"}
   # - {key: s2, label: 2店, name: 毛毯POD2店, prefix: JUHP, shop_id: "整数店铺 ID", template_detail_id: "样板的采集箱 ID", brand: MIANDUDU, brand_id: "妙手 brandId"}
   # - {key: s3, label: 3店, name: CozWeave H, prefix: FLow, shop_id: "整数店铺 ID", template_detail_id: "样板的采集箱 ID", brand: MIANDUDU, brand_id: "妙手 brandId"}
   # - {key: s4, label: 4店, name: LoomNest J, prefix: Deer, shop_id: "整数店铺 ID", template_detail_id: "样板的采集箱 ID", brand: MIANDUDU, brand_id: "妙手 brandId"}
+  # - {key: s5, label: 5店, name: 毛毯POD 5店, prefix: WMT, shop_id: "整数店铺 ID", template_detail_id: "样板的采集箱 ID", brand: MIANDUDU, brand_id: "妙手 brandId"}
+  # - {key: s6, label: 6店, name: 毛毯POD 6店, prefix: LMT, shop_id: "整数店铺 ID", template_detail_id: "样板的采集箱 ID", brand: MIANDUDU, brand_id: "妙手 brandId"}
   # temu.engine: mooya 时 mooya 那边（交套图的客户端绑的租户）要有同 key、同前缀、同店名的店铺行（doctor 会比对）；
-  # 一家店在 mooya 别的租户也配着时（1店 / 2店的精作款在 ai_temu），前缀必须不一样：货号按租户续号、底账按货号认行。
+  # 一家店在 mooya 别的租户也配着时（1店 / 2店 / 5店 / 6店的精作款在 ai_temu），前缀必须不一样：货号按租户续号、底账按货号认行。
+  # prefix 只能是纯字母（mooya 领号的规则）；精作款那边可以带店号开头（05MT / 06MT），这里不能。
   # shop_id 是妙手接口里的整数店铺 ID（不是后台的 v2_…，`podctl temu probe` 能列出）；prefix 的大小写照店里已用的货号，
   # 号从 mooya 续（店里人工上过的号要先在 mooya 的 delivery_name_reservations 补上，见 DEPLOYMENT.md）。
   # brand_id 是店铺模式详情里的 brandId（样板克隆带不进品牌，进箱后程序单独写）：妙手前端品牌下拉栏旁边的号不是它，
@@ -327,12 +497,16 @@ temu:
   listed:
     enabled: true             # 「已上架的款」飞书表
     read_minutes: 30          # 隔多久回读一次人填的列（Temu 状态、销量、销售额、备注）；人改的「上架标题」同步到店铺
-    # 底账来源：local = 本机 listed_products（只有这里上的款）；mooya = 四家店统一读 mooya 底账（含 1店 / 2店交付工作台上的、
+    # 底账来源：local = 本机 listed_products（只有这里上的款）；mooya = 各店统一读 mooya 底账（含 1店 / 2店 / 5店 / 6店交付工作台上的、
     # 回填的人工款），人填的列和改的标题写回 mooya。clients 是拉底账用的 mooya 客户端（各绑一个租户），空 = mooya.submit_client
     source: local
     clients: []               # 例：[deerflow, ai_temu]（ai_temu 绑 1店 / 2店的租户，mooya 那边只给它底账权限）
-    pull_minutes: 2           # 隔多久拉一次 mooya 底账（巡检里）
-    sync_batch: 80            # 一次表格同步最多写几行（第一次补上千款分几轮写完）
+    pull_minutes: 2           # 隔多久拉一次 mooya 底账（网关定时器每分钟看一眼，到点拉起后台 temu listed pull --due；新动销靠它发现）
+    sync_batch: 80            # 一次表格同步最多建几行新行（第一次补上千款分几轮建完）
+    update_batch: 1000        # 一次表格同步最多改几行已有的行（成批写，一页 500 行；补一列上千行也只要几次调用）
+    # 上架后监控（mooya 按妙手发布记录 / 订单算，底账 monitor 块）的店铺提醒，进「POD 待办」的「上架要你看」；0 = 不提醒
+    auth_warn_days: 14        # 妙手店铺授权剩不到这么多天
+    orders_quiet_days: 3      # 订单同步开着、这家店有过订单，却这么多天没有新订单（订单 Token 可能被回收）
     # 精作款周表格（要 source: mooya 和 table.wiki_space_id）：这几个客户端的款（mooya 上做的 1店 / 2店）不进「已上架的款」
     # （按客户端分：这里自己上到 1店 / 2店的款照样进「已上架的款」），
     # 按上架日期进知识库「精作款」下面的周表格「精作款 W44（10.26–11.01）」，每天一张表「10-26 周一」。
@@ -341,6 +515,30 @@ temu:
     crafted:
       enabled: false
       clients: [ai_temu]
+    # 动销后的规格图案（size_packs.py）：一款第一次出单后按毛毯规格出三张 JPG（3:4 = 30x40 / 60x80 英寸、4:5 = 40x50、
+    # 5:6 = 50x60），打成「货号_规格图案.zip」传 OSS，写进「已上架的款」/ 精作款的「规格图案」列，新动销推送时一起发。
+    # 要开 OSS 和本节的「已上架的款」
+    sizes:
+      enabled: false
+      # 怎么改比例（2026-11-23）：
+      # - crop_line_fit：交 mooya 叠线逐档裁切适配（POST /api/service/v1/crop-line-fit，令牌用 mooya.submit_client）。每个比例
+      #   各算：差额 ≤5% 只拉伸；更大的（一般是 3:4）在原图上画 25/50/75/100 四档居中线，视觉模型逐档看会不会切到内容，
+      #   取最深的安全档两端对称裁、剩下的拉伸；三张都是精确比例、都不放大
+      # - p17（缺省，旧做法）：大模型（P17，走 llm.default_model）整款判一次拉伸还是裁切，三张同一种做法（带边框的拉伸）
+      # 先上 mooya 的接口再切 crop_line_fit；改回 p17 下一分钟生效（已做好的包不动）
+      engine: p17
+      fit_timeout_seconds: 180  # crop_line_fit 等 mooya 判档最多多少秒（一次视觉调用一般 15–30 秒）
+      # 设计出血（2026-12-04）：改好比例以后四边各向外加几厘米（0 = 不加），定制成图也用这一项。边框沿法线拉开：
+      # 只拉宽最外一圈和边缘同色的边框带，带以内不动；成品按 1 英寸 = 2.5 cm。开着时规格图包出四张
+      # （30x40 / 40x50 / 50x60 / 60x80，同为 3:4 的两个尺寸出血像素不一样）；已做好的包不回头重做
+      bleed_cm: 0
+      wait_minutes: 20        # 新动销卡片最多等规格图这么多分钟；等不到先发卡片，做好了单独补发
+      max_attempts: 3         # 一款最多试几次（判定失败到最后一次按拉伸兜底）
+      # 对账（2026-11-19）：首单在这之后、却没有可用规格图的款，巡检每 10 分钟补排——新动销那一下丢了的连卡片一起补，
+      # 首单进底账时已过 notify.sales.fresh_hours 的只出包；没做成的：记在进底账之前的重排一次，进底账之后的隔 6 小时
+      # 再排（首单 7 天内，留着判定）；首单还新鲜的做好后补发给动销接收人。写 ISO 时间（带引号），一般填打开 sizes 的时刻；
+      # 不写 = 不对账（只靠新动销那一下）。podctl temu listed sizes --reconcile --dry-run 先看会补哪些
+      since: ""
 
 # Temu 官方 Partner 接口（已上架的款改标题、回读 Temu 商品 ID / 审核 / 在售状态；妙手改不了已发布的半托商品）。
 # 先在 Temu Partner 平台建应用、店铺在跨境卖家中心「系统管理 → 授权管理」授权，再跑只读的 `podctl temu open probe` 验证。
@@ -382,14 +580,32 @@ storage:
     upload_rate_kbps: 0       # 上传限速（KB/s），0 = 不限；走公网 endpoint 时建议限速，免得挤占宿主机上行
     timeout_seconds: 120
 
+# 「下载图案」改 JPG（pattern_jpg.py）：「选中的款」「已上架的款」、精作款三张表的「下载图案」和新动销推的原图都给 JPG
+# （PNG 太大）。每张原图转一份（原图从 OSS 读进内存，JPG 传上 OSS 后删本机副本），巡检时后台补转，没转好的行先留原链接
+pattern_jpg:
+  enabled: false
+  quality: 95                 # JPG 质量（50–100，4:4:4 不做色度抽样）
+
 # 网关定时器（飞书渠道启动后每分钟调一次 podctl tick --auto）：到点才巡检、每天发一次日报
 schedule:
   enabled: true
   tick_interval_minutes: 10   # 不填则用 batch.wake_interval_minutes
   daily_report_at: "21:00"    # 按 timezone 的本地时间；留空 = 不发日报（notify.style 为 full 时用）
-  # notify.style 为 brief 时发状态总结的时刻（按 timezone；取代日报）：待你处理 / 待生成·进行中 / 今日已完成 / 异常，
-  # 什么都没有时不发；留空 = 不发总结
+  # notify.style 为 brief 时发动销报告的时刻（按 timezone；取代日报）：新动销 / 今天还有单，
+  # 两节都空时不发；留空 = 不发报告
   digest_at: ["10:00", "15:00", "21:00"]
+
+# 每日仪表盘（dashboard.py）：每周选款表里每天的文件夹放一个「11-04 仪表盘」：最前面各店选中（候选表勾店铺、过了 5 分钟
+# 犹豫期的款），再分裂变出图 / 套图生成 / 上架（自动化和精作分开）三段与近 14 天趋势；数在那本周表格「仪表盘数据」
+# 文件夹里的「看板数据」（整体 / 每家店 / 每个人员一天一行）和「看板构成」两张表。一张参考图的选中、没选、裂变、套图、
+# 自动化上架都算在它上传的那一天，几天后再选也会改那一天；精作上架按上架日。另有这一天上传、现在还停着的裂变出图中、待选、
+# 套图生成中、自动化上架流水线。网关每分钟看一眼，满 refresh_minutes 才刷新（不跟 10 分钟总巡检）；第二天早上
+# 9 点打已定稿，定稿后这天上传的图再有动作仍整行重算。
+# 要开着每周选款表（table.weekly）；应用要开 base:dashboard:read / create / update / delete（没开时数照写、仪表盘建不出来）。
+# 扔图 / 裂变按上传人统计：上线前登记的任务用 podctl seed uploaders backfill 补上传人
+dashboard:
+  enabled: false
+  refresh_minutes: 5
 
 # CFG17 旧开关（下单类的自动上架）：只能是 false。Temu 上架见上面的 temu.*：默认每一款人勾「确认上架」，
 # 开了 temu.auto 的店勾店铺就一路上到发布（有撤销窗口、能暂停，全程留痕）
@@ -404,13 +620,50 @@ project:
 
 notify:
   # full = 每个后台任务、套图、归档、有异常的巡检都发卡片，每天按 schedule.daily_report_at 发日报；
-  # brief = 只发三样（digest.py）：有待办时按 todo 的间隔提醒、schedule.digest_at 的状态总结、
-  #   你发起的事做完回一行（出错卡住发两行红卡）；程序自己推进的（出图、套图、归档、巡检）只写进状态总结
+  # brief = 只发两样（digest.py）：第一次出单每款马上一张「新动销」（所在表格、图案缩略图、「下载图案」「打开表格」），
+  #   后面跟一条图案原图文件（超过 30MB 不发）；schedule.digest_at 的动销报告。任务进度、做完回执、异常、失败红卡都不发
   style: full
-  # 巡检通知只在有告警或需要人工时发，同样内容在这个时长内不重复发；brief 时出图 / 套图同样的出错也按它去重
+  # 巡检通知只在有告警或需要人工时发，同样内容在这个时长内不重复发（full 时用）
   renotify_hours: 6
-  todo:                         # brief 时的待办提醒
-    interval_minutes: 60        # 有待办时多久提醒一次；0 = 不单独提醒（只在状态总结里列）
+  sales:                        # brief 时的动销
+    fresh_hours: 36             # 首单时间在这么多小时以内才马上推；0 = 不马上推。更早的历史回填不推
+    # 新动销和动销报告发给谁：每人各收一份（发到他和机器人的单聊，按钮能点）；空 = 发到下面 feishu.receive_id 那一个。
+    # 要先和机器人说过话（有单聊），open_id 在 channels/store.json 或 podctl seed uploaders status 里找。配了 push_group 时不用它
+    receivers: []               # 例：[{name: 韦笑, open_id: ou_xxx}, {name: 盘帅, open_id: ou_yyy}]
+  # 推送群（2026-11-20）：写了 chat_id 就把新动销、动销报告、每日销量、--notify「发给大家」和没指定接收人的通知都只发到这个群
+  # 一份，单聊只回本人的请求（喂图登记、查款、规格图、销量）。群里的卡片只留链接按钮（工作台只在单聊能用）。
+  # 建群：podctl notify --create-group "POD 推送"（要应用开「创建群」权限 im:chat:create；成员缺省是上面的 receivers，
+  # 群主是 feishu.receive_id 那个人），把输出的 config 写到这里。留空 / 删掉 = 照旧按 receivers 逐人发
+  push_group: {}                # 例：{name: POD 推送, chat_id: oc_xxx}
+  # 推送记录（2026-12-07，网页「POD 推送」按它回放）：每发一条飞书消息写一行业务库 push_log，写入时顺手删掉这么多天以前的；
+  # 0 = 不删
+  push_log_days: 180
+  # 每日销量总结（daily_sales.py，brief 时、要 temu.listed.source: mooya）：每天 at 之后推一张「昨日销量」给上面的
+  # receivers（配了 push_group 发到群里）：各店件数 / 单数 / 动销款、合计、销量排名（前 top 款）。数取 mooya 订单明细；妙手每天只从 Temu 拉两批单
+  # （约 0 点后、早上 7 点前后），昨天的单在妙手里到齐（通常早上 7–8 点）才发，等到 wait_until 照发（卡片写妙手订单进到几点、
+  # 这一天还不全）。第一次打开只记下，从下一天开始发。
+  # 没写或 enabled: false = 不定时发；单聊发「销量 / 今日销量 / 11-12 销量」、工作台「销量」按钮随时都能查
+  daily_sales:
+    enabled: true
+    at: "00:00"
+    wait_until: "10:00"
+    top: 10
+  # 停单提醒与补发（orders_watch.py，2026-11-27，brief 时、要 temu.listed.source: mooya）：妙手 stall_hours 小时没进新单（妙手每天只
+  # 拉两批单，约 0–1 点、6:20–8:00，正常最长隔 17 小时左右）、mooya sync_hours 小时没从妙手拉单、或一直读不到 mooya，就在推送群发
+  # 「POD 订单停了」；单回来发「POD 订单恢复了」，mooya 一小时没再收进新单后补发停单期间每天的「POD 销量（更正）」和一张新动销汇总。
+  # 停单期间的首单不逐款推（规格图案包照样后台做）。podctl report orders 看状态；上线前就停过的一段用 --gap-from … --send 手动补
+  orders_watch:
+    enabled: false
+    stall_hours: 20
+    sync_hours: 3
+  # 定时排队卡（queue_view.py，brief 时）：到点发一张「POD 排队」给上面的 receivers（配了 push_group 发到群里）：每个人每天
+  # 传的图在裂变 / 套图排到哪、预计几点出完。裂变和套图两段都空着不发；第一次打开只记下现在、从下一个时刻开始发。
+  # at 不写 = 跟 schedule.digest_at 同一时刻。随时查：单聊发「排队」「排队 名字」、推送群 @机器人「排队」、工作台「排队」
+  queue_report:
+    enabled: true
+    at: []
+  todo:                         # 手动 report todo 用；brief 不再按它自动提醒
+    interval_minutes: 60        # 有待办时多久提醒一次；0 = 不单独提醒
     active_hours: "09:00-21:00" # 只在这个时段里提醒（按 timezone，开始含、结束不含）；留空 = 全天
     # 提醒哪几类：待挑选 / 待下载（交付包打好、没标已下载）/ 套图等人工 / 上架要你看（没上成、卡太久、货号、品牌、
     # 标题不合规、链接快到期、Temu 驳回）

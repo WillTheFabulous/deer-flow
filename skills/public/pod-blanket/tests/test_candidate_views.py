@@ -1,5 +1,6 @@
 """候选表的默认视图（视图版本 6：表格「全部」、画册「全部画册」「已选中」「待选」；之前的几套就地升级、挪位置）、
-列的先后与画册卡片、表名前缀（【已选N款】【选款完成】【有新图】）：table.views 打开时。"""
+列的先后与画册卡片、表名前缀（【未出完】【未出完·已选N张】【已出完】【已出完·已选N张】【已出完·选款完成】）：
+table.views 打开时。"""
 
 from __future__ import annotations
 
@@ -46,13 +47,18 @@ def _state_is(fake, table_id: str, option: str) -> dict:
 
 
 def _pending_filter(fake, table_id: str) -> dict:
-    """画册「待选」：选款结果是待选（按钮行、预留行、套图行、已选中的不放进来）。"""
-    return _state_is(fake, table_id, candidates.STATE_PENDING)
+    """画册「待选」（视图版本 8）：选款结果是待选，或类型是原图（原图案行）；按钮行、预留行、套图行、已选中的不放进来。"""
+    state = _field(fake, table_id, candidates.STATE_FIELD)
+    kind = _field(fake, table_id, candidates.TYPE_FIELD)
+    return {
+        "conjunction": "or",
+        "conditions": [_is(state, candidates.STATE_PENDING), _is(kind, candidates.TYPE_ORIGINAL)],
+    }
 
 
 def _picked_filter(fake, table_id: str) -> dict:
-    """画册「已选中」：选款结果是已选中。"""
-    return _state_is(fake, table_id, candidates.STATE_APPROVED)
+    """画册「已选中」（视图版本 9）：公式列「算已选」是「是」（v3 筛选；勾上马上出现）。"""
+    return {"logic": "and", "conditions": [[candidates.PICK_FIELD, "==", viewmod.PICK_YES]]}
 
 
 def _all_gallery_filter(fake, table_id: str) -> dict:
@@ -95,7 +101,8 @@ def _grid_order(fake, table_id: str) -> list[str]:
     """表格视图该有的列序：GRID_FRONT 里表中有的排最前，其余照表里的先后，「排序」藏起来。"""
     names = [f["field_name"] for f in fake.bitable_tables[table_id]["fields"]]
     front = [n for n in candidates.GRID_FRONT if n in names]
-    return front + [n for n in names if n not in front and n != candidates.ORDER_FIELD]
+    hidden = {candidates.ORDER_FIELD, candidates.PICK_FIELD}
+    return front + [n for n in names if n not in front and n not in hidden]
 
 
 def _cover(fake, table_id: str, view: str = "已选中") -> str:
@@ -188,15 +195,16 @@ def test_new_table_has_four_views(home, fake, seed_image) -> None:
     assert fake.view_waits == []
     assert views["全部"]["property"]["filter_info"] is None
     assert views["全部画册"]["property"]["filter_info"] == _all_gallery_filter(fake, table_id)
-    assert views["已选中"]["property"]["filter_info"] == _picked_filter(fake, table_id)
+    assert views["已选中"].get("filter_v3") == _picked_filter(fake, table_id)
     assert views["待选"]["property"]["filter_info"] == _pending_filter(fake, table_id)
     _assert_sorted(fake, table_id)
-    # 建表时就摆好列：下载链接在前面，画册卡片上是勾选框、改了什么、类型、出图方式（「全部画册」多一个选款结果）
+    # 建表时就摆好列：勾选框（选中、2D 标签）和下载链接在前面，画册卡片上是勾选框、改了什么、类型、出图方式（「全部画册」多一个选款结果）
     _assert_layout(fake, table_id)
-    assert fake.visible_names(table_id, "全部")[:6] == [
+    assert fake.visible_names(table_id, "全部")[:7] == [
         "素材",
         "缩略图",
         "选中",
+        "2D 标签",
         "下载原图",
         "下载套图",
         "套图交付包",
@@ -224,7 +232,7 @@ def test_new_table_has_four_views(home, fake, seed_image) -> None:
     assert table["name"] == _expected_name(ctx)
 
 
-def test_name_marks_follow_selection(home, fake, seed_image) -> None:
+def test_name_marks_follow_drawing_and_selection(home, fake, seed_image) -> None:
     ctx, picked = _setup(home, seed_image, approve=1)
     set_config(home, "table.views", True)
     ctx = reopen(home)
@@ -232,21 +240,22 @@ def test_name_marks_follow_selection(home, fake, seed_image) -> None:
     assert cli.main(["seed", "name", "S01", "--set", "森林三伙伴", "--by", BY]) == 0
     candidates.sync(ctx)
     table_id, table = _candidate_table(fake)
-    # 选了 1 款、还没点选款完成 →【已选1款】
-    assert table["name"] == _expected_name(ctx, candidates.mark_picked(1))
-    assert table["name"].startswith("【已选1款】") and "森林三伙伴" in table["name"]
-    # 一款都没选、也没点选款完成：不加前缀
+    # 图都出完了、选了 1 张、还没点选款完成 →【已出完·已选1张】
+    assert table["name"] == _expected_name(ctx, candidates.mark_picked(1, True))
+    assert table["name"].startswith("【已出完·已选1张】") and "森林三伙伴" in table["name"]
+    # 一张都没选 →【已出完】
     with ctx.db.tx() as conn:
         conn.execute("UPDATE assets SET human_decision = NULL WHERE asset_id = ?", (picked[0],))
-    assert candidates.name_marks(ctx) == {"S01": ""}
+    assert candidates.name_marks(ctx) == {"S01": candidates.MARK_FINISHED}
     with ctx.db.tx() as conn:
         conn.execute("UPDATE assets SET human_decision = 'approved' WHERE asset_id = ?", (picked[0],))
-    # 选款完成（没勾的算不要）→【选款完成】
+    # 选款完成（没勾的算不要）、没有待选 →【已出完·选款完成】
     _age_selection(ctx)
     candidates.accept(ctx, "S01", by=BY)
     candidates.sync(ctx)
-    assert table["name"] == _expected_name(ctx, candidates.MARK_DONE)
-    # 验收过、又有新图进选款 →【有新图】
+    assert table["name"] == _expected_name(ctx, candidates.MARK_FINISHED_DONE)
+    assert table["name"].startswith("【已出完·选款完成】")
+    # 验收过、又有新图进选款（有待选）→【已出完·有新图】（2026-11-04 起；之前回到【已出完·已选1张】）
     review_id = ctx.db.scalar(
         "SELECT review_id FROM reviews WHERE subject_type = 'asset_selection'"
         " AND status = 'decided' AND subject_id <> ? ORDER BY review_id LIMIT 1",
@@ -258,9 +267,28 @@ def test_name_marks_follow_selection(home, fake, seed_image) -> None:
             " WHERE review_id = ?",
             (review_id,),
         )
-    assert candidates.name_marks(ctx) == {"S01": candidates.MARK_NEW}
+    assert candidates.name_marks(ctx) == {"S01": candidates.MARK_FINISHED_NEW}
     candidates.sync(ctx)
-    assert table["name"] == _expected_name(ctx, candidates.MARK_NEW)
+    assert table["name"] == _expected_name(ctx, candidates.MARK_FINISHED_NEW)
+    assert table["name"].startswith("【已出完·有新图】")
+    # 继续裂变：又确认了一个方向、还没出完 →【未出完·有新图】
+    _second_round(ctx, run=False)
+    assert candidates.name_marks(ctx) == {"S01": candidates.MARK_UNFINISHED_NEW}
+    candidates.sync(ctx)
+    assert table["name"].startswith("【未出完·有新图】")
+    # 再点一次选款完成、待选都判完：还没出完时是【未出完·选款完成】
+    _age_selection(ctx)
+    candidates.accept(ctx, "S01", by=BY)
+    assert candidates.name_marks(ctx) == {"S01": candidates.MARK_UNFINISHED_DONE}
+    candidates.sync(ctx)
+    assert table["name"].startswith("【未出完·选款完成】")
+    # 没点过「选款完成」的照旧看出图进度和选了几张：还没出完、选了 1 张 →【未出完·已选1张】；一张都没选 →【未出完】
+    with ctx.db.tx() as conn:
+        conn.execute("UPDATE candidate_tables SET accepted_at = NULL WHERE seed_id = 'S01'")
+    assert candidates.name_marks(ctx) == {"S01": candidates.mark_picked(1, False)}
+    with ctx.db.tx() as conn:
+        conn.execute("UPDATE assets SET human_decision = NULL WHERE asset_id = ?", (picked[0],))
+    assert candidates.name_marks(ctx) == {"S01": candidates.MARK_UNFINISHED}
     # 关掉 table.views：前缀去掉
     set_config(home, "table.views", False)
     ctx = reopen(home)
@@ -298,7 +326,7 @@ def test_old_tables_get_views_on_next_sync(home, fake, seed_image) -> None:
     assert fake.view_waits == []
     assert views["全部"]["property"]["filter_info"] is None
     assert views["全部画册"]["property"]["filter_info"] == _all_gallery_filter(fake, table_id)
-    assert views["已选中"]["property"]["filter_info"] == _picked_filter(fake, table_id)
+    assert views["已选中"].get("filter_v3") == _picked_filter(fake, table_id)
     assert views["待选"]["property"]["filter_info"] == _pending_filter(fake, table_id)
     _assert_sorted(fake, table_id)
     _assert_layout(fake, table_id)
@@ -330,7 +358,7 @@ def test_views_from_before_sorting_are_redone_once(home, fake, seed_image) -> No
     out = candidates.sync(ctx)
     assert out["views"] == 1
     assert views["待选"]["property"]["filter_info"] == _pending_filter(fake, table_id)
-    assert views["已选中"]["property"]["filter_info"] == _picked_filter(fake, table_id)
+    assert views["已选中"].get("filter_v3") == _picked_filter(fake, table_id)
     assert views["全部画册"]["property"]["filter_info"] == _all_gallery_filter(fake, table_id)
     _assert_sorted(fake, table_id)
     # 可见列是整份覆盖：人藏过的列照样藏着，其余照新的列序
@@ -527,13 +555,13 @@ def test_galleries_stay_put_while_selecting(home, fake, seed_image) -> None:
     out = candidates.sync(ctx)
     assert "views" not in out and "galleries" not in out
     assert not [c for c in fake.bitable_calls[calls:] if "/views" in c[1]]
-    assert candidates.name_marks(ctx)["S01"] == candidates.MARK_DONE
+    assert candidates.name_marks(ctx)["S01"] == candidates.MARK_FINISHED_DONE
     _second_round(ctx)
     candidates.sync(ctx)
-    assert candidates.name_marks(ctx)["S01"] == candidates.MARK_NEW
+    assert candidates.name_marks(ctx)["S01"] == candidates.MARK_FINISHED_NEW
     views = _views(fake, table_id)
     assert views["全部画册"]["property"]["filter_info"] == _all_gallery_filter(fake, table_id)
-    assert views["已选中"]["property"]["filter_info"] == _picked_filter(fake, table_id)
+    assert views["已选中"].get("filter_v3") == _picked_filter(fake, table_id)
     assert views["待选"]["property"]["filter_info"] == _pending_filter(fake, table_id)
     assert views["已选中"]["cover_fit"] == views["待选"]["cover_fit"] == "fit"
 
@@ -575,7 +603,7 @@ def test_v5_views_shift_into_place(home, fake, seed_image) -> None:
     assert views["已选中"]["view_id"] == old["pending"] and views["已选中"]["cover_fit"] == "fit-pending"
     assert "cover_fit" not in views["待选"]
     assert views["全部画册"]["property"]["filter_info"] == _all_gallery_filter(fake, table_id)
-    assert views["已选中"]["property"]["filter_info"] == _picked_filter(fake, table_id)
+    assert views["已选中"].get("filter_v3") == _picked_filter(fake, table_id)
     assert views["待选"]["property"]["filter_info"] == _pending_filter(fake, table_id)
     assert fake.view_waits == [1.0]
     made = fake.bitable_calls[calls:]
@@ -645,7 +673,7 @@ def test_v4_views_go_straight_to_v6(home, fake, seed_image) -> None:
     assert views["全部"]["view_id"] == old["pending"] and views["全部"]["property"]["filter_info"] is None
     assert views["全部画册"]["view_id"] == old["gallery"] and views["全部画册"]["cover_fit"] == "fit"
     assert views["全部画册"]["property"]["filter_info"] == _all_gallery_filter(fake, table_id)
-    assert views["已选中"]["property"]["filter_info"] == _picked_filter(fake, table_id)
+    assert views["已选中"].get("filter_v3") == _picked_filter(fake, table_id)
     assert views["待选"]["property"]["filter_info"] == _pending_filter(fake, table_id)
     assert "vewOldAll" not in {v["view_id"] for v in fake.bitable_views[table_id]}
     assert fake.view_waits == [1.0]

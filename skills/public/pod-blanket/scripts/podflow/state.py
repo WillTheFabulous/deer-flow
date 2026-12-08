@@ -16,6 +16,7 @@ import os
 from collections import Counter
 from typing import Any
 
+from . import fair_order
 from .db import DB, log_event, open_review
 from .util import dumps, iso, loads, now_iso, parse_iso, utcnow
 
@@ -25,9 +26,9 @@ JOB_TERMINAL = frozenset({"complete", "failed"})
 RESUMABLE_BLOCKS = frozenset(
     {"daily_cap", "budget_zero", "total_cap", "review_backlog", "deadline"}
 )
-# 领取顺序：fair = 选款里要求的修改最先，其余按任务（系列）轮流——当前在出最少的先领，一样多时先来先到；
-# fifo = 先来先到
-QUEUE_ORDERS = ("fair", "fifo")
+# 领取顺序：day_person（2026-11-23 起线上）= 选款里要求的修改最先，其余先出更早那天上传的、同一天按人轮流（fair_order）；
+# fair = 修改最先，其余按任务（系列）轮流——当前在出最少的先领，一样多时先来先到；fifo = 先来先到
+QUEUE_ORDERS = (fair_order.ORDER, "fair", "fifo")
 # 不属于任何任务的调用（拆解、策划、画面描述、图案提取、批次反馈）是别的进程在跑：超过这么久还没结才算遗留
 STALE_CALL_MINUTES = 60
 _FAIR_CANDIDATES = 500
@@ -75,6 +76,78 @@ def _fair_pick(conn, rows: list[Any]) -> Any:
     )[1]
 
 
+# 任务 → 参考图上传时间与上传人（批次挪过、系列不在了的任务 LEFT JOIN 出来是空，按进队那天、NOBODY 排）
+JOB_SEED_SQL = (
+    "SELECT j.job_id, j.status, j.created_at, f.seed_id, s.created_at AS uploaded_at, u.open_id FROM jobs j"
+    " LEFT JOIN batches b ON b.batch_id = j.batch_id"
+    " LEFT JOIN families f ON f.family_id = b.family_id AND f.family_version = b.family_version"
+    " LEFT JOIN seeds s ON s.seed_id = f.seed_id"
+    " LEFT JOIN seed_uploaders u ON u.seed_id = f.seed_id"
+)
+
+
+def rows_of(source: Any, sql: str, params: tuple = ()) -> list[Any]:
+    """source 是事务里的 conn 或 ctx.db：两种都能查。"""
+    if hasattr(source, "q"):
+        return list(source.q(sql, params))
+    return source.execute(sql, params).fetchall()
+
+
+def job_items(
+    source: Any, where: str, params: tuple, *, tz: str
+) -> list[fair_order.Item]:
+    """按 where（写 j. 前缀）查出的任务，拼成排队用的件（payload 是那一行）。source 见 rows_of。"""
+    return [
+        fair_order.item(
+            key=r["job_id"],
+            seed_id=r["seed_id"],
+            uploaded_at=r["uploaded_at"],
+            open_id=r["open_id"],
+            arrived=r["created_at"],
+            tz=tz,
+            payload=dict(r),
+        )
+        for r in rows_of(source, f"{JOB_SEED_SQL} WHERE {where}", params)
+    ]
+
+
+def running_by_person(source: Any) -> Counter:
+    """现在在出的任务按上传人数（认不出上传人的记在 NOBODY 下）。source 见 rows_of。"""
+    return Counter(
+        r["open_id"] or fair_order.NOBODY
+        for r in rows_of(
+            source,
+            "SELECT u.open_id FROM jobs j"
+            " LEFT JOIN batches b ON b.batch_id = j.batch_id"
+            " LEFT JOIN families f ON f.family_id = b.family_id AND f.family_version = b.family_version"
+            " LEFT JOIN seed_uploaders u ON u.seed_id = f.seed_id"
+            " WHERE j.status = 'running'",
+        )
+    )
+
+
+def _day_person_pick(conn, where: str, params: tuple, *, tz: str) -> str | None:
+    """day_person：选款里要求修改的任务最先（它们之间也按天按人），其余先出更早那天上传的、同一天按人轮流。"""
+    items = job_items(conn, where, params, tz=tz)
+    if not items:
+        return None
+    ids = [it.key for it in items]
+    fixing: set[str] = set()
+    for i in range(0, len(ids), 500):
+        chunk = ids[i : i + 500]
+        fixing |= {
+            r["job_id"]
+            for r in conn.execute(
+                "SELECT DISTINCT job_id FROM assets WHERE status = 'repair_pending'"
+                f" AND human_decision = 'needs_changes' AND job_id IN ({','.join('?' for _ in chunk)})",
+                chunk,
+            ).fetchall()
+        }
+    pool = [it for it in items if it.key in fixing] or items
+    chosen = fair_order.pick(pool, running_by_person(conn))
+    return chosen.key if chosen else None
+
+
 def claim_job(
     db: DB,
     owner: str,
@@ -83,28 +156,41 @@ def claim_job(
     include_blocked: bool = False,
     job_ids: list[str] | None = None,
     order: str = "fifo",
+    tz: str = "Asia/Shanghai",
 ) -> dict[str, Any] | None:
-    """领一个可推进的任务；给了 job_ids 就只在这些任务里领（空列表 = 没有可领的）。"""
+    """领一个可推进的任务；给了 job_ids 就只在这些任务里领（空列表 = 没有可领的）。
+    order 见 QUEUE_ORDERS；tz 是 day_person 认「上传那天」用的时区（podflow.yaml 的 timezone）。"""
     if job_ids is not None and not job_ids:
         return None
-    blocked_clause = ""
-    if include_blocked:
-        reasons = ",".join(f"'{r}'" for r in sorted(RESUMABLE_BLOCKS))
-        blocked_clause = f" OR (status = 'blocked' AND blocked_reason IN ({reasons}))"
-    only_clause, params = "", ()
-    if job_ids:
-        only_clause = f" AND job_id IN ({','.join('?' for _ in job_ids)})"
-        params = tuple(job_ids)
+    params = tuple(job_ids or ())
+
+    def where(prefix: str = "") -> str:
+        text = f"({prefix}status = 'ready'"
+        if include_blocked:
+            reasons = ",".join(f"'{r}'" for r in sorted(RESUMABLE_BLOCKS))
+            text += f" OR ({prefix}status = 'blocked' AND {prefix}blocked_reason IN ({reasons}))"
+        text += ")"
+        if job_ids:
+            text += f" AND {prefix}job_id IN ({','.join('?' for _ in job_ids)})"
+        return text
+
     fair = order == "fair"
     with db.tx() as conn:
-        rows = conn.execute(
-            f"SELECT job_id, batch_id FROM jobs WHERE (status = 'ready'{blocked_clause}){only_clause}"
-            f" ORDER BY created_at, job_id LIMIT {_FAIR_CANDIDATES if fair else 1}",
-            params,
-        ).fetchall()
-        if not rows:
-            return None
-        row = _fair_pick(conn, rows) if fair and len(rows) > 1 else rows[0]
+        if order == fair_order.ORDER:
+            # 不设候选上限：更早那天的二次大变化、重出可能比新一天的任务建得晚，只看最早建的几百个会漏掉它们
+            job_id = _day_person_pick(conn, where("j."), params, tz=tz)
+            if job_id is None:
+                return None
+            row = {"job_id": job_id}
+        else:
+            rows = conn.execute(
+                f"SELECT job_id, batch_id FROM jobs WHERE {where()}"
+                f" ORDER BY created_at, job_id LIMIT {_FAIR_CANDIDATES if fair else 1}",
+                params,
+            ).fetchall()
+            if not rows:
+                return None
+            row = _fair_pick(conn, rows) if fair and len(rows) > 1 else rows[0]
         conn.execute(
             "UPDATE jobs SET status = 'running', lease_owner = ?, lease_until = ?, attempt = attempt + 1,"
             " blocked_reason = NULL, resume_condition = NULL, updated_at = ? WHERE job_id = ?",

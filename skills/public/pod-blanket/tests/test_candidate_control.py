@@ -144,8 +144,8 @@ def test_buttons_sit_on_top_and_stay_put(
     table_id = _table_id(ctx)
     images = ctx.db.scalar("SELECT COUNT(*) FROM candidate_rows")
     rows = _ordered(fake, table_id)
-    # 2026-10-30 起表顶只有「选款完成」一个按钮行（「选中的先出套图」不再建）
-    assert len(rows) == images + 1
+    # 2026-10-30 起表顶只有「选款完成」一个按钮行（「选中的先出套图」不再建），2026-11-04 起下面是原图案行
+    assert len(rows) == images + 2
     accept_id, accept = rows[0]
     assert accept_id == _action_id(ctx, "accept") and _action_id(ctx, "dispatch") is None
     assert (accept["素材"], accept["方向"]) == (
@@ -154,20 +154,23 @@ def test_buttons_sit_on_top_and_stay_put(
     )
     assert accept[ORDER] == candidates.ORDER_ACCEPT
     assert not accept.get("选中")
-    assert all(f[ORDER] >= candidates.ORDER_CANDIDATE for _, f in rows[1:])
+    original_id, original = rows[1]
+    assert original_id == _action_id(ctx, "original")
+    assert original[ORDER] == candidates.ORDER_ORIGINAL
+    assert all(f[ORDER] >= candidates.ORDER_CANDIDATE for _, f in rows[2:])
     assert not candidates.has_work(ctx)
 
-    # 新一轮出图：按钮行原地不动（不删不建），新批次的图排在旧批次前面
-    old = {r for r, _ in rows[1:]}
+    # 新一轮出图：按钮行、原图案行原地不动（不删不建），新批次的图排在旧批次前面
+    old = {r for r, _ in rows[2:]}
     _second_round(ctx)
     out = candidates.sync(ctx)
     assert (
         out["added"] > 0 and out["top"]["created"] == 0 and out["top"]["deleted"] == 0
     )
     rows = _ordered(fake, table_id)
-    assert [r for r, _ in rows[:1]] == [accept_id]
-    new = [r for r, _ in rows[1:] if r not in old]
-    assert new and [r for r, _ in rows[1 : 1 + len(new)]] == new
+    assert [r for r, _ in rows[:2]] == [accept_id, original_id]
+    new = [r for r, _ in rows[2:] if r not in old]
+    assert new and [r for r, _ in rows[2 : 2 + len(new)]] == new
     assert not candidates.has_work(ctx)
 
 
@@ -220,10 +223,11 @@ def test_order_values() -> None:
         < candidates.order_candidate("B001", 0, 1)
         < candidates.order_candidate("B001", 1, 0)
     )
-    # 按钮 → 待下载的交付包 → 套图 → 候选行 → 标了已下载的交付包和它的套图（最底）
+    # 按钮 → 原图案行 → 待下载的交付包 → 套图 → 候选行 → 标了已下载的交付包和它的套图（最底）
     top = [
         candidates.order_action("dispatch"),
         candidates.order_action("accept"),
+        candidates.order_action("original"),
         candidates.order_action("package", "B002"),
         candidates.order_action("package", "B001"),
         candidates.order_scene("B002", 0, done=False),
@@ -257,7 +261,8 @@ def test_legacy_control_row_moves_to_top(
     for _, fields in _rows(fake, table_id):
         fields.pop(ORDER, None)
     with ctx.db.tx() as conn:
-        conn.execute("DELETE FROM candidate_actions")
+        # 原图案行是之后才有的：留着它的记录（这里只装控制行那一段）
+        conn.execute("DELETE FROM candidate_actions WHERE kind <> 'original'")
         conn.execute("DELETE FROM candidate_orders")
         conn.execute(
             "INSERT INTO candidate_controls(seed_id, table_id, record_id, dirty, note, created_at, updated_at)"
@@ -452,15 +457,19 @@ def test_accept_can_be_marked_while_drawing(
     assert fake.bitable_records[record_id]["备注"].startswith("验收中")
     with ctx.db.tx() as conn:
         conn.execute("UPDATE bg_tasks SET status = 'done'")
-    # 没勾的都定为没选中；表名【选款完成】
+    # 没勾的都定为没选中；还有方向没出图：表名照样写上【未出完·选款完成】（2026-11-04 起，点过就写）
     out = candidates.accept(ctx, "S01", by="feishu:ou_x")
     assert len(out["rejected"]) == pending and out["approved"] == []
     candidates.sync(ctx)
-    assert candidates.name_marks(ctx) == {"S01": candidates.MARK_DONE}
-    # 之后新一轮出了图进选款：表名【有新图】
+    assert candidates.name_marks(ctx) == {"S01": candidates.MARK_UNFINISHED_DONE}
+    # 之后这一轮出完了、新图进选款（有待选）：表名【已出完·有新图】
     Worker(ctx, max_minutes=5).run()
     candidates.sync(ctx)
-    assert candidates.name_marks(ctx) == {"S01": candidates.MARK_NEW}
+    assert candidates.name_marks(ctx) == {"S01": candidates.MARK_FINISHED_NEW}
+    # 再点一次选款完成，没有待选了：【已出完·选款完成】
+    _age_selection(ctx)
+    candidates.accept(ctx, "S01", by="feishu:ou_x")
+    assert candidates.name_marks(ctx) == {"S01": candidates.MARK_FINISHED_DONE}
 
 
 def test_dispatch_starts_scenes_for_ticked_rows_only(
@@ -479,7 +488,7 @@ def test_dispatch_starts_scenes_for_ticked_rows_only(
     out = candidates.dispatch(ctx, "S01", by="feishu:ou_x", source="table")
     assert out["approved"] == [picked] and out["picked"] == [picked]
     assert out["scenes"]["queued"] == 1
-    # 没勾的不动，还是待选；不算选款完成（不写验收时间、表名不加【已选】）
+    # 没勾的不动，还是待选；不算选款完成（不写验收时间）
     assert len(_open_items(ctx)) == len(items) - 1
     assert candidates.table_info(ctx, "S01")["accepted_at"] is None
     assert (
@@ -594,7 +603,8 @@ def test_scene_rows_follow_the_scene_sets(
     table_id = _table_id(ctx)
     rows = _ordered(fake, table_id)
     assert [f["素材"] for _, f in rows[:1]] == [candidates.CONTROL_TEXT]
-    scene_id, scene = rows[1]
+    assert rows[1][1][candidates.TYPE_FIELD] == candidates.TYPE_ORIGINAL
+    scene_id, scene = rows[2]
     assert scene["素材"].startswith(candidates.SCENE_ROW_PREFIX + picked)
     assert scene["套图状态"] == "排队中"
     assert "下载套图" not in scene and "缩略图" not in scene
@@ -622,7 +632,7 @@ def test_scene_rows_follow_the_scene_sets(
     _second_round(ctx)
     candidates.sync(ctx)
     rows = _ordered(fake, table_id)
-    assert rows[1][0] == scene_id and rows[1][1]["缩略图"] == [{"file_token": token}]
+    assert rows[2][0] == scene_id and rows[2][1]["缩略图"] == [{"file_token": token}]
     # 新加的候选图各传一张缩略图，套图那张没再传
     added = ctx.db.scalar("SELECT COUNT(*) FROM candidate_rows") - images
     assert added > 0 and len(fake.bitable_files) == files + added
@@ -712,8 +722,9 @@ def test_package_row_marks_download_and_sinks(
     assert row["套图交付包"]["link"] == pkg["export_url"]
     assert row["备注"] == "下载后在这一行的「选中」打勾，任务才会归档"
     rows = _ordered(fake, table_id)
-    assert [r for r, _ in rows[:3]] == [
+    assert [r for r, _ in rows[:4]] == [
         _action_id(ctx, "accept"),
+        _action_id(ctx, "original"),
         package_id,
         ctx.db.scalar("SELECT record_id FROM candidate_scene_rows"),
     ]
@@ -750,7 +761,7 @@ def test_package_row_marks_download_and_sinks(
     row = fake.bitable_records[package_id]
     assert row["备注"].startswith("重打过，下载新包后再勾")
     rows = _ordered(fake, table_id)
-    assert [r for r, _ in rows[1:3]] == [package_id, scene_id]
+    assert [r for r, _ in rows[2:4]] == [package_id, scene_id]
     # 包还没重打好时勾：没标上，写明原因
     with ctx.db.tx() as conn:
         conn.execute("UPDATE scene_packages SET fingerprint = 'old'")
@@ -876,7 +887,8 @@ def test_reset_and_purge_clean_up_top_rows(
         assert ctx.db.scalar(f"SELECT COUNT(*) FROM {name}") == 0
     assert feishu_table.events_state(ctx) == {}
     candidates.sync(ctx)
-    assert ctx.db.scalar("SELECT COUNT(*) FROM candidate_actions") == 1
+    # 「选款完成」按钮行 + 原图案行
+    assert ctx.db.scalar("SELECT COUNT(*) FROM candidate_actions") == 2
 
     # 有了套图行之后整张参考图删掉：按钮行、套图行、排序的记录一起删
     picked = _accept_one(ctx, fake)

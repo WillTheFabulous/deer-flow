@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "P19 二次大变化底图合理性检查 result",
+  "type": "object",
+  "required": ["verdict"],
+  "properties": {
+    "verdict": {"enum": ["pass", "fail"], "description": "pass = 这张图语义成立，可以当底图；fail = 有矛盾，不当底图"},
+    "issues": {"type": ["array", "null"], "items": {"type": "string"}, "description": "fail 时逐条写看到的矛盾：在画面哪里、和什么冲突"},
+    "reason": {"type": ["string", "null"], "description": "一句话结论"}
+  }
+}

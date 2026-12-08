@@ -123,7 +123,7 @@ def test_first_sync_creates_table_and_adds_rows(
         ["主题叙事"],
         "大变化",
     )
-    # 新建的表：方位是 11 个能裂变的维度，类型是小变化 / 大变化
+    # 新建的表：方位是 12 个能裂变的维度（0.6 加了元素增删），类型是小变化 / 大变化
     table = next(iter(fake.bitable_tables.values()))
     by_name = {f["field_name"]: f for f in table["fields"]}
     assert [o["name"] for o in by_name["类型"]["property"]["options"]] == [
@@ -131,9 +131,10 @@ def test_first_sync_creates_table_and_adds_rows(
         "大变化",
     ]
     aspects = [o["name"] for o in by_name["方位"]["property"]["options"]]
-    assert len(aspects) == 11 and aspects[0] == "主题叙事" and "文字定制" in aspects
+    assert len(aspects) == 12 and aspects[0] == "主题叙事" and "文字定制" in aspects
+    assert aspects[-1] == "元素增删"
     # 绘制技法同在小变化、大变化两层，选项里只出现一次
-    assert len(set(aspects)) == 11 and aspects.count("绘制技法") == 1
+    assert len(set(aspects)) == 12 and aspects.count("绘制技法") == 1
     assert row["模型"].removesuffix("-edit") in (
         "nano-banana-2.1",
         "gpt-2.5-flare",
@@ -154,8 +155,10 @@ def test_first_sync_creates_table_and_adds_rows(
     assert records[0]["原图"] == records[1]["原图"]
     uploads = [c for c in fake.bitable_calls if c[1] == "/drive/v1/medias/upload_all"]
     assert len(uploads) == 3
-    # 原图下载链接：OSS 公网签名链接，下载成「编号_方向短语.png」（中文名走 filename*，ASCII 兜底是存储里的文件名）
-    link = urlsplit(row["下载原图"]["link"])
+    # 图案下载链接（2026-11-09 起这一列叫「下载图案」）：OSS 公网签名链接，下载成「编号_方向短语.png」（中文名走
+    # filename*，ASCII 兜底是存储里的文件名）
+    assert "下载原图" not in row and feishu_table.base(ctx)["pattern_field"] is True
+    link = urlsplit(row["下载图案"]["link"])
     asset_path = ctx.db.scalar(
         "SELECT path FROM assets WHERE asset_id = ?", (row["素材"].split("_", 1)[0],)
     )
@@ -165,7 +168,7 @@ def test_first_sync_creates_table_and_adds_rows(
         f'attachment; filename="{Path(asset_path).name}"; '
         f"filename*=UTF-8''{quote(name, safe='')}"
     ]
-    assert row["下载原图"]["text"].startswith("下载原图（") and row["链接到期"] > 0
+    assert row["下载图案"]["text"].startswith("下载图案（") and row["链接到期"] > 0
 
     # 再同步不重复；工作台已选款带「打开选款表」
     again = feishu_table.sync(ctx)
@@ -186,17 +189,19 @@ def test_links_wait_for_oss_and_renew_before_expiry(
     # 原图还没传到 OSS：先不放链接
     feishu_table.sync(ctx)
     ((record_id, row),) = fake.bitable_records.items()
-    assert "下载原图" not in row and feishu_table.status(ctx)["without_link"] == 1
+    assert "下载图案" not in row and feishu_table.status(ctx)["without_link"] == 1
     assert not feishu_table._has_work(ctx)
 
-    # 传上去之后巡检认得出要补链接，同步时补上
+    # 传上去之后巡检认得出要补链接，同步时成批补上
     store.sync(ctx)
     assert feishu_table._has_work(ctx)
     assert feishu_table.sync(ctx)["refreshed"] == 1
-    assert fake.bitable_records[record_id]["下载原图"]["link"].startswith("https://")
-    assert ("PUT", f"/bitable/v1/apps/{fake.bitable_apps[0]['app_token']}/tables/") in [
-        (m, p.split("tables/")[0] + "tables/") for m, p in fake.bitable_calls
-    ]
+    assert fake.bitable_records[record_id]["下载图案"]["link"].startswith("https://")
+    assert any(
+        m == "POST" and p.startswith(f"/bitable/v1/apps/{fake.bitable_apps[0]['app_token']}/tables/")
+        and p.endswith("/records/batch_update")
+        for m, p in fake.bitable_calls
+    )
 
     # 剩不到 15 天就续签
     soon = iso(utcnow() + dt.timedelta(days=3))
@@ -217,7 +222,7 @@ def test_unpicked_rows_are_removed_and_failures_retry(
     first, second = _approve(ctx, 2)
     assert feishu_table.sync(ctx)["added"] == 2
     # 本机存储：没有下载链接
-    assert all("下载原图" not in r for r in fake.bitable_records.values())
+    assert all("下载图案" not in r for r in fake.bitable_records.values())
 
     # 改判成不要：同步时删掉那一行
     with ctx.db.tx() as conn:

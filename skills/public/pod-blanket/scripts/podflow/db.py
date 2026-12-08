@@ -1,13 +1,14 @@
 """业务任务库：seed / analysis / family / variant / job / asset / 调用账本 / 审核 / 事件 / 后台任务 / 素材上传。
 
-两种后端，接口一致（`conn / tx / q / q1 / scalar / init_schema / get_meta / set_meta / close`）：
+两种后端，接口一致（`conn / tx / q / q1 / scalar / init_schema / get_meta / set_meta / close / release`）：
 - `DB`：SQLite（WAL），数据目录下的 podflow.db，测试与未配置时的默认；
 - `PgDB`：Postgres（`database.url_name` 指向 secrets.env 里的连接串）。SQL 一律按 SQLite 写法（`?` 占位符），
   由适配层转换；两边不同的写法（JSON 取值）走 `json_text()`。
 
 所有写操作走 `tx()`：SQLite 是 BEGIN IMMEDIATE，Postgres 在事务开头拿同一把 advisory lock。
 两者都保证同一时刻只有一个写事务——任务领取、编号、预算预留、sha256 查重这类读改写靠它保持原子。
-连接按线程隔离，worker 的并发出图线程各用各的连接。
+连接按线程隔离，worker 的并发出图线程各用各的连接。等模型回答、出图、调外部接口这类长请求前 `release()`
+放下本线程的连接（事务外才放），用库时自动重连：库角色的连接数有上限，空闲连接也占名额。
 """
 
 from __future__ import annotations
@@ -269,6 +270,15 @@ CREATE TABLE IF NOT EXISTS seed_patterns (
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
 
+-- S01P 被出图模型拒绝（安全审核、4xx）的参考图（2026-11-19）：拆解改用原图接着做，之后续跑不再提取；
+-- 人手动重新提取成了（seed_patterns 有行）时删掉
+CREATE TABLE IF NOT EXISTS seed_pattern_skips (
+  seed_id TEXT PRIMARY KEY REFERENCES seeds(seed_id),
+  reason TEXT NOT NULL,
+  attempts_json TEXT,
+  created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS seed_names (
   seed_id TEXT PRIMARY KEY REFERENCES seeds(seed_id),
   name TEXT NOT NULL,
@@ -289,6 +299,33 @@ CREATE TABLE IF NOT EXISTS seed_descriptions (
   seed_id TEXT NOT NULL REFERENCES seeds(seed_id),
   result_json TEXT NOT NULL,
   hint TEXT,
+  model TEXT, prompt_version TEXT,
+  call_ids_json TEXT,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS known_characters (
+  analysis_id TEXT PRIMARY KEY REFERENCES analyses(analysis_id),
+  seed_id TEXT NOT NULL REFERENCES seeds(seed_id),
+  unit_ids_json TEXT NOT NULL,
+  detail_json TEXT,
+  source TEXT NOT NULL,
+  decided_by TEXT,
+  model TEXT, prompt_version TEXT,
+  call_ids_json TEXT,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+
+-- 节日与中文字识别（S02H / P20，2026-11-25）：按拆解存；holiday_json 为空 = 不是节日图，chinese_json 是印花里的中文字
+-- [{text, where, unit_id}]；source manual = 人改过节日，自动识别不再覆盖
+CREATE TABLE IF NOT EXISTS fission_locks (
+  analysis_id TEXT PRIMARY KEY REFERENCES analyses(analysis_id),
+  seed_id TEXT NOT NULL REFERENCES seeds(seed_id),
+  holiday_json TEXT,
+  chinese_json TEXT NOT NULL,
+  detail_json TEXT,
+  source TEXT NOT NULL,
+  decided_by TEXT,
   model TEXT, prompt_version TEXT,
   call_ids_json TEXT,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL
@@ -947,6 +984,256 @@ CREATE TABLE IF NOT EXISTS crafted_places (
   placed_at TEXT NOT NULL
 );
 
+-- 参考图的上传人（uploaders.py，2026-11-03）：seed add 时从上传路径认出来（或 --uploader）；上线前登记的任务没有这一行
+CREATE TABLE IF NOT EXISTS seed_uploaders (
+  seed_id TEXT PRIMARY KEY,
+  open_id TEXT,
+  user_id TEXT,
+  thread_id TEXT,
+  source TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+-- 上传人的飞书姓名（通讯录接口）；没取到记原因和时间，一小时后再试
+CREATE TABLE IF NOT EXISTS uploaders (
+  open_id TEXT PRIMARY KEY,
+  name TEXT,
+  error TEXT,
+  failed_at TEXT,
+  resolved_at TEXT,
+  updated_at TEXT NOT NULL
+);
+
+-- 每日仪表盘（dashboard.py）：一天一行；app_token / table_id 是那天所在周表格和那天的仪表盘 id（仪表盘在那天的文件夹里），
+-- info_json 记仪表盘链接和各组件 id；定稿后不再刷新快照
+CREATE TABLE IF NOT EXISTS dashboard_days (
+  day TEXT PRIMARY KEY,
+  app_token TEXT,
+  table_id TEXT,
+  info_json TEXT,
+  refreshed_at TEXT,
+  finalized_at TEXT,
+  error TEXT,
+  failed_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+-- 每天每行记下的值（dim：整体 / 店铺 / 上传人进「看板数据」，构成进「看板构成」）；record_id / written_hash 是 2026-11-04
+-- 18:02 那一版单独那本的行号，已不用（各本周表格的行号在 dashboard_records）
+CREATE TABLE IF NOT EXISTS dashboard_rows (
+  day TEXT NOT NULL,
+  dim TEXT NOT NULL,
+  key TEXT NOT NULL,
+  record_id TEXT,
+  name TEXT,
+  values_json TEXT NOT NULL,
+  written_hash TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (day, dim, key)
+);
+
+-- 一天的行写进哪本周表格的哪一行（那一周和趋势窗口盖到它的后几周各一份）、上次写进去的内容（只写变了的行）
+CREATE TABLE IF NOT EXISTS dashboard_records (
+  book_id TEXT NOT NULL,
+  day TEXT NOT NULL,
+  dim TEXT NOT NULL,
+  key TEXT NOT NULL,
+  record_id TEXT,
+  written_hash TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (book_id, day, dim, key)
+);
+
+CREATE TABLE IF NOT EXISTS asset_patterns (
+  asset_id TEXT PRIMARY KEY,
+  set_id TEXT NOT NULL,
+  image_id TEXT NOT NULL,
+  rev TEXT,
+  path TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pattern_links (
+  kind TEXT NOT NULL,
+  key TEXT NOT NULL,
+  source TEXT,
+  path TEXT,
+  url TEXT,
+  expires_at TEXT,
+  state TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  checked_at TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (kind, key)
+);
+
+-- 候选表「2D 标签」（label2d.py）：选中时那一行勾没勾；入队出套图时按它选 mooya 预设，已经交出去的那一套不跟着改
+CREATE TABLE IF NOT EXISTS selection_options (
+  asset_id TEXT PRIMARY KEY REFERENCES assets(asset_id),
+  label_2d INTEGER NOT NULL DEFAULT 0,
+  decided_by TEXT,
+  source TEXT,
+  updated_at TEXT NOT NULL
+);
+
+-- 「下载图案」的 JPG（pattern_jpg.py）：source 是原文件的存储路径，精作款是「mooya:<货号>」（origin 记 mooya 链接的路径）
+CREATE TABLE IF NOT EXISTS pattern_jpgs (
+  source TEXT PRIMARY KEY,
+  path TEXT NOT NULL,
+  origin TEXT,
+  bytes INTEGER,
+  width INTEGER,
+  height INTEGER,
+  created_at TEXT NOT NULL
+);
+
+-- 动销后的规格图案包（size_packs.py）：每款一行，三种比例的 JPG 打成一个 zip 传 OSS
+CREATE TABLE IF NOT EXISTS size_packs (
+  code TEXT PRIMARY KEY,
+  state TEXT NOT NULL,
+  method TEXT,
+  anchor_x TEXT,
+  anchor_y TEXT,
+  reason TEXT,
+  decided_by TEXT,
+  call_id TEXT,
+  path TEXT,
+  url TEXT,
+  expires_at TEXT,
+  files_json TEXT,
+  bytes INTEGER,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  queued_at TEXT,
+  built_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+-- 规格图叠线逐档裁切的判定（temu.listed.sizes.engine: crop_line_fit，size_packs.py）：每款一行，mooya /crop-line-fit
+-- 回的决定与三种比例的 plan（fit_json）。source_sha 是送判那张原图的 sha256，原图换了就重判；出包失败重试、对账重排时沿用
+CREATE TABLE IF NOT EXISTS size_pack_fits (
+  code TEXT PRIMARY KEY,
+  source_sha TEXT NOT NULL,
+  fit_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+-- 定制订单出图（custom_orders.py）：一单一行（CO…），state queued → running → done / failed。kind 是 text / photo，
+-- content 是客户要写进图里的字（「BUDDY=EMMA」指明换哪段原文），photo_path 是存下的客户照片；print_path / mockup_path 是
+-- 成图（按订单尺寸裁好的 JPG）和效果图的存储路径，check_json 是成图的文字核对，result_json 是两张图的明细（链接、尺寸、做法）
+CREATE TABLE IF NOT EXISTS custom_orders (
+  order_id TEXT PRIMARY KEY,
+  code TEXT NOT NULL,
+  asset_id TEXT,
+  size TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  content TEXT,
+  photo_path TEXT,
+  requested_by TEXT,
+  deliver_to TEXT,
+  state TEXT NOT NULL,
+  print_path TEXT,
+  mockup_path TEXT,
+  check_json TEXT,
+  result_json TEXT,
+  last_error TEXT,
+  created_at TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT,
+  updated_at TEXT NOT NULL
+);
+
+-- 后台长重试（auto_retry.py）：subject 是参考图 S…（kind analyze）、系列 F…（plan）、出图任务 J…（job）、
+-- 二次大变化的原批次 B…（derive），飞书表格 / OSS 各一条（feishu-table / oss-upload）；attempts 是重做过几次，
+-- next_at 是下次最早什么时候，created_at 是这一轮第一次失败的时刻，满 give_up_hours 记 gave_up_at；不再失败时删掉这一行
+CREATE TABLE IF NOT EXISTS auto_retries (
+  subject TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_task_id TEXT,
+  last_error TEXT,
+  failed_at TEXT,
+  next_at TEXT,
+  gave_up_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+-- Pattern DNA 补批（dna_backfill.py，2026-11-13）：原批次策划时 DNA 编译没做成，普通方向照常出图，DNA 之后单独补一批。
+-- status pending（等 next_at）/ running / done（batch_id 是补出来的批次）/ gave_up（满 max_attempts）/ cancelled（原批次作废、系列归档）；
+-- attempts 只数补批时编译的次数，last_error 是最近一次（含原批次那次）的原因
+CREATE TABLE IF NOT EXISTS dna_backfills (
+  source_batch_id TEXT PRIMARY KEY REFERENCES batches(batch_id),
+  family_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_at TEXT,
+  batch_id TEXT,
+  last_error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+-- 二次大变化底图的合理性检查（P19，2026-11-19）：每张小变化图查一次（按图缓存），verdict pass / fail；fail 的不当底图。
+-- 检查调用本身失败的不记（下次再查）
+CREATE TABLE IF NOT EXISTS base_checks (
+  asset_id TEXT PRIMARY KEY,
+  variant_id TEXT NOT NULL,
+  verdict TEXT NOT NULL,
+  reason TEXT,
+  issues_json TEXT,
+  model TEXT,
+  prompt_version TEXT,
+  call_ids_json TEXT,
+  created_at TEXT NOT NULL
+);
+
+-- 拆解排队（analyze_queue.py，2026-11-30）：seed analyze --detach 碰上在跑的拆解类后台已满 batch.analyze_max_running 个时
+-- 排在这里，一张参考图一行；argv_json 是去掉 --detach 的原命令，notify 照原命令。轮到拉起时删掉这一行
+CREATE TABLE IF NOT EXISTS analyze_queue (
+  seed_id TEXT PRIMARY KEY,
+  argv_json TEXT NOT NULL,
+  notify INTEGER NOT NULL DEFAULT 0,
+  queued_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+-- 推送记录（notify.py，2026-12-07，feature-plans/pod-web-console）：每发一条飞书消息（卡片 / 文字 / 文件）写一行，发成功、
+-- 失败都记，网页端按它原样回放。audience：group 是推送群（notify.push_group），user 是发给某个人（receive_id 是 open_id），
+-- chat 是别的会话；content_json 是实际发出去的内容（推送群的卡片已去掉回调按钮）；asset_keys 是卡片里的 img_key 和
+-- 文件消息的 file_key（空格隔开，网页按它判断谁能看这张图 / 下这个文件）；ok = 0 时 error 写原因。
+-- 写入时顺手删掉 notify.push_log_days 天以前的（默认 180，0 = 不删）
+CREATE TABLE IF NOT EXISTS push_log (
+  push_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  title TEXT,
+  audience TEXT NOT NULL,
+  receive_id_type TEXT NOT NULL,
+  receive_id TEXT NOT NULL,
+  msg_type TEXT NOT NULL,
+  content_json TEXT NOT NULL,
+  asset_keys TEXT,
+  file_name TEXT,
+  file_size INTEGER,
+  message_id TEXT,
+  ok INTEGER NOT NULL,
+  error TEXT
+);
+
+-- 传到飞书的文件（notify.upload_file）：file_key 对应的文件名和大小。同一个 file_key 可能隔一阵、在别的进程里才发
+-- （新动销给每个接收人补发），发文件消息时按它把文件名写进 push_log
+CREATE TABLE IF NOT EXISTS push_files (
+  file_key TEXT PRIMARY KEY,
+  file_name TEXT NOT NULL,
+  file_size INTEGER NOT NULL,
+  created_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS ix_jobs_status ON jobs(status);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_store_listings_code ON store_listings(code) WHERE code IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_listed_products_asset_store ON listed_products(asset_id, store_key);
@@ -973,6 +1260,11 @@ CREATE INDEX IF NOT EXISTS ix_listed_metrics_code ON listed_metrics(code, metric
 CREATE INDEX IF NOT EXISTS ix_scene_set_flags_asset ON scene_set_flags(asset_id);
 CREATE INDEX IF NOT EXISTS ix_listed_rows_asset ON listed_rows(asset_id);
 CREATE INDEX IF NOT EXISTS ix_mooya_listings_listing ON mooya_listings(listing_id);
+CREATE INDEX IF NOT EXISTS ix_custom_orders_code ON custom_orders(code);
+CREATE INDEX IF NOT EXISTS ix_push_log_audience ON push_log(audience, push_id);
+CREATE INDEX IF NOT EXISTS ix_push_log_receiver ON push_log(receive_id, push_id);
+CREATE INDEX IF NOT EXISTS ix_push_log_ts ON push_log(ts);
+CREATE INDEX IF NOT EXISTS ix_push_files_created ON push_files(created_at);
 """
 
 # 编号前缀与位数：与方案里的 S01 / F01 / V001 风格一致
@@ -988,6 +1280,7 @@ ID_FORMATS: dict[str, tuple[str, int]] = {
     "feedback": ("FB", 4),
     "bgtask": ("BG", 4),
     "scene": ("SS", 4),
+    "custom": ("CO", 4),
 }
 
 
@@ -1018,8 +1311,11 @@ TABLES = (
     "candidate_controls",
     "candidate_scene_rows",
     "seed_patterns",
+    "seed_pattern_skips",
     "seed_names",
     "seed_descriptions",
+    "known_characters",
+    "fission_locks",
     "scene_sets",
     "scene_images",
     "scene_files",
@@ -1066,6 +1362,24 @@ TABLES = (
     "crafted_books",
     "crafted_days",
     "crafted_places",
+    "seed_uploaders",
+    "uploaders",
+    "dashboard_days",
+    "dashboard_rows",
+    "dashboard_records",
+    "asset_patterns",
+    "pattern_links",
+    "selection_options",
+    "pattern_jpgs",
+    "size_packs",
+    "size_pack_fits",
+    "custom_orders",
+    "auto_retries",
+    "dna_backfills",
+    "base_checks",
+    "analyze_queue",
+    "push_log",
+    "push_files",
 )
 # 自增主键的表（整库复制后要把序列挪到最大值之后）
 SERIAL_COLUMNS = (
@@ -1075,6 +1389,7 @@ SERIAL_COLUMNS = (
     ("table_row_snapshots", "snap_id"),
     ("listing_title_versions", "version_id"),
     ("listed_metrics", "metric_id"),
+    ("push_log", "push_id"),
 )
 
 
@@ -1090,7 +1405,7 @@ class DB:
 
     @staticmethod
     def json_text(column: str, key: str) -> str:
-        """取 JSON 文本列里某个键的值（文本）；需要数字比较时调用方再 CAST。"""
+        """取 JSON 文本列里某个键的值（文本）；需要数字比较时调用方再 CAST。key 带点取嵌套的键（monitor.firstOrderAt）。"""
         return f"json_extract({column}, '$.{key}')"
 
     def conn(self) -> sqlite3.Connection:
@@ -1111,6 +1426,12 @@ class DB:
         if conn is not None:
             conn.close()
             self._local.conn = None
+
+    def release(self) -> None:
+        """放下本线程的连接，下次用库时自动重连；还在事务里就不动（与 PgDB.release 一致）。"""
+        conn = getattr(self._local, "conn", None)
+        if conn is not None and not conn.in_transaction:
+            self.close()
 
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:
@@ -1224,8 +1545,22 @@ class PgConn:
         return self.raw.execute(pg_sql(sql), params if params is not None else ())
 
 
-# 连不上 / 角色连接数满时重试的间隔（秒）：共用实例偶尔被别的进程顶满，等十几秒多半就有空位
+# 连不上 / 角色连接数满时重试的间隔（秒）：共用实例偶尔被别的进程顶满，等十几秒多半就有空位。
+# 前台命令要在网关的 30 秒限时内回话，只等这么久；后台任务（bg.spawn 拉起的）多等一会儿，
+# 免得模型刚回完话、却因为连不上库记不下这次结果
 CONNECT_RETRY_DELAYS = (1, 2, 4, 8)
+BACKGROUND_CONNECT_RETRY_DELAYS = (1, 2, 4, 8, 15, 30, 30, 30)
+_background = False
+
+
+def run_in_background() -> None:
+    """后台任务进程（cli.main 认领到 bg 任务时）调一次：之后建连接按 BACKGROUND_CONNECT_RETRY_DELAYS 重试。"""
+    global _background
+    _background = True
+
+
+def connect_retry_delays() -> tuple[int, ...]:
+    return BACKGROUND_CONNECT_RETRY_DELAYS if _background else CONNECT_RETRY_DELAYS
 
 
 class PgDB:
@@ -1243,6 +1578,9 @@ class PgDB:
 
     @staticmethod
     def json_text(column: str, key: str) -> str:
+        if "." in key:
+            path = key.replace(".", ",")
+            return f"({column}::jsonb #>> '{{{path}}}')"
         return f"({column}::jsonb ->> '{key}')"
 
     def conn(self) -> PgConn:
@@ -1250,7 +1588,7 @@ class PgDB:
         if conn is None or conn.raw.closed:
             import psycopg
 
-            for delay in (*CONNECT_RETRY_DELAYS, None):
+            for delay in (*connect_retry_delays(), None):
                 try:
                     raw = psycopg.connect(
                         self.url,
@@ -1272,6 +1610,19 @@ class PgDB:
         if conn is not None:
             conn.raw.close()
             self._local.conn = None
+
+    def release(self) -> None:
+        """放下本线程的连接，下次用库时自动重连；还在事务里就不动。
+        等模型回答、出图、调外部接口这类长请求前调：空闲连接也占库角色的连接名额。"""
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            return
+        if not conn.raw.closed:
+            from psycopg import pq
+
+            if conn.raw.info.transaction_status != pq.TransactionStatus.IDLE:
+                return
+        self.close()
 
     @contextmanager
     def tx(self) -> Iterator[PgConn]:

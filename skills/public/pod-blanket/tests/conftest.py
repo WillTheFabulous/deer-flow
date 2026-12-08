@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import gc
 import io
 import json
@@ -30,9 +31,12 @@ from PIL import Image
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from podflow import cli, fields, http, llm, views  # noqa: E402
+from podflow import cli, feishu, fields, http, llm, views  # noqa: E402
 from podflow.context import open_ctx  # noqa: E402
 from podflow.stages import job as jobmod  # noqa: E402
+
+# 假飞书里应用机器人自己的 open_id（程序写的格子、发的事件都记在它名下）
+BOT_OPEN_ID = "ou_app_bot"
 
 # 假拆解默认判定能变的字段：主题（02）、构图类型与视觉中心（08）三个大变化字段，没有小变化字段：
 # 一轮 3 个单字段大改、每个出 9 张图（文生图 / 图生图 / 图生图 Edit）；小变化与三处组合的用例用 SMALL_VARIABLE
@@ -94,13 +98,9 @@ def make_png(
         trng = np.random.default_rng(10_000 + noise_seed)
         for _ in range(tweak):
             grid[trng.integers(0, 10), trng.integers(0, 8)] = trng.integers(0, 255, 3)
-    arr = np.asarray(
-        Image.fromarray(grid).resize(size, Image.Resampling.NEAREST), dtype=np.float64
-    )
+    arr = np.asarray(Image.fromarray(grid).resize(size, Image.Resampling.NEAREST), dtype=np.float64)
     if noise:
-        arr = np.clip(
-            arr + np.random.default_rng(noise_seed).normal(0, noise, arr.shape), 0, 255
-        )
+        arr = np.clip(arr + np.random.default_rng(noise_seed).normal(0, noise, arr.shape), 0, 255)
     buf = io.BytesIO()
     Image.fromarray(arr.astype(np.uint8)).save(buf, format="PNG")
     return buf.getvalue()
@@ -118,9 +118,32 @@ def card_text(card: dict[str, Any]) -> str:
 
 
 def card_buttons(card: dict[str, Any]) -> list[dict[str, Any]]:
+    return [b for el in card["elements"] if el["tag"] == "action" for b in el["actions"]]
+
+
+def card_images(card: dict[str, Any]) -> list[str]:
+    """卡片里并排放的图（飞书 image_key）。"""
     return [
-        b for el in card["elements"] if el["tag"] == "action" for b in el["actions"]
+        e["img_key"]
+        for el in card["elements"]
+        if el["tag"] == "column_set"
+        for col in el["columns"]
+        for e in col["elements"]
+        if e["tag"] == "img"
     ]
+
+
+def _multipart_fields(request: httpx.Request) -> dict[str, bytes]:
+    """multipart/form-data 请求里的每个字段（按 name），值是原始字节。"""
+    from email.parser import BytesParser
+    from email.policy import default as policy
+
+    head = f"Content-Type: {request.headers['content-type']}\r\n\r\n".encode()
+    message = BytesParser(policy=policy).parsebytes(head + request.content)
+    return {
+        part.get_param("name", header="content-disposition"): part.get_payload(decode=True) or b""
+        for part in message.iter_parts()
+    }
 
 
 # 假拆解默认的对象：三只动物主体（组 G01）
@@ -201,9 +224,7 @@ def slot_changes(slot: dict[str, Any], tag: str) -> list[tuple]:
     ]
 
 
-def default_p05_tasks(
-    fake: FakeProvider, group: dict[str, Any]
-) -> list[dict[str, Any]]:
+def default_p05_tasks(fake: FakeProvider, group: dict[str, Any]) -> list[dict[str, Any]]:
     """每个槽位一个方向，槽位里的字段都改；同一个槽位第 n 次被策划时目标值带 n，避免和上一轮重复。
 
     单字段大改改成「<短名>方案n」；小变化、三处组合带槽位号（「主体S1-n」）：同一个字段在不同槽位里
@@ -220,11 +241,7 @@ def default_p05_tasks(
             tasks.append(p05_task(sid, changes, title=changes[0][1]))
         else:
             name = "组合" if group["kind"] == "combo" else "小变化"
-            tasks.append(
-                p05_task(
-                    sid, slot_changes(slot, f"{sid}-{n}"), title=f"{name}{sid[1:]}-{n}"
-                )
-            )
+            tasks.append(p05_task(sid, slot_changes(slot, f"{sid}-{n}"), title=f"{name}{sid[1:]}-{n}"))
     return tasks
 
 
@@ -240,9 +257,7 @@ def sse_response(model: str, content: str, usage: dict[str, Any]) -> httpx.Respo
         }
         for p in pieces
     ]
-    chunks.append(
-        {"id": "chatcmpl-test", "model": model, "choices": [], "usage": usage}
-    )
+    chunks.append({"id": "chatcmpl-test", "model": model, "choices": [], "usage": usage})
     body = "".join(f"data: {json.dumps(c, ensure_ascii=False)}\n\n" for c in chunks)
     return httpx.Response(
         200,
@@ -251,9 +266,7 @@ def sse_response(model: str, content: str, usage: dict[str, Any]) -> httpx.Respo
     )
 
 
-def envelope(
-    stage: str, result: dict[str, Any], status: str = "complete"
-) -> dict[str, Any]:
+def envelope(stage: str, result: dict[str, Any], status: str = "complete") -> dict[str, Any]:
     return {
         "schema_version": "0.1",
         "job_id": "model-should-not-decide",
@@ -266,9 +279,7 @@ def envelope(
     }
 
 
-def default_result(
-    stage: str, payload: dict[str, Any], fake: FakeProvider
-) -> dict[str, Any]:
+def default_result(stage: str, payload: dict[str, Any], fake: FakeProvider) -> dict[str, Any]:
     if stage == "P01":
         return {
             "seed_id": "X",
@@ -292,11 +303,7 @@ def default_result(
             }
             if fields.tier(fid) in fields.VARIABLE_TIERS:
                 item["variable"] = fid in fake.p02_variable
-                item["variable_reason"] = (
-                    f"{fields.label(fid)}可以换"
-                    if item["variable"]
-                    else "改了会挤动构图"
-                )
+                item["variable_reason"] = f"{fields.label(fid)}可以换" if item["variable"] else "改了会挤动构图"
             items.append(item)
         if fake.p02_first_incomplete and fake.stage_counts["P02"] == 1:
             items = items[:30]
@@ -454,6 +461,8 @@ def default_result(
         result = p13_result(input_block(payload, "analysis"))
         if fake.p13_units is not None:
             result["change_units"] = [dict(u) for u in fake.p13_units]
+        if fake.p13_extra:
+            result.update(copy.deepcopy(fake.p13_extra))
         return result
     if stage == "P14":
         units = input_block(payload, "swap_units")
@@ -477,6 +486,78 @@ def default_result(
                 }
                 for u in units
             ]
+        }
+    if stage == "P16":
+        units = input_block(payload, "units")
+        with fake.lock:
+            fake.p16_inputs.append(units)
+        return {
+            "known_units": [dict(u) for u in fake.p16_known or []],
+            "notes": "认出来的单元" if fake.p16_known else "通用卡通动物，不是既有角色",
+        }
+    if stage == "P18":
+        directions = input_block(payload, "directions")
+        with fake.lock:
+            fake.p18_inputs.append(
+                {
+                    "review_group": input_block(payload, "review_group"),
+                    "directions": directions,
+                }
+            )
+        if fake.p18_result is not None:
+            # 自定义：p18_result(directions) 返回 result（None = 全部 pass）
+            out = fake.p18_result(directions)
+            if out is not None:
+                return out
+        return {
+            "reviews": [
+                {"slot_id": d["slot_id"], "verdict": "pass", "issues": [], "fix": ""}
+                for d in directions
+            ]
+        }
+    if stage == "P19":
+        direction = input_block(payload, "base_direction")
+        with fake.lock:
+            fake.p19_inputs.append(direction)
+        if fake.p19_result is not None:
+            # 自定义：p19_result(base_direction) 返回 result（None = pass）
+            out = fake.p19_result(direction)
+            if out is not None:
+                return out
+        return {"verdict": "pass", "issues": [], "reason": "图文与主题一致"}
+    if stage == "P20":
+        with fake.lock:
+            fake.p20_inputs.append(
+                {
+                    "text_units": input_block(payload, "text_units"),
+                    "reference_profile": input_block(payload, "reference_profile"),
+                }
+            )
+        if callable(fake.p20_result):
+            return fake.p20_result()
+        if fake.p20_result is not None:
+            return copy.deepcopy(fake.p20_result)
+        return {
+            "holiday": None,
+            "chinese_text": [],
+            "notes": "普通卡通动物，不是节日图，印花里没有中文字",
+        }
+    if stage == "P17":
+        with fake.lock:
+            fake.p17_inputs.append(
+                {"pattern_size": input_block(payload, "pattern_size"), "targets": input_block(payload, "targets")}
+            )
+        if callable(fake.p17_result):
+            return fake.p17_result()
+        if fake.p17_result is not None:
+            return dict(fake.p17_result)
+        return {
+            "method": "stretch",
+            "anchor_x": "center",
+            "anchor_y": "center",
+            "has_border": True,
+            "edge_content": True,
+            "reason": "四周一圈花边，裁切会让两侧变窄",
         }
     raise AssertionError(f"未处理的阶段 {stage}")
 
@@ -519,9 +600,7 @@ def p13_units(objects: list[dict[str, Any]]) -> list[dict[str, Any]]:
             salience="medium",
             en="the branch",
         )
-    decor = [
-        o["object_id"] for o in objects if o.get("role") not in ("subject", "prop")
-    ]
+    decor = [o["object_id"] for o in objects if o.get("role") not in ("subject", "prop")]
     if decor:
         add(
             name="满屏星星",
@@ -595,10 +674,112 @@ def p13_result(analysis: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def multipart_part(request: httpx.Request, name: str) -> bytes:
+    """multipart 请求体里某个字段的原始字节（没有抛 KeyError）。"""
+    boundary = (
+        request.headers["content-type"].split("boundary=", 1)[1].strip('"').encode()
+    )
+    for part in request.content.split(b"--" + boundary):
+        head, _, body = part.partition(b"\r\n\r\n")
+        if f'name="{name}"'.encode() in head:
+            return body[:-2] if body.endswith(b"\r\n") else body
+    raise KeyError(name)
+
+
+def crop_fit_reply(
+    width: int,
+    height: int,
+    targets: list[str],
+    *,
+    keep: float = 0.01,
+    stretch_only: float = 0.05,
+    levels: dict[str, str] | None = None,
+    error: str = "",
+) -> dict[str, Any]:
+    """和 mooya services/crop_line_fit（+ service_crop_line_fit.plans_for）同一套几何的回包：差额 ≤ keep 保持、
+    ≤ stretch_only 只拉伸、更大的进判断；同一对边上的目标共用最大纯裁量画线，按 levels 取档（error 时一律 none）。"""
+    src = max(width, height) / min(width, height)
+
+    def pair_of(target: float) -> str:
+        return "top_bottom" if (target < src) == (height >= width) else "left_right"
+
+    def final_of(target: float) -> tuple[int, int]:
+        long_side = target < src
+        if pair_of(target) == "top_bottom":
+            return width, max(
+                1, round(width * target) if long_side else round(width / target)
+            )
+        return max(
+            1, round(height * target) if long_side else round(height / target)
+        ), height
+
+    def full_cut(target: float) -> int:
+        fw, fh = final_of(target)
+        return height - fh if pair_of(target) == "top_bottom" else width - fw
+
+    def mode_of(target: float) -> str:
+        gap = 1 - min(src, target) / max(src, target)
+        return "keep" if gap <= keep else "stretch" if gap <= stretch_only else "judge"
+
+    ratios = []
+    for label in targets:
+        a, b = (float(v) for v in label.split(":"))
+        ratios.append((label, max(a, b) / min(a, b)))
+    need: dict[str, int] = {}
+    for _label, target in ratios:
+        if mode_of(target) == "judge":
+            need[pair_of(target)] = max(need.get(pair_of(target), 0), full_cut(target))
+    pairs = {
+        p: {"need": n, "level": "none" if error else (levels or {}).get(p, "none")}
+        for p, n in need.items()
+    }
+    plans = []
+    for label, target in ratios:
+        mode, pair, cut_need = mode_of(target), pair_of(target), full_cut(target)
+        cut = 0
+        if mode == "judge" and pairs[pair]["level"] != "none":
+            cut = min(
+                cut_need, round(pairs[pair]["need"] * int(pairs[pair]["level"]) / 100)
+            )
+        final = [width, height] if mode == "keep" else list(final_of(target))
+        plans.append(
+            {
+                "target": label,
+                "ratio": round(target, 6),
+                "mode": mode,
+                "pair": pair,
+                "need": cut_need,
+                "cut": cut,
+                "final": final,
+            }
+        )
+    decision: dict[str, Any] = {
+        "size": [width, height],
+        "keepTolerance": keep,
+        "stretchOnly": stretch_only,
+        "pairs": pairs,
+        "elapsedS": 0.1,
+    }
+    if error:
+        decision["error"] = error
+    return {
+        "size": [width, height],
+        "decision": decision,
+        "plans": plans,
+        "model": "gpt-5.6-sol-high",
+    }
+
+
 class FakeProvider:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.requests: list[dict[str, Any]] = []
+        # 飞书通讯录（上传人姓名）：{open_id: 姓名}；contact_denied 时照线上没开权限回 99991672；contact_no_name 时
+        # 照 2026-11-04 线上（只开了 contact:contact.base:readonly）回 200、user 里只有 open_id / union_id
+        self.contact_names: dict[str, str] = {}
+        self.contact_denied = False
+        self.contact_no_name = False
+        self.contact_calls: list[str] = []
         self.stage_counts: Counter[str] = Counter()
         self.image_counts: Counter[str] = Counter()
         self.image_mode = "ok"
@@ -608,6 +789,8 @@ class FakeProvider:
         # 假拆解的对象（None = DEFAULT_OBJECTS 三只动物）；假画面描述的可变单元（None = 按对象生成）
         self.p02_objects: list[dict[str, Any]] | None = None
         self.p13_units: list[dict[str, Any]] | None = None
+        # 假画面描述另加的键（2026-11-06：core_appeal / hypotheses 等）；None = 不加
+        self.p13_extra: dict[str, Any] | None = None
         # 假拆解：判定能变的字段与参考图特征
         self.p02_variable: set[str] = set(DEFAULT_VARIABLE)
         self.p02_traits: dict[str, Any] = {"layout_kind": "scene", "has_text": False}
@@ -623,16 +806,52 @@ class FakeProvider:
         # P14 换主体清单：收到的 swap_units；自定义 p14_result(swap_units) 返回 result（None = 每个单元给 need 个）
         self.p14_inputs: list[list[dict[str, Any]]] = []
         self.p14_result: Any = None
+        # P16 既有角色识别：收到的 units；p16_known 是认出来的 [{unit_id, source, evidence}]（None = 一个都不是）
+        self.p16_inputs: list[list[dict[str, Any]]] = []
+        self.p16_known: list[dict[str, Any]] | None = None
+        # P17 规格比例判定：收到的 pattern_size / targets；p17_result 是 result（dict，或 callable() 返回 dict）
+        self.p17_inputs: list[dict[str, Any]] = []
+        self.p17_result: Any = None
+        # P18 合理性复核：收到的 {review_group, directions}；p18_result(directions) 返回 result（None = 全部 pass）
+        self.p18_inputs: list[dict[str, Any]] = []
+        self.p18_result: Any = None
+        # P19 底图合理性检查：收到的 base_direction；p19_result(base_direction) 返回 result（None = pass）
+        self.p19_inputs: list[dict[str, Any]] = []
+        self.p19_result: Any = None
+        # P20 节日与中文字识别：收到的 {text_units, reference_profile}；p20_result 是 result（None = 不是节日图、没有中文字）
+        self.p20_inputs: list[dict[str, Any]] = []
+        self.p20_result: Any = None
         self.p06_families: tuple[str, ...] = ("gemini", "gpt")
         self.p06_i2i_families: tuple[str, ...] = ("gemini", "gpt")
         self._image_seq = 0
         self.overrides: dict[str, Any] = {}
+        # 某个阶段的 LLM 调用直接回这个 HTTP 状态码（模拟 LiteLLM 线路挂了）：{"P06": 502}
+        self.stage_status: dict[str, int] = {}
         # 文本消息原文；卡片消息记录其中全部文字，便于统一断言
         self.feishu_messages: list[str] = []
         # 传到飞书的消息图片（卡片里放图用）：image_key → 上传的表单字段
         self.feishu_images: dict[str, dict[str, Any]] = {}
         self.feishu_cards: list[dict[str, Any]] = []
         self.feishu_reject_cards = False
+        # 传到飞书的文件（im/v1/files）：file_key → {name, type, data}；发出去的文件消息按顺序记 file_key；
+        # feishu_fail_files > 0 时接下来的几次上传返回业务错误（测文件单独重试）
+        self.feishu_files: dict[str, dict[str, Any]] = {}
+        self.feishu_file_messages: list[str] = []
+        self.feishu_fail_files = 0
+        # 每条消息发给了谁（2026-11-11 动销逐人发）：[{to, id_type, msg_type, title}]，title 是卡片标题 / 文件名 / 文本；
+        # feishu_fail_receivers = {receive_id: 次数}：给这个人的接下来几条消息返回业务错误（测一个人发不出去不挡别人）
+        self.feishu_sent: list[dict[str, Any]] = []
+        self.feishu_fail_receivers: dict[str, int] = {}
+        # 应用 token：取了几次、回给程序的剩余秒数；feishu_token_invalid > 0 时接下来几次接口调用回 99991663（token 失效）
+        self.feishu_token_requests = 0
+        self.feishu_token_expire = 7200
+        self.feishu_token_invalid = 0
+        # 应用建的群（2026-11-20 推送群）：每次建群请求 {params, body, chat_id}；同一个 uuid 回同一个群（飞书 10 小时内的去重）。
+        # feishu_chat_scope_missing = True 时回 99991672（应用没开「创建群」权限）
+        self.feishu_chats: list[dict[str, Any]] = []
+        self.feishu_chat_scope_missing = False
+        # mooya 签好的图案链接（oss.mooya.test）下载到的内容：路径 → 字节，没登记的给一张小 PNG
+        self.mooya_pattern_files: dict[str, bytes] = {}
         # 内存版 OSS：key → (内容, x-oss-meta-* 头)；oss_fail_puts > 0 时接下来的几次 PUT 返回 503
         self.oss_objects: dict[str, tuple[bytes, dict[str, str]]] = {}
         self.oss_requests: list[tuple[str, str, dict[str, str]]] = []
@@ -643,16 +862,24 @@ class FakeProvider:
         self.bitable_apps: list[dict[str, Any]] = []
         self.bitable_tables: dict[str, dict[str, Any]] = {}
         self.bitable_members: list[dict[str, Any]] = []
+        # 设成某个 open_id 时，再加这个人为协作者回 1063003（已经是协作者）
+        self.member_exists: str | None = None
         self.bitable_files: dict[str, dict[str, str]] = {}
         self.bitable_records: dict[str, dict[str, Any]] = {}
         # 每条记录在哪张数据表（列记录时按表分）
         self.bitable_record_tables: dict[str, str] = {}
         self.bitable_fail: set[tuple[str, str]] = set()
+        # 成批建行的幂等键：client_token → 那一次建的行（和飞书一样，同一个 token 再来拿回同一批）；
+        # bitable_batch_lost > 0 时接下来几次成批建行建好了却回报错（响应丢了）
+        self.bitable_batch_tokens: dict[str, list[dict[str, Any]]] = {}
+        self.bitable_batch_lost = 0
         # 模拟人员字段写不进去（对方不在应用可见范围等）
         self.bitable_reject_person = False
         self._bitable_seq = 0
         # 回读记录（batch_get + automatic_fields）时的最后修改人：{record_id: open_id}
         self.bitable_modifiers: dict[str, str] = {}
+        # 应用机器人自己的 open_id（GET /bot/v3/info 给的；程序写的格子最后修改人是它）；设成 None 时接口报错
+        self.bot_open_id: str | None = BOT_OPEN_ID
         # 每张表的全部视图（含建表时的默认表格视图，带 view_id / property）；table["views"] 只记程序新建的视图
         self.bitable_views: dict[str, list[dict[str, Any]]] = {}
         # 和飞书一样：刚改掉的视图名还占着，紧接着建同名视图报 ViewNameDuplicated（{(表, 名字): 还要拒几次}）；
@@ -670,6 +897,8 @@ class FakeProvider:
         self.bitable_table_apps: dict[str, str] = {}
         self.bitable_parents: dict[str, str | None] = {}
         self.bitable_folders: dict[str, dict[str, Any]] = {}
+        # 单本表格的块数上限 {app: 上限}（2026-11-23 线上：数据表 + 仪表盘到 300 时复制数据表报 800080105）；没设的不限
+        self.bitable_block_limit: dict[str, int] = {}
         # 订阅云文档事件：订阅过的 (file_token, file_type)；subscribe_error = (业务码, msg) 时返回错误
         self.bitable_subscriptions: list[tuple[str, str | None]] = []
         self.subscribe_error: tuple[int, str] | None = None
@@ -691,6 +920,17 @@ class FakeProvider:
         # 整本复制是异步的：复制出来的表格前 copy_pending 次读本身报 1254036「Bitable is copying」
         self.copy_pending = 0
         self.bitable_copying: dict[str, int] = {}
+        # Base v3 仪表盘：{app: [{dashboard_id, name, blocks: [{block_id, name, type, data_config, position}]}]}；
+        # 新建的多维表格自带一个空的「Dashboard」。dashboard_denied 时照线上没开权限回 99991672；
+        # dashboard_fail_blocks > 0 时接下来几次建组件失败；dashboard_fail_deletes[app] > 0 时那本接下来几次删仪表盘失败
+        self.bitable_dashboards: dict[str, list[dict[str, Any]]] = {}
+        self.dashboard_denied = False
+        self.dashboard_fail_blocks = 0
+        self.dashboard_fail_deletes: dict[str, int] = {}
+        # 删知识库节点（飞书没公开，线上回 131005；这里照能删来测删得掉的那条路）：wiki_delete_fail 设成错误码时失败；
+        # 删掉的节点记在 wiki_deleted
+        self.wiki_delete_fail = 0
+        self.wiki_deleted: list[str] = []
         # 假 mooya 机器调用接口（出套图）：每个任务第 n 次查进度返回 mooya_script[n-1]（超出取最后一个）；
         # 出完给 mooya_scenes 张场景图 + 白底图，partial 少一张。mooya_fail = {"submit"|"status"|"image": HTTP 状态码}
         self.mooya_token = "test-mooya-token"
@@ -712,15 +952,42 @@ class FakeProvider:
         self.mooya_script: list[str] = ["queued", "running", "done"]
         self.mooya_scenes = 3
         self.mooya_fail: dict[str, int] = {}
-        self.mooya_presets = ["pod_blanket"]
+        # partial / failed 时 mooya 载荷里的 error（线上像「pattern_pipeline_baseline 生图失败: HTTP 500: …」）
+        self.mooya_error = "上游失败"
+        # 假 mooya Pattern DNA 编译（/pattern-dna/compile）：每次请求的 meta 依次记在 mooya_dna_requests；
+        # 失败用 mooya_fail["dna"] = HTTP 状态码，等不到（ReadTimeout）用 mooya_dna_timeout = True；
+        # mooya_dna_gate 不是 None 时先等它（最多 5 秒）再回，用来看编译和 P05 是不是同时在跑
+        self.mooya_dna_requests: list[dict[str, Any]] = []
+        self.mooya_dna_timeout = False
+        self.mooya_dna_gate: threading.Event | None = None
+        # 假 mooya 叠线逐档裁切（/crop-line-fit，规格图 temu.listed.sizes.engine: crop_line_fit）：几何同 mooya
+        # crop_line_fit（crop_fit_reply）。每次请求的 {meta, client, size, format, bytes} 记在 mooya_fit_requests；
+        # mooya_fit_levels 是各边对取到的档（"none" = 四档都切到内容、不裁）；mooya_fit_error 非空时 decision 带 error
+        # （判档失败、不裁）；HTTP 失败用 mooya_fail["fit"] = 状态码；mooya_fit_reply(回包) 可以就地改回包（测不合格的 plan）
+        self.mooya_fit_requests: list[dict[str, Any]] = []
+        self.mooya_fit_levels: dict[str, str] = {"left_right": "50", "top_bottom": "50"}
+        self.mooya_fit_error = ""
+        self.mooya_fit_reply: Any = None
+        # 假 mooya 直接编辑（/direct-edit，定制订单）：回一张和底图同尺寸的图（mooya_edit_size 不是 None 时按它）。每次请求的
+        # {meta, client, size, photo（照片尺寸或 None）} 记在 mooya_edit_requests；文字核对缺省读回 expect_text（ok），
+        # mooya_edit_read 非 None 时读成它（对不上 ok 为假）；mooya_edit_fail = {kind: HTTP 状态码} 让某一类失败
+        self.mooya_edit_requests: list[dict[str, Any]] = []
+        self.mooya_edit_read: str | None = None
+        self.mooya_edit_fail: dict[str, int] = {}
+        self.mooya_edit_size: tuple[int, int] | None = None
+        self.mooya_presets = ["pod_blanket", "pod_blanket_2d"]
         # 新建的任务 failed 时一张图都没有（否则 failed 也带图，按缺图算）
         self.mooya_no_images = False
         # 出完带交付清单（mooya 交付包的顺序与文件名）：场景图按 mooya_delivery_order（场景图下标，缺省原顺序），
         # 最后一张是尺码图 file-9001。关着时载荷里没有 delivery（老版本 mooya）
         self.mooya_delivery = False
         self.mooya_delivery_order: list[int] | None = None
+        # 包里换成派生版本的场景图下标（2D 标签的加字副本）：清单里是 file-81NN，role / title 照来源图
+        self.mooya_delivery_derived: tuple[int, ...] = ()
         # 场景图的方案 id（按场景图下标；None = 0n_tpl）：上架图位校验看 04 / 05 / 08 / 07 在哪一位
         self.mooya_plan_ids: list[str] | None = None
+        # 改过上传图里拼错的字的任务（2026-11-09）：出完的图片清单最后多一张 id = role = pattern（版本 revs["pattern"]，缺省 p1）
+        self.mooya_pattern_jobs: set[int] = set()
         # P15 上架标题的假回答
         self.p15_result: dict[str, Any] = {
             "title": "Flannel Blanket Throw 280GSM Floral Print Cozy Throw for Couch Sofa Living Room Decor",
@@ -770,6 +1037,14 @@ class FakeProvider:
         self.temu_problems: dict[str, list[str]] = {}
         self.temu_calls: list[tuple[str, str, Any]] = []
         self._temu_clock = 0
+        # 底账的图案下载链接（/temu/listed/<id>/pattern，2026-11-09）：底账那一行带 noPattern 时 404 + reason no_pattern；
+        # temu_pattern_missing 为真时装成还没上这个接口的老 mooya（404、没有 reason）；每签一次链接换一个签名
+        self.temu_pattern_missing = False
+        self.temu_pattern_signed = 0
+        # 按天销量（/temu/sales/daily，2026-11-13）：{(租户, 日期): 载荷}，没有的日子回空（店照列、0 件、complete 为真）；
+        # temu_sales_fail = {租户: HTTP 状态码}（404 = 还没上这个接口的老 mooya）
+        self.temu_sales: dict[tuple[str, str], dict[str, Any]] = {}
+        self.temu_sales_fail: dict[str, int] = {}
 
     def _miaoshou(self, request: httpx.Request) -> httpx.Response:
         from podflow import miaoshou as ms
@@ -782,12 +1057,23 @@ class FakeProvider:
         def ok(data: Any) -> httpx.Response:
             return httpx.Response(
                 200,
-                json={"result": "success", "code": "success", "message": "success", "data": data},
+                json={
+                    "result": "success",
+                    "code": "success",
+                    "message": "success",
+                    "data": data,
+                },
             )
 
         def fail(code: str, message: str = "") -> httpx.Response:
             return httpx.Response(
-                200, json={"result": "fail", "code": code, "message": message or code, "data": None}
+                200,
+                json={
+                    "result": "fail",
+                    "code": code,
+                    "message": message or code,
+                    "data": None,
+                },
             )
 
         with self.lock:
@@ -826,7 +1112,13 @@ class FakeProvider:
             item = self.miaoshou_items.get(int(body["detailId"]))
             if item is None:
                 return fail("fail", "采集箱商品不存在")
-            return ok({"editModel": "site", "claimToShopIds": [], "siteCollectItemInfo": json.loads(json.dumps(item["info"]))})
+            return ok(
+                {
+                    "editModel": "site",
+                    "claimToShopIds": [],
+                    "siteCollectItemInfo": json.loads(json.dumps(item["info"])),
+                }
+            )
         if tail == "create_collect_box_item":
             self._miaoshou_seq += 1
             detail_id = self._miaoshou_seq
@@ -852,7 +1144,8 @@ class FakeProvider:
             shop = str(body.get("shopId"))
             info = json.loads(json.dumps(item["info"]))
             entry = next(
-                (e for e in info.get("collectBoxDetailShopList") or [] if str(e.get("shopId")) == shop), None
+                (e for e in info.get("collectBoxDetailShopList") or [] if str(e.get("shopId")) == shop),
+                None,
             )
             if entry is None:
                 return fail("fail", "这家店没有认领这个商品")
@@ -864,14 +1157,23 @@ class FakeProvider:
                 itemNum=entry.get("itemNum"),
                 brandId=(item.get("brands") or {}).get(shop),
             )
-            return ok({"editModel": "shop", "claimToShopIds": [body["shopId"]], "shopCollectItemInfo": shop_info})
+            return ok(
+                {
+                    "editModel": "shop",
+                    "claimToShopIds": [body["shopId"]],
+                    "shopCollectItemInfo": shop_info,
+                }
+            )
         if tail == "save_shop_collect_item_info":
             item = self.miaoshou_items.get(int(body.get("detailId") or 0))
             if item is None:
                 return fail("fail", "采集箱商品不存在")
             info = body.get("shopCollectItemInfo") or {}
             # 真接口必填（Apifox）：外层 detailId / shopId，里面的 editModel 只能是 shop / site
-            if body.get("shopId") in (None, "") or info.get("editModel") not in ("shop", "site"):
+            if body.get("shopId") in (None, "") or info.get("editModel") not in (
+                "shop",
+                "site",
+            ):
                 return fail("paramError", "参数错误")
             if not info.get("title") or not info.get("skuMap"):
                 return fail("paramError", "参数错误：店铺模式数据不全")
@@ -896,9 +1198,7 @@ class FakeProvider:
                         "itemNum": None,
                         "title": info.get("title"),
                         "gmtCreate": item.get("gmt_create") or "2026-10-23 16:00:00",
-                        "collectBoxDetailShopList": [
-                            {"shopId": str(s.get("shopId"))} for s in info.get("collectBoxDetailShopList") or []
-                        ],
+                        "collectBoxDetailShopList": [{"shopId": str(s.get("shopId"))} for s in info.get("collectBoxDetailShopList") or []],
                     }
                 )
             size = body.get("pageSize") or 500
@@ -914,7 +1214,12 @@ class FakeProvider:
             return ok(None)
         if tail == "delete_collect_box_detail":
             removed = [d for d in body["detailIds"] if self.miaoshou_items.pop(int(d), None)]
-            return ok({"successNum": len(removed), "failNum": len(body["detailIds"]) - len(removed)})
+            return ok(
+                {
+                    "successNum": len(removed),
+                    "failNum": len(body["detailIds"]) - len(removed),
+                }
+            )
         return fail("routeNotFound", tail)
 
     def _mooya_payload(self, job: dict[str, Any]) -> dict[str, Any]:
@@ -931,9 +1236,7 @@ class FakeProvider:
                         "role": "scene",
                         "index": i + 1,
                         "title": f"场景 {i + 1}",
-                        "planId": self.mooya_plan_ids[i]
-                        if self.mooya_plan_ids and i < len(self.mooya_plan_ids)
-                        else f"0{i + 1}_tpl",
+                        "planId": self.mooya_plan_ids[i] if self.mooya_plan_ids and i < len(self.mooya_plan_ids) else f"0{i + 1}_tpl",
                         "vibe": "accent" if i % 2 == 0 else "immersive",
                         "shotType": "",
                         "rev": job["revs"].get(f"scene-{i + 1:02d}", "r1"),
@@ -950,6 +1253,19 @@ class FakeProvider:
                         "vibe": "",
                         "shotType": "",
                         "rev": job["revs"].get("baseline", "r1"),
+                    }
+                )
+            if count and job["id"] in self.mooya_pattern_jobs:
+                images.append(
+                    {
+                        "id": "pattern",
+                        "role": "pattern",
+                        "index": 0,
+                        "title": "图案",
+                        "planId": "",
+                        "vibe": "",
+                        "shotType": "",
+                        "rev": job["revs"].get("pattern", "p1"),
                     }
                 )
         payload = {
@@ -970,7 +1286,7 @@ class FakeProvider:
             },
             "retrying": False,
             "retryCount": 0,
-            "error": "上游失败" if status in ("partial", "failed") else None,
+            "error": self.mooya_error if status in ("partial", "failed") else None,
             "errorAttribution": None,
             "images": images,
         }
@@ -988,7 +1304,14 @@ class FakeProvider:
         with self.lock:
             self.temu_open_calls.append((body.get("type"), body))
             if body.get("sign") != to.sign(self.temu_open_secret, body):
-                return httpx.Response(200, json={"success": False, "errorCode": 7000016, "errorMsg": "sign invalid"})
+                return httpx.Response(
+                    200,
+                    json={
+                        "success": False,
+                        "errorCode": 7000016,
+                        "errorMsg": "sign invalid",
+                    },
+                )
             if body.get("type") in self.temu_open_fail:
                 code, msg = self.temu_open_fail[body["type"]]
                 return httpx.Response(200, json={"success": False, "errorCode": code, "errorMsg": msg})
@@ -999,26 +1322,43 @@ class FakeProvider:
                     items = [g for g in items if int(g["goodsId"]) in wanted]
                 elif body.get("searchText"):
                     items = [g for g in items if body["searchText"][:20] in g["goodsName"]]
-                return httpx.Response(200, json={"success": True, "result": {"total": len(items), "goodsList": items}})
+                return httpx.Response(
+                    200,
+                    json={
+                        "success": True,
+                        "result": {"total": len(items), "goodsList": items},
+                    },
+                )
             if body["type"] == "bg.local.goods.partial.update":
                 goods = self.temu_open_goods.get(int(body["goodsId"]))
                 if goods is None:
-                    return httpx.Response(200, json={"success": False, "errorCode": 150010001, "errorMsg": "goods not found"})
+                    return httpx.Response(
+                        200,
+                        json={
+                            "success": False,
+                            "errorCode": 150010001,
+                            "errorMsg": "goods not found",
+                        },
+                    )
                 if self.temu_open_apply_titles:
                     goods["goodsName"] = body["goodsBasic"]["goodsName"]
-                return httpx.Response(200, json={"success": True, "result": {"modifyId": f"M{body['goodsId']}"}})
+                return httpx.Response(
+                    200,
+                    json={
+                        "success": True,
+                        "result": {"modifyId": f"M{body['goodsId']}"},
+                    },
+                )
         return httpx.Response(200, json={"success": False, "errorCode": 404, "errorMsg": "unknown type"})
 
-    def _mooya_delivery(
-        self, job: dict[str, Any], images: list[dict[str, Any]]
-    ) -> dict[str, Any] | None:
+    def _mooya_delivery(self, job: dict[str, Any], images: list[dict[str, Any]]) -> dict[str, Any] | None:
         scenes = [i for i in images if i["role"] == "scene"]
         if not scenes:
             return None
         order = self.mooya_delivery_order or list(range(len(scenes)))
         files = [
             {
-                "imageId": scenes[i]["id"],
+                "imageId": f"file-{8100 + i}" if i in self.mooya_delivery_derived else scenes[i]["id"],
                 "role": "scene",
                 "title": scenes[i]["title"],
                 "rev": scenes[i]["rev"],
@@ -1042,6 +1382,114 @@ class FakeProvider:
             "files": files,
         }
 
+    def _mooya_dna(
+        self, request: httpx.Request, meta: dict[str, Any], gate: threading.Event | None
+    ) -> httpx.Response:
+        """假 mooya Pattern DNA 编译：三档 × 两链路（或 meta 里写的），每条一句可辨认的提示词。"""
+        if gate is not None:
+            gate.wait(5)
+        if self.mooya_dna_timeout:
+            raise httpx.ReadTimeout("timed out", request=request)
+        if self.mooya_fail.get("dna"):
+            return httpx.Response(self.mooya_fail["dna"], json={"error": "fake"})
+        levels = meta.get("similarity_levels") or ["low", "medium", "high"]
+        modes = meta.get("generation_modes") or [
+            "dna_only_generation",
+            "dna_plus_reference_image_generation",
+        ]
+        n = len(self.mooya_dna_requests)
+        items = [
+            {
+                "similarity_level": level,
+                "generation_mode": mode,
+                "gen_mode": "i2i" if "plus" in mode else "t2i",
+                "prompt": f"Pattern DNA prompt #{n} {level} {mode}: keep the motif rhythm, recolor the ground",
+                "fallback": False,
+                "negative_prompt": "",
+            }
+            for level in levels
+            for mode in modes
+        ]
+        return httpx.Response(
+            200,
+            json={
+                "dna": {"motifs": ["fake"]},
+                "items": items,
+                "target_model": meta.get("target_model") or "gpt_image_25_sunburst",
+                # 没传 output_intent = 跟随识图：假装认出的是单幅构图
+                "output_intent": meta.get("output_intent") or "standalone_pattern",
+                "count": len(items),
+            },
+        )
+
+    def _mooya_fit(self, request: httpx.Request, client_name: str) -> httpx.Response:
+        """假 mooya 叠线逐档裁切：按上传那张图的尺寸回决定与 plans（crop_fit_reply）。调用方已持有 self.lock。"""
+        if self.mooya_fail.get("fit"):
+            return httpx.Response(self.mooya_fail["fit"], json={"error": "fake"})
+        meta = json.loads(multipart_part(request, "meta"))
+        data = multipart_part(request, "image")
+        img = Image.open(io.BytesIO(data))
+        self.mooya_fit_requests.append(
+            {
+                "meta": meta,
+                "client": client_name,
+                "size": img.size,
+                "format": img.format,
+                "bytes": len(data),
+            }
+        )
+        reply = crop_fit_reply(
+            img.size[0],
+            img.size[1],
+            meta["targets"],
+            keep=float(meta.get("keep_tolerance", 0.01)),
+            levels=self.mooya_fit_levels,
+            error=self.mooya_fit_error,
+        )
+        if self.mooya_fit_reply is not None:
+            self.mooya_fit_reply(reply)
+        return httpx.Response(200, json=reply)
+
+    def _mooya_edit(self, request: httpx.Request, client_name: str) -> httpx.Response:
+        """假 mooya 直接编辑：回一张同尺寸的 PNG（base64）和核对结果（同 mooya service_direct_edit.payload）。调用方已持有 self.lock。"""
+        meta = json.loads(multipart_part(request, "meta"))
+        img = Image.open(io.BytesIO(multipart_part(request, "image")))
+        try:
+            photo = Image.open(io.BytesIO(multipart_part(request, "ref_photo"))).size
+        except KeyError:
+            photo = None
+        kind = meta.get("kind") or "text"
+        self.mooya_edit_requests.append({"meta": meta, "client": client_name, "size": img.size, "photo": photo})
+        if self.mooya_edit_fail.get(kind):
+            return httpx.Response(self.mooya_edit_fail[kind], json={"error": f"直接编辑失败（{kind}）"})
+        width, height = self.mooya_edit_size or img.size
+        expected = meta.get("expect_text") or ""
+        check = None
+        attempts = 1
+        if expected and kind != "mockup":
+            read = expected if self.mooya_edit_read is None else self.mooya_edit_read
+            attempts = 1 if read == expected else 2
+            check = {"attempts": attempts, "expected": expected, "read": read, "ok": read == expected}
+        history_id = 700 + len(self.mooya_edit_requests)
+        data = make_png(history_id, size=(width, height))
+        return httpx.Response(
+            200,
+            json={
+                "image": base64.b64encode(data).decode(),
+                "mime": "image/png",
+                "width": width,
+                "height": height,
+                "kind": kind,
+                "prompt": f"Edit Image #1: {meta.get('intent', '')[:40]}",
+                "planTitle": "定制名字替换",
+                "planPath": "free",
+                "model": "gpt-image-2.5-flare",
+                "historyId": history_id,
+                "check": check,
+                "attempts": attempts,
+            },
+        )
+
     def _mooya_codes(self, request: httpx.Request, tenant: str) -> httpx.Response:
         """货号：POST {prefix, ref} 领号（同一个 ref 拿回原来的号，201 新领 / 200 已有）；GET ?prefix= 看下一个号。
         调用方已持有 self.lock。"""
@@ -1049,12 +1497,8 @@ class FakeProvider:
             return httpx.Response(self.mooya_fail["codes"], json={"error": "fake"})
         if request.method == "GET":
             prefix = request.url.params.get("prefix") or ""
-            last = self.mooya_code_last.get(
-                (tenant, prefix.upper()), self.mooya_code_start.get(prefix, 0)
-            )
-            return httpx.Response(
-                200, json={"prefix": prefix, "next": f"{prefix}{last + 1:04d}"}
-            )
+            last = self.mooya_code_last.get((tenant, prefix.upper()), self.mooya_code_start.get(prefix, 0))
+            return httpx.Response(200, json={"prefix": prefix, "next": f"{prefix}{last + 1:04d}"})
         body = json.loads(request.content)
         prefix, ref = body["prefix"], body["ref"]
         old = self.mooya_codes.get((tenant, ref))
@@ -1063,7 +1507,12 @@ class FakeProvider:
         key = (tenant, prefix.upper())
         number = self.mooya_code_last.get(key, self.mooya_code_start.get(prefix, 0)) + 1
         self.mooya_code_last[key] = number
-        item = {"code": f"{prefix}{number:04d}", "prefix": prefix, "number": number, "ref": ref}
+        item = {
+            "code": f"{prefix}{number:04d}",
+            "prefix": prefix,
+            "number": number,
+            "ref": ref,
+        }
         self.mooya_codes[(tenant, ref)] = item
         return httpx.Response(201, json={**item, "created": True})
 
@@ -1081,10 +1530,23 @@ class FakeProvider:
         item.update(changes)
         item["updatedAt"] = self.temu_tick()
         if "state" in changes and changes["state"] != before:
-            self._temu_event(item, frm=before, to=changes["state"], stage="publish" if changes["state"] == "published" else "listing")
+            self._temu_event(
+                item,
+                frm=before,
+                to=changes["state"],
+                stage="publish" if changes["state"] == "published" else "listing",
+            )
         return item
 
-    def _temu_event(self, item: dict[str, Any], *, frm: Any, to: Any, stage: str, actor: str | None = None) -> None:
+    def _temu_event(
+        self,
+        item: dict[str, Any],
+        *,
+        frm: Any,
+        to: Any,
+        stage: str,
+        actor: str | None = None,
+    ) -> None:
         self.temu_events.append(
             {
                 "id": len(self.temu_events) + 1,
@@ -1121,7 +1583,14 @@ class FakeProvider:
             "packageId": None,
             "snapshot": values.pop(
                 "snapshot",
-                {"label": "", "task": "", "store": store["column"], "prices": [], "images": [{"n": 1}], "main_kind": "其他"},
+                {
+                    "label": "",
+                    "task": "",
+                    "store": store["column"],
+                    "prices": [],
+                    "images": [{"n": 1}],
+                    "main_kind": "其他",
+                },
             ),
             "mainImage": values.pop("mainImage", {"url": f"http://img.test/{code}.jpg"}),
             "package": values.pop("package", None),
@@ -1146,22 +1615,41 @@ class FakeProvider:
         self.temu_listed[key] = item
         return item
 
-    def _mooya_temu(
-        self, request: httpx.Request, method: str, path: str, client: str, tenant: str
-    ) -> httpx.Response:
+    def _mooya_temu(self, request: httpx.Request, method: str, path: str, client: str, tenant: str) -> httpx.Response:
         body = json.loads(request.content) if request.content else {}
         self.temu_calls.append((method, path, body or dict(request.url.params)))
         params = request.url.params
         if path == "/temu/stores":
             return httpx.Response(200, json={"tenant": tenant, "stores": self.temu_stores.get(tenant, [])})
+        if path == "/temu/sales/daily":
+            if tenant in self.temu_sales_fail:
+                return httpx.Response(self.temu_sales_fail[tenant], json={"error": "fake"})
+            day = params.get("date") or ""
+            empty = {
+                "date": day,
+                "ordersSyncedAt": f"{day}T23:59:00Z",
+                "complete": True,
+                "stores": [
+                    {"key": s["key"], "label": s["label"], "column": s.get("column") or s["label"], "shopId": None, "units": 0, "orders": 0, "activeCodes": 0, "newCodes": 0, "unmatchedUnits": 0, "unmatchedOrders": 0}
+                    for s in self.temu_stores.get(tenant, [])
+                ],
+                "codes": [],
+            }
+            return httpx.Response(200, json={**self.temu_sales.get((tenant, day), empty), "tenant": tenant})
         if path == "/temu/listings" and method == "POST":
             ref = body["ref"]
             for item in self.temu_listings.values():
                 if item["tenant"] == tenant and item["client"] == client and item["ref"] == ref and item["state"] != "cancelled":
                     return httpx.Response(200, json={"listing": item, "created": False})
             if ref in self.temu_problems:
-                return httpx.Response(409, json={"error": "图位对不上", "problems": self.temu_problems[ref]})
-            store = next((s for s in self.temu_stores.get(tenant, []) if s["key"] == body["store"]), None)
+                return httpx.Response(
+                    409,
+                    json={"error": "图位对不上", "problems": self.temu_problems[ref]},
+                )
+            store = next(
+                (s for s in self.temu_stores.get(tenant, []) if s["key"] == body["store"]),
+                None,
+            )
             if store is None or not store.get("enabled", True):
                 return httpx.Response(409, json={"error": "店铺停用着", "problems": ["店铺停用着"]})
             listing_id = 700 + len(self.temu_listings) + 1
@@ -1171,7 +1659,11 @@ class FakeProvider:
                 "client": client,
                 "tenant": tenant,
                 "code": body["code"],
-                "store": {"key": store["key"], "label": store["label"], "column": store["column"]},
+                "store": {
+                    "key": store["key"],
+                    "label": store["label"],
+                    "column": store["column"],
+                },
                 "state": "queued",
                 "stateLabel": "排队中",
                 "held": bool(body.get("held")),
@@ -1188,7 +1680,13 @@ class FakeProvider:
                 "images": [],
                 "publishedAt": None,
                 "body": body,
-                "actions": {"cancel": True, "hold": True, "release": False, "retry": False, "editTitle": True},
+                "actions": {
+                    "cancel": True,
+                    "hold": True,
+                    "release": False,
+                    "retry": False,
+                    "editTitle": True,
+                },
             }
             item["updatedAt"] = self.temu_tick()
             self.temu_listings[listing_id] = item
@@ -1197,10 +1695,7 @@ class FakeProvider:
         if path == "/temu/listings" and method == "GET":
             ids = {int(i) for i in (params.get("ids") or "").split(",") if i}
             refs = {r for r in (params.get("refs") or "").split(",") if r}
-            found = [
-                i for i in self.temu_listings.values()
-                if i["tenant"] == tenant and i["client"] == client and (i["id"] in ids or i["ref"] in refs)
-            ]
+            found = [i for i in self.temu_listings.values() if i["tenant"] == tenant and i["client"] == client and (i["id"] in ids or i["ref"] in refs)]
             return httpx.Response(200, json={"listings": found})
         if path == "/temu/listings/import" and method == "POST":
             results = []
@@ -1209,18 +1704,37 @@ class FakeProvider:
                     results.append({"ref": entry["ref"], "ok": False, "error": "不用搬"})
                     continue
                 existing = next(
-                    (i for i in self.temu_listings.values() if i["tenant"] == tenant and i["ref"] == entry["ref"]), None
+                    (i for i in self.temu_listings.values() if i["tenant"] == tenant and i["ref"] == entry["ref"]),
+                    None,
                 )
                 state = {"listed": "published", "creating": "create_unknown"}.get(entry["state"], entry["state"])
                 if existing is None:
                     listing_id = 700 + len(self.temu_listings) + 1
                     store = next(s for s in self.temu_stores.get(tenant, []) if s["key"] == entry["store"])
                     existing = {
-                        "id": listing_id, "ref": entry["ref"], "client": client, "tenant": tenant, "code": entry["code"],
-                        "store": {"key": store["key"], "label": store["label"], "column": store["column"]},
-                        "state": state, "held": bool(entry.get("held")), "detailId": entry.get("detail_id"),
-                        "title": entry.get("title") or "", "titleDirty": False, "lastError": "", "imported": entry,
-                        "actions": {"cancel": False, "hold": state == "in_box", "release": False, "retry": False},
+                        "id": listing_id,
+                        "ref": entry["ref"],
+                        "client": client,
+                        "tenant": tenant,
+                        "code": entry["code"],
+                        "store": {
+                            "key": store["key"],
+                            "label": store["label"],
+                            "column": store["column"],
+                        },
+                        "state": state,
+                        "held": bool(entry.get("held")),
+                        "detailId": entry.get("detail_id"),
+                        "title": entry.get("title") or "",
+                        "titleDirty": False,
+                        "lastError": "",
+                        "imported": entry,
+                        "actions": {
+                            "cancel": False,
+                            "hold": state == "in_box",
+                            "release": False,
+                            "retry": False,
+                        },
                     }
                     existing["updatedAt"] = self.temu_tick()
                     self.temu_listings[listing_id] = existing
@@ -1230,18 +1744,41 @@ class FakeProvider:
                 if entry.get("listed"):
                     store = existing["store"]
                     self.temu_add_listed(
-                        tenant, entry["code"], {**store, "name": ""}, source="deerflow", listingId=existing["id"],
-                        detailId=entry.get("detail_id"), listedAt=entry["listed"].get("listed_at"),
-                        snapshot={**(entry["listed"].get("snapshot") or {}), "origin": {"kind": "deerflow", **(entry.get("labels") or {})}},
-                        mainImage={"path": "/x"}, human={k: v for k, v in (entry["listed"].get("human") or {}).items() if v is not None},
+                        tenant,
+                        entry["code"],
+                        {**store, "name": ""},
+                        source="deerflow",
+                        listingId=existing["id"],
+                        detailId=entry.get("detail_id"),
+                        listedAt=entry["listed"].get("listed_at"),
+                        snapshot={
+                            **(entry["listed"].get("snapshot") or {}),
+                            "origin": {
+                                "kind": "deerflow",
+                                **(entry.get("labels") or {}),
+                            },
+                        },
+                        mainImage={"path": "/x"},
+                        human={k: v for k, v in (entry["listed"].get("human") or {}).items() if v is not None},
                     )
-                results.append({"ref": entry["ref"], "ok": True, "listingId": existing["id"], "state": existing["state"], "created": created})
+                results.append(
+                    {
+                        "ref": entry["ref"],
+                        "ok": True,
+                        "listingId": existing["id"],
+                        "state": existing["state"],
+                        "created": created,
+                    }
+                )
             return httpx.Response(200, json={"results": results})
         if path == "/temu/events":
             after = int(params.get("after") or 0)
             limit = int(params.get("limit") or 500)
             events = [e for e in self.temu_events if e["id"] > after and e.get("client") == client][:limit]
-            return httpx.Response(200, json={"events": events, "last": events[-1]["id"] if events else after})
+            return httpx.Response(
+                200,
+                json={"events": events, "last": events[-1]["id"] if events else after},
+            )
         match = re.fullmatch(r"/temu/listings/(\d+)(/actions)?", path)
         if match:
             item = self.temu_listings.get(int(match.group(1)))
@@ -1254,19 +1791,42 @@ class FakeProvider:
             if action in ("hold", "release", "cancel", "retry") and not allowed.get(action):
                 return httpx.Response(409, json={"error": f"现在 {item['state']}，{action} 做不了"})
             if action == "hold":
-                self.temu_listing(item["id"], held=True, actions={**allowed, "hold": False, "release": True})
+                self.temu_listing(
+                    item["id"],
+                    held=True,
+                    actions={**allowed, "hold": False, "release": True},
+                )
             elif action == "release":
-                self.temu_listing(item["id"], held=False, actions={**allowed, "hold": True, "release": False})
+                self.temu_listing(
+                    item["id"],
+                    held=False,
+                    actions={**allowed, "hold": True, "release": False},
+                )
             elif action == "cancel":
                 self.temu_listing(item["id"], state="cancelled")
             elif action == "retry":
-                self.temu_listing(item["id"], state="titled", lastError="", errorKind=None,
-                                  actions={**allowed, "retry": False})
+                self.temu_listing(
+                    item["id"],
+                    state="titled",
+                    lastError="",
+                    errorKind=None,
+                    actions={**allowed, "retry": False},
+                )
             elif action == "title":
                 if "280GSM" not in (body.get("title") or ""):
-                    return httpx.Response(409, json={"error": "标题不合规：缺 280GSM", "problems": ["标题不合规：缺 280GSM"]})
-                self.temu_listing(item["id"], title=body["title"], titleSource="human",
-                                  titleDirty=item["state"] == "in_box")
+                    return httpx.Response(
+                        409,
+                        json={
+                            "error": "标题不合规：缺 280GSM",
+                            "problems": ["标题不合规：缺 280GSM"],
+                        },
+                    )
+                self.temu_listing(
+                    item["id"],
+                    title=body["title"],
+                    titleSource="human",
+                    titleDirty=item["state"] == "in_box",
+                )
             else:
                 return httpx.Response(400, json={"error": "不认识的动作"})
             return httpx.Response(200, json={"listing": self.temu_listings[item["id"]], "action": action})
@@ -1285,10 +1845,34 @@ class FakeProvider:
             return httpx.Response(200, json={"items": page, "next": nxt})
         match = re.fullmatch(r"/temu/listed/(\d+)/image", path)
         if match:
-            item = next((i for i in self.temu_listed.values() if i["id"] == int(match.group(1))), None)
+            item = next(
+                (i for i in self.temu_listed.values() if i["id"] == int(match.group(1))),
+                None,
+            )
             if item is not None and "gone" in str((item.get("mainImage") or {}).get("path") or ""):
                 return httpx.Response(404, json={"error": "这一款的主图不在 mooya"})
             return httpx.Response(200, content=make_png(int(match.group(1)), size=(64, 64)))
+        match = re.fullmatch(r"/temu/listed/(\d+)/pattern", path)
+        if match:
+            if self.temu_pattern_missing:
+                return httpx.Response(404, json={"error": f"没有 {path}"})
+            item = next(
+                (i for (t, _c), i in self.temu_listed.items() if t == tenant and i["id"] == int(match.group(1))),
+                None,
+            )
+            if item is None:
+                return httpx.Response(404, json={"error": "没有这一款"})
+            if item.get("noPattern"):
+                return httpx.Response(404, json={"error": "这一款对不上图案管线任务", "reason": "no_pattern"})
+            self.temu_pattern_signed += 1
+            return httpx.Response(
+                200,
+                json={
+                    "url": f"https://oss.mooya.test/pattern/{item['code']}.png?sig={self.temu_pattern_signed}",
+                    "expiresAt": (datetime.now() + timedelta(days=90)).isoformat() + "Z",
+                    "filename": f"{item['code']}_图案.png",
+                },
+            )
         match = re.fullmatch(r"/temu/listed/([^/]+)/(human|title)", path)
         if match:
             item = self.temu_listed.get((tenant, match.group(1)))
@@ -1302,12 +1886,20 @@ class FakeProvider:
                 return httpx.Response(200, json={"changed": changed, "item": item})
             text = body["title"]
             if "280GSM" not in text:
-                item["titleSync"] = {"state": "invalid", "text": f"{item['store']['label']}：不合规，用的还是原标题：缺 280GSM"}
+                item["titleSync"] = {
+                    "state": "invalid",
+                    "text": f"{item['store']['label']}：不合规，用的还是原标题：缺 280GSM",
+                }
                 item["updatedAt"] = self.temu_tick()
-                return httpx.Response(409, json={"state": "invalid", "problems": ["缺 280GSM"], "item": item})
+                return httpx.Response(
+                    409,
+                    json={"state": "invalid", "problems": ["缺 280GSM"], "item": item},
+                )
             item["title"] = text
             item["titleSync"] = {
-                "state": "waiting_temu", "target": "temu", "title": text,
+                "state": "waiting_temu",
+                "target": "temu",
+                "title": text,
                 "text": f"{item['store']['label']}：已上架：Temu 接口还没接上，要人在 Temu 后台改",
             }
             item["updatedAt"] = self.temu_tick()
@@ -1342,23 +1934,28 @@ class FakeProvider:
                 return self._mooya_codes(request, tenant)
             if path.startswith("/temu/"):
                 return self._mooya_temu(request, method, path, client_name, tenant)
+            if method == "POST" and path == "/crop-line-fit":
+                return self._mooya_fit(request, client_name)
+            if method == "POST" and path == "/direct-edit":
+                return self._mooya_edit(request, client_name)
+            if method == "POST" and path == "/pattern-dna/compile":
+                meta = json.loads(re.search(rb'name="meta"\r\n\r\n(.*?)\r\n--', request.content, re.S).group(1).decode())
+                assert b'name="image"' in request.content
+                self.mooya_dna_requests.append(meta)
+                gate = self.mooya_dna_gate
+        if method == "POST" and path == "/pattern-dna/compile":
+            # 不占着锁等：P05 的假模型同时要用这把锁
+            return self._mooya_dna(request, meta, gate)
+        with self.lock:
             if method == "POST" and path == "/showcase/jobs":
                 if self.mooya_fail.get("submit"):
-                    return httpx.Response(
-                        self.mooya_fail["submit"], json={"error": "fake"}
-                    )
-                meta = json.loads(
-                    re.search(rb'name="meta"\r\n\r\n(.*?)\r\n--', request.content, re.S)
-                    .group(1)
-                    .decode()
-                )
+                    return httpx.Response(self.mooya_fail["submit"], json={"error": "fake"})
+                meta = json.loads(re.search(rb'name="meta"\r\n\r\n(.*?)\r\n--', request.content, re.S).group(1).decode())
                 assert b'name="image"' in request.content
                 key = meta.get("idempotency_key") or ""
                 if key and key in self.mooya_keys:
                     job = self.mooya_jobs[self.mooya_keys[key]]
-                    return httpx.Response(
-                        200, json={"job": self._mooya_payload(job), "created": False}
-                    )
+                    return httpx.Response(200, json={"job": self._mooya_payload(job), "created": False})
                 job_id = 300 + len(self.mooya_jobs) + 1
                 job = {
                     "id": job_id,
@@ -1373,17 +1970,9 @@ class FakeProvider:
                 self.mooya_jobs[job_id] = job
                 if key:
                     self.mooya_keys[key] = job_id
-                return httpx.Response(
-                    201, json={"job": self._mooya_payload(job), "created": True}
-                )
-            match = re.fullmatch(
-                r"/showcase/jobs/(\d+)(/images/([\w-]+)|/cancel|/actions)?", path
-            )
-            if (
-                not match
-                or int(match.group(1)) not in self.mooya_jobs
-                or self.mooya_jobs[int(match.group(1))].get("tenant", tenant) != tenant
-            ):
+                return httpx.Response(201, json={"job": self._mooya_payload(job), "created": True})
+            match = re.fullmatch(r"/showcase/jobs/(\d+)(/images/([\w-]+)|/cancel|/actions)?", path)
+            if not match or int(match.group(1)) not in self.mooya_jobs or self.mooya_jobs[int(match.group(1))].get("tenant", tenant) != tenant:
                 return httpx.Response(404, json={"error": "任务不存在"})
             job = self.mooya_jobs[int(match.group(1))]
             if match.group(2) == "/cancel":
@@ -1400,12 +1989,17 @@ class FakeProvider:
                 job["script"] = ["running", "done"]
                 job["polls"] = 0
                 job["status"] = "running"
-                return httpx.Response(200, json={"job": self._mooya_payload(job), "action": action, "started": True})
+                return httpx.Response(
+                    200,
+                    json={
+                        "job": self._mooya_payload(job),
+                        "action": action,
+                        "started": True,
+                    },
+                )
             if match.group(3):
                 if self.mooya_fail.get("image"):
-                    return httpx.Response(
-                        self.mooya_fail["image"], json={"error": "fake"}
-                    )
+                    return httpx.Response(self.mooya_fail["image"], json={"error": "fake"})
                 image_id = match.group(3)
                 variant = request.url.params.get("variant")
                 self.mooya_variants.append((job["id"], image_id, variant))
@@ -1414,24 +2008,19 @@ class FakeProvider:
                 rev = job["revs"].get(image_id, "r1")
                 if image_id.startswith("file-"):
                     if not self.mooya_delivery:
-                        return httpx.Response(
-                            404, json={"error": f"没有这张图: {image_id}"}
-                        )
+                        return httpx.Response(404, json={"error": f"没有这张图: {image_id}"})
                     seed = job["id"] * 100 + 50
+                elif image_id == "pattern":
+                    if job["id"] not in self.mooya_pattern_jobs:
+                        return httpx.Response(404, json={"error": f"没有这张图: {image_id}"})
+                    rev = job["revs"].get("pattern", "p1")
+                    seed = job["id"] * 100 + 70 + (3 if rev != "p1" else 0)
                 else:
-                    seed = job["id"] * 100 + (
-                        0 if image_id == "baseline" else int(image_id[-2:])
-                    )
+                    seed = job["id"] * 100 + (0 if image_id == "baseline" else int(image_id[-2:]))
                 if variant == "export":
-                    delivery = self._mooya_delivery(
-                        job, self._mooya_payload(job)["images"]
-                    )
-                    if not delivery or image_id not in {
-                        f["imageId"] for f in delivery["files"]
-                    }:
-                        return httpx.Response(
-                            400, json={"error": "export 只取交付清单里的图"}
-                        )
+                    delivery = self._mooya_delivery(job, self._mooya_payload(job)["images"])
+                    if not delivery or image_id not in {f["imageId"] for f in delivery["files"]}:
+                        return httpx.Response(400, json={"error": "export 只取交付清单里的图"})
                     if tenant in self.mooya_badge_tenants:
                         seed += 13
                 return httpx.Response(
@@ -1447,9 +2036,7 @@ class FakeProvider:
                 job["status"] = script[min(job["polls"], len(script)) - 1]
             return httpx.Response(200, json={"job": self._mooya_payload(job)})
 
-    def _wiki(
-        self, method: str, api: str, request: httpx.Request
-    ) -> httpx.Response | None:
+    def _wiki(self, method: str, api: str, request: httpx.Request) -> httpx.Response | None:
         """知识库挪入。调用方已持有 self.lock。"""
 
         def ok(data: dict[str, Any]) -> httpx.Response:
@@ -1486,9 +2073,7 @@ class FakeProvider:
                     {
                         "task": {
                             "task_id": task_id,
-                            "move_result": [
-                                {"node": {}, "status": 1, "status_msg": "processing"}
-                            ],
+                            "move_result": [{"node": {}, "status": 1, "status_msg": "processing"}],
                         }
                     }
                 )
@@ -1529,16 +2114,29 @@ class FakeProvider:
             node = self._wiki_copy_base(copied.group(1), source, body)
             self.wiki_parents[node["node_token"]] = body.get("target_parent_token")
             return ok({"node": node})
+        deleted = re.fullmatch(r"/wiki/v2/spaces/(\w+)/nodes/(\w+)", api)
+        if method == "DELETE" and deleted:
+            # 飞书没公开的接口：obj_type 放在请求体里，不带报 99992402
+            node = deleted.group(2)
+            if self.wiki_delete_fail:
+                return httpx.Response(200, json={"code": self.wiki_delete_fail, "msg": "fake failure"})
+            if (json.loads(request.content or b"{}") or {}).get("obj_type") is None:
+                return httpx.Response(200, json={"code": 99992402, "msg": "obj_type is required"})
+            app = self.wiki_node_objs.pop(node, None)
+            if app is None:
+                return httpx.Response(200, json={"code": 131005, "msg": "node not found"})
+            self.wiki_nodes.pop(app, None)
+            self.wiki_deleted.append(node)
+            for table_id in [t for t, a in self.bitable_table_apps.items() if a == app]:
+                self.bitable_tables.pop(table_id, None)
+            self.bitable_dashboards.pop(app, None)
+            return ok({"task_id": f"del{node}"})
         if method == "GET" and api == "/wiki/v2/spaces/get_node":
             obj = request.url.params.get("token", "")
             node = self.wiki_nodes.get(obj)
             if not node:
-                return httpx.Response(
-                    200, json={"code": 131005, "msg": "node not found"}
-                )
-            return ok(
-                {"node": {"node_token": node, "obj_token": obj, "obj_type": "bitable"}}
-            )
+                return httpx.Response(200, json={"code": 131005, "msg": "node not found"})
+            return ok({"node": {"node_token": node, "obj_token": obj, "obj_type": "bitable"}})
         return None
 
     def _wiki_node(self, space_id: str, app: str, title: str, obj_type: str = "bitable") -> dict[str, Any]:
@@ -1573,24 +2171,17 @@ class FakeProvider:
         }
         self.bitable_table_apps[table_id] = app
         self.bitable_parents[table_id] = None
-        self.bitable_views[table_id] = [
-            {"view_id": f"vew{seq}d", "view_name": "表格", "view_type": "grid"}
-        ]
+        self.bitable_views[table_id] = [{"view_id": f"vew{seq}d", "view_name": "表格", "view_type": "grid"}]
+        self.bitable_dashboards[app] = [{"dashboard_id": f"blkDefault{seq}", "name": "Dashboard", "blocks": []}]
         return self._wiki_node(space_id, app, body.get("title") or "")
 
-    def _wiki_copy_base(
-        self, space_id: str, source: str, body: dict[str, Any]
-    ) -> dict[str, Any]:
+    def _wiki_copy_base(self, space_id: str, source: str, body: dict[str, Any]) -> dict[str, Any]:
         """整本复制（知识库节点复制）：数据表、文件夹换新 id，列、视图（也换新 id，设置连封面效果都跟着走）照搬，
         记录不复制；高级权限和角色跟着走。调用方已持有 self.lock。"""
         self._bitable_seq += 1
         seq = self._bitable_seq
         app = f"bascnW{seq}"
-        folders = {
-            fid: f"bfl{seq}x{n}"
-            for n, (fid, f) in enumerate(self.bitable_folders.items())
-            if f["app"] == source
-        }
+        folders = {fid: f"bfl{seq}x{n}" for n, (fid, f) in enumerate(self.bitable_folders.items()) if f["app"] == source}
         for fid, new_id in folders.items():
             old = self.bitable_folders[fid]
             self.bitable_folders[new_id] = {
@@ -1602,9 +2193,7 @@ class FakeProvider:
         tables = [t for t in self.bitable_tables if self.bitable_table_apps.get(t) == source]
         for n, table_id in enumerate(tables):
             new_table = f"tbl{seq}x{n}"
-            self.bitable_tables[new_table] = json.loads(
-                json.dumps(self.bitable_tables[table_id])
-            )
+            self.bitable_tables[new_table] = json.loads(json.dumps(self.bitable_tables[table_id]))
             self.bitable_table_apps[new_table] = app
             self.bitable_parents[new_table] = folders.get(self.bitable_parents.get(table_id))
             copied_views = json.loads(json.dumps(self.bitable_views.get(table_id) or []))
@@ -1613,19 +2202,23 @@ class FakeProvider:
                 view["view_id"] = f"vew{seq}x{n}v{k}"
                 sort = self.bitable_view_sorts.get((table_id, old_view))
                 if sort is not None:
-                    self.bitable_view_sorts[(new_table, view["view_id"])] = json.loads(
-                        json.dumps(sort)
-                    )
+                    self.bitable_view_sorts[(new_table, view["view_id"])] = json.loads(json.dumps(sort))
             self.bitable_views[new_table] = copied_views
+        self.bitable_dashboards[app] = [
+            {
+                **json.loads(json.dumps(b)),
+                "dashboard_id": f"blkC{seq}x{n}",
+                "parent_id": None,
+            }
+            for n, b in enumerate(self.bitable_dashboards.get(source, []))
+        ]
         self.bitable_advanced[app] = self.bitable_advanced.get(source, False)
         self.bitable_copying[app] = self.copy_pending
         if source in self.bitable_roles:
             self.bitable_roles[app] = json.loads(json.dumps(self.bitable_roles[source]))
         return self._wiki_node(space_id, app, body.get("title") or "")
 
-    def _advanced_api(
-        self, method: str, api: str, request: httpx.Request, seq: int
-    ) -> httpx.Response | None:
+    def _advanced_api(self, method: str, api: str, request: httpx.Request, seq: int) -> httpx.Response | None:
         """多维表格本身（v1：读 / 改 is_advanced）、高级权限开关和角色（Base v3）。"""
 
         def ok(data: dict[str, Any]) -> httpx.Response:
@@ -1637,13 +2230,24 @@ class FakeProvider:
             if self.bitable_copying.get(app):
                 self.bitable_copying[app] -= 1
                 return httpx.Response(
-                    200, json={"code": 1254036, "msg": "Bitable is copying, please try again later."}
+                    200,
+                    json={
+                        "code": 1254036,
+                        "msg": "Bitable is copying, please try again later.",
+                    },
                 )
             if method == "PUT":
                 body = json.loads(request.content)
                 if "is_advanced" in body:
                     self.bitable_advanced[app] = bool(body["is_advanced"])
-            return ok({"app": {"app_token": app, "is_advanced": self.bitable_advanced.get(app, False)}})
+            return ok(
+                {
+                    "app": {
+                        "app_token": app,
+                        "is_advanced": self.bitable_advanced.get(app, False),
+                    }
+                }
+            )
         switch = re.fullmatch(r"/base/v3/bases/(\w+)/advperm/enable", api)
         if switch and method == "PUT":
             app = switch.group(1)
@@ -1651,11 +2255,7 @@ class FakeProvider:
             self.bitable_advanced[app] = on
             if on and app not in self.bitable_roles:
                 # 和飞书一样：开了高级权限，原来能编辑的人归到一个「编辑者」角色
-                tables = [
-                    t["name"]
-                    for tid, t in self.bitable_tables.items()
-                    if self.bitable_table_apps.get(tid) == app
-                ]
+                tables = [t["name"] for tid, t in self.bitable_tables.items() if self.bitable_table_apps.get(tid) == app]
                 self.bitable_roles[app] = [
                     {
                         "role_id": f"rolR{seq}",
@@ -1683,10 +2283,7 @@ class FakeProvider:
                 return httpx.Response(200, json={"code": 800004006, "msg": "advperm not enabled"})
             items = self.bitable_roles.get(app) or []
             if method == "GET" and not role_id:
-                summary = [
-                    json.dumps({k: r[k] for k in ("role_id", "role_name", "role_type")})
-                    for r in items
-                ]
+                summary = [json.dumps({k: r[k] for k in ("role_id", "role_name", "role_type")}) for r in items]
                 return ok({"data": json.dumps({"base_roles": summary, "total": len(items)})})
             role = next((r for r in items if r["role_id"] == role_id), None)
             if role is None:
@@ -1696,15 +2293,13 @@ class FakeProvider:
             if method == "PUT":
                 body = json.loads(request.content)
                 rules = body.get("table_rule_map") or {}
-                incomplete = any(
-                    r.get("perm") != "no_perm"
-                    and not all(r.get(k) for k in ("view_rule", "record_rule", "field_rule"))
-                    for r in rules.values()
-                )
+                incomplete = any(r.get("perm") != "no_perm" and not all(r.get(k) for k in ("view_rule", "record_rule", "field_rule")) for r in rules.values())
                 if incomplete or not all(body.get(k) for k in ("role_name", "role_type", "base_rule_map")):
                     return httpx.Response(200, json={"code": 1, "msg": ""})
                 role["base_rule_map"] = body["base_rule_map"]
                 role.setdefault("table_rule_map", {}).update(rules)
+                if "dashboard_rule_map" in body:
+                    role.setdefault("dashboard_rule_map", {}).update(body["dashboard_rule_map"])
                 return ok({})
         return None
 
@@ -1716,32 +2311,21 @@ class FakeProvider:
         if options:
             view["property"] = {
                 **field["property"],
-                "options": [
-                    {**o, "id": o.get("id") or f"opt{index}_{j}"}
-                    for j, o in enumerate(options)
-                ],
+                "options": [{**o, "id": o.get("id") or f"opt{index}_{j}"} for j, o in enumerate(options)],
             }
         return view
 
-    def _patch_view(
-        self, table_id: str, view_id: str, request: httpx.Request
-    ) -> httpx.Response:
+    def _patch_view(self, table_id: str, view_id: str, request: httpx.Request) -> httpx.Response:
         """更新视图：照 2026-10-25 实测的飞书规矩校验筛选——「为空」不能带 value，「是」的 value 是选项 id 列表的 JSON 字符串。"""
         view = next(
-            (
-                v
-                for v in self.bitable_views.get(table_id) or []
-                if v["view_id"] == view_id
-            ),
+            (v for v in self.bitable_views.get(table_id) or [] if v["view_id"] == view_id),
             None,
         )
         if view is None:
             return httpx.Response(200, json={"code": 1254003, "msg": "WrongViewId"})
         body = json.loads(request.content)
         # 和飞书一样（2026-10-26 线上）：画册视图不认 hidden_fields
-        if view.get("view_type") == "gallery" and "hidden_fields" in (
-            body.get("property") or {}
-        ):
+        if view.get("view_type") == "gallery" and "hidden_fields" in (body.get("property") or {}):
             return httpx.Response(
                 200,
                 json={
@@ -1753,39 +2337,34 @@ class FakeProvider:
         for cond in (filter_info or {}).get("conditions") or []:
             value = cond.get("value")
             if cond["operator"] == "isEmpty" and value is not None:
-                return httpx.Response(
-                    200, json={"code": 1254001, "msg": "WrongRequestBody"}
-                )
+                return httpx.Response(200, json={"code": 1254001, "msg": "WrongRequestBody"})
             if cond["operator"] == "is":
                 if not isinstance(value, str):
-                    return httpx.Response(
-                        200, json={"code": 9499, "msg": "Bad Request"}
-                    )
+                    return httpx.Response(200, json={"code": 9499, "msg": "Bad Request"})
+                fields = self.bitable_tables[table_id].get("fields") or []
+                index = int(str(cond.get("field_id", "")).removeprefix("fld") or -1)
+                if 0 <= index < len(fields) and fields[index].get("type") == 7:
+                    # 勾选框（2026-11-03 实测）：value 写 "true" / "false"
+                    if value not in ("true", "false"):
+                        return httpx.Response(200, json={"code": 1254001, "msg": "WrongRequestBody"})
+                    continue
                 if not isinstance(json.loads(value), list):
-                    return httpx.Response(
-                        200, json={"code": 1254001, "msg": "WrongRequestBody"}
-                    )
+                    return httpx.Response(200, json={"code": 1254001, "msg": "WrongRequestBody"})
                 # 2026-10-26 实测：一个「是」里放几个选项 id 只认第一个（不报错）；假飞书直接拒，免得程序这样写
                 if len(json.loads(value)) != 1:
-                    return httpx.Response(
-                        200, json={"code": 1254001, "msg": "WrongRequestBody"}
-                    )
+                    return httpx.Response(200, json={"code": 1254001, "msg": "WrongRequestBody"})
         if body.get("view_name"):
             # 和别的视图重名不行；改成自己现在的名字也当重名（程序不该发这种改名）
-            if any(
-                v["view_name"] == body["view_name"]
-                for v in self.bitable_views[table_id]
-            ):
-                return httpx.Response(
-                    200, json={"code": 1254020, "msg": "ViewNameDuplicated"}
-                )
+            if any(v["view_name"] == body["view_name"] for v in self.bitable_views[table_id]):
+                return httpx.Response(200, json={"code": 1254020, "msg": "ViewNameDuplicated"})
             key = (table_id, view["view_name"])
-            self.bitable_view_reserved[key] = max(
-                self.bitable_view_reserved.get(key, 0), 1
-            )
+            self.bitable_view_reserved[key] = max(self.bitable_view_reserved.get(key, 0), 1)
             view["view_name"] = body["view_name"]
         if body.get("property"):
             prop = dict(body["property"])
+            if prop.get("filter_info") is not None:
+                # v1 写了筛选：v3 写的那一份被换掉（两边是同一份设置）
+                view.pop("filter_v3", None)
             if "filter_info" in prop:
                 if prop["filter_info"] is None:
                     # 和飞书一样（2026-10-30 实测）：filter_info 给 null 不理
@@ -1796,17 +2375,13 @@ class FakeProvider:
             view["property"] = {**(view.get("property") or {}), **prop}
         return httpx.Response(200, json={"code": 0, "data": {"view": dict(view)}})
 
-    def _view_sort(
-        self, method: str, api: str, request: httpx.Request
-    ) -> httpx.Response | None:
+    def _view_sort(self, method: str, api: str, request: httpx.Request) -> httpx.Response | None:
         """Base v3 视图排序：PUT 设、GET 读；排序的列要在表里（按列名）。"""
         match = re.fullmatch(r"/base/v3/bases/\w+/tables/(\w+)/views/(\w+)/sort", api)
         if not match or method not in ("PUT", "GET"):
             return None
         table_id, view_id = match.groups()
-        if not any(
-            v["view_id"] == view_id for v in self.bitable_views.get(table_id) or []
-        ):
+        if not any(v["view_id"] == view_id for v in self.bitable_views.get(table_id) or []):
             return httpx.Response(200, json={"code": 1254003, "msg": "WrongViewId"})
         key = (table_id, view_id)
         if method == "PUT" and self.sort_limited > 0:
@@ -1820,14 +2395,9 @@ class FakeProvider:
             )
         if method == "PUT":
             config = json.loads(request.content)["sort_config"]
-            names = {
-                f["field_name"]
-                for f in self.bitable_tables[table_id].get("fields") or []
-            }
+            names = {f["field_name"] for f in self.bitable_tables[table_id].get("fields") or []}
             if any(c.get("field") not in names for c in config):
-                return httpx.Response(
-                    200, json={"code": 1254045, "msg": "FieldNameNotFound"}
-                )
+                return httpx.Response(200, json={"code": 1254045, "msg": "FieldNameNotFound"})
             self.bitable_view_sorts[key] = config
         return httpx.Response(
             200,
@@ -1840,10 +2410,7 @@ class FakeProvider:
     def _visible(self, table_id: str, view: dict[str, Any]) -> list[str]:
         """视图现在看得见的列（字段 id）：表格视图是没藏起来的列（设过可见列的按设的先后，之后新加的列排在最后），
         画册是设过的卡片字段（没设过是前 4 列，之后新加的列不上卡片）。"""
-        ids = [
-            f"fld{i}"
-            for i in range(len(self.bitable_tables[table_id].get("fields") or []))
-        ]
+        ids = [f"fld{i}" for i in range(len(self.bitable_tables[table_id].get("fields") or []))]
         if view.get("view_type") == "gallery":
             if "visible" not in view:
                 return ids[:4]
@@ -1854,44 +2421,208 @@ class FakeProvider:
 
     def visible_names(self, table_id: str, view_name: str) -> list[str]:
         """这个视图现在看得见的列名（按先后；画册是卡片上的字段）。"""
-        view = next(
-            v for v in self.bitable_views[table_id] if v["view_name"] == view_name
-        )
+        view = next(v for v in self.bitable_views[table_id] if v["view_name"] == view_name)
         fields = self.bitable_tables[table_id]["fields"]
-        return [
-            fields[int(f.removeprefix("fld"))]["field_name"]
-            for f in self._visible(table_id, view)
-        ]
+        return [fields[int(f.removeprefix("fld"))]["field_name"] for f in self._visible(table_id, view)]
 
-    def _view_layout(
-        self, method: str, api: str, request: httpx.Request
-    ) -> httpx.Response | None:
+    def _view_filter(self, method: str, api: str, request: httpx.Request) -> httpx.Response | None:
+        """Base v3 视图筛选（2026-11-04 实测）：{"logic": "and" | "or", "conditions": [[列名, 运算, 值]…]}，不支持条件组
+        （800010535）；勾选框值是 true / false，文本（含公式列）是字符串，单选是选项名列表。和 v1 的 filter_info 是同一份设置。"""
+        match = re.fullmatch(r"/base/v3/bases/\w+/tables/(\w+)/views/(\w+)/filter", api)
+        if not match or method not in ("PUT", "GET"):
+            return None
+        table_id, view_id = match.groups()
+        view = next(
+            (v for v in self.bitable_views.get(table_id) or [] if v["view_id"] == view_id),
+            None,
+        )
+        if view is None:
+            return httpx.Response(200, json={"code": 800030501, "msg": "not_found: not_found"})
+        if method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": view.get("filter_v3") or {"logic": "and", "conditions": []},
+                },
+            )
+        body = json.loads(request.content)
+        types = {f["field_name"]: f.get("type") for f in self.bitable_tables[table_id].get("fields") or []}
+        invalid = httpx.Response(
+            200,
+            json={
+                "code": 800010701,
+                "msg": "invalid_request: Request validation failed",
+            },
+        )
+        if body.get("logic") not in ("and", "or") or not isinstance(body.get("conditions"), list):
+            return invalid
+        # 和飞书一样（2026-11-10 实测）：「不为空」写 [列, "non_empty"] 或 [列, "isNotEmpty"]，读回来都是
+        # [列, "non_empty", null]（条件都补成三项）；notEmpty、单选 != "" 报错
+        aliases = {"isNotEmpty": "non_empty", "isEmpty": "empty"}
+        body["conditions"] = [
+            [c[0], aliases.get(c[1], c[1]), *c[2:]] + [None] * (3 - len(c)) if isinstance(c, list) and len(c) >= 2 else c
+            for c in body["conditions"]
+        ]
+        for cond in body["conditions"]:
+            if isinstance(cond, dict):
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 800010535,
+                        "msg": "invalid_request: Nested filters are not supported for this operation.",
+                    },
+                )
+            if not isinstance(cond, list) or len(cond) < 2 or cond[0] not in types:
+                return invalid
+            op, value = cond[1], cond[2] if len(cond) > 2 else None
+            if op not in ("==", "!=", "non_empty", "empty"):
+                return invalid
+            kind = types[cond[0]]
+            if op in ("==", "!=") and ((kind == 7 and not isinstance(value, bool)) or (kind == 3 and not isinstance(value, list)) or (kind in (1, 20) and not isinstance(value, str))):
+                return invalid
+        view["filter_v3"] = body
+        view.setdefault("property", {})["filter_info"] = None
+        return httpx.Response(200, json={"code": 0, "data": body})
+
+    def _formula(self, table_id: str, expression: str, values: dict[str, Any]) -> Any:
+        """算程序写的公式（只认 IF / OR / AND、`列="文字"`、勾选框直接当条件，列写成 bitable::$table[表].$field[fldN]）；
+        引用的不是这张表就算不出来（空）。`列=TRUE` / `列=TRUE()` 照飞书算：永远不成立（2026-11-10 实测，勾着也不成立）。"""
+        fields = self.bitable_tables[table_id].get("fields") or []
+        refs = re.findall(r"bitable::\$table\[(\w+)\]\.\$field\[fld(\d+)\]", expression)
+        if any(t != table_id for t, _ in refs):
+            return None
+
+        def cell(index: str) -> Any:
+            i = int(index)
+            return values.get(fields[i]["field_name"]) if i < len(fields) else None
+
+        tokens = re.findall(
+            r'bitable::\$table\[\w+\]\.\$field\[fld\d+\]|"[^"]*"|TRUE\(\)|TRUE|IF|OR|AND|[(),=]',
+            expression,
+        )
+        pos = 0
+
+        def take() -> str:
+            nonlocal pos
+            pos += 1
+            return tokens[pos - 1]
+
+        def primary() -> Any:
+            tok = take()
+            if tok in ("IF", "OR", "AND"):
+                assert take() == "("
+                args = [expr()]
+                while tokens[pos] == ",":
+                    take()
+                    args.append(expr())
+                assert take() == ")"
+                if tok == "IF":
+                    return args[1] if args[0] else args[2]
+                return any(args) if tok == "OR" else all(args)
+            if tok in ("TRUE", "TRUE()"):
+                return True
+            if tok.startswith('"'):
+                return tok[1:-1]
+            return cell(re.search(r"fld(\d+)", tok).group(1))
+
+        def expr() -> Any:
+            left = primary()
+            if pos < len(tokens) and tokens[pos] == "=":
+                take()
+                right = primary()
+                return False if right is True else left == right
+            return left
+
+        return expr() or None
+
+    def _read_fields(self, table_id: str, record_id: str) -> dict[str, Any]:
+        """读记录时给的格子：空的不给；公式列现算，文字结果和飞书一样给成 [{"text": …, "type": "text"}]。"""
+        out = {k: v for k, v in self.bitable_records[record_id].items() if v not in (False, None)}
+        for f in self.bitable_tables.get(table_id, {}).get("fields") or []:
+            if f.get("type") == 20:
+                value = self.cell_value(table_id, record_id, f["field_name"])
+                if value not in (None, ""):
+                    out[f["field_name"]] = [{"text": str(value), "type": "text"}]
+        return out
+
+    def _writes_formula(self, table_id: str, rows: list[dict[str, Any]]) -> bool:
+        formula = {f["field_name"] for f in self.bitable_tables.get(table_id, {}).get("fields") or [] if f.get("type") == 20}
+        return any(formula & set(row) for row in rows)
+
+    @staticmethod
+    def _formula_write_error() -> httpx.Response:
+        # 公式列只能读：假飞书直接拒（真飞书写进去也不算数）
+        return httpx.Response(200, json={"code": 1254065, "msg": "FormulaFieldReadOnly"})
+
+    def cell_value(self, table_id: str, record_id: str, name: str) -> Any:
+        """这一行这一列现在的值（公式列现算）。"""
+        field = next(
+            (f for f in self.bitable_tables[table_id].get("fields") or [] if f["field_name"] == name),
+            None,
+        )
+        values = self.bitable_records.get(record_id) or {}
+        if field and field.get("type") == 20:
+            return self._formula(
+                table_id,
+                (field.get("property") or {}).get("formula_expression") or "",
+                values,
+            )
+        return values.get(name)
+
+    def view_records(self, table_id: str, view_name: str) -> list[str]:
+        """这个视图现在筛得出来的行（按 v3 筛选，或 v1 的 filter_info；没有筛选是全部）。"""
+        view = next(v for v in self.bitable_views[table_id] if v["view_name"] == view_name)
+        fields = self.bitable_tables[table_id].get("fields") or []
+        options = {f"fld{i}": {o.get("id") or f"opt{i}_{j}": o["name"] for j, o in enumerate((f.get("property") or {}).get("options") or [])} for i, f in enumerate(fields)}
+        records = [r for r, t in self.bitable_record_tables.items() if t == table_id and r in self.bitable_records]
+
+        def v3(record: str, cond: list[Any]) -> bool:
+            value = self.cell_value(table_id, record, cond[0])
+            want = cond[2] if len(cond) > 2 else None
+            if cond[1] == "non_empty":
+                return value not in (None, "", [], False)
+            if cond[1] == "empty":
+                return value in (None, "", [], False)
+            hit = value in want if isinstance(want, list) else (value is True if want is True else value == want)
+            return hit if cond[1] == "==" else not hit
+
+        def v1(record: str, cond: dict[str, Any]) -> bool:
+            name = fields[int(cond["field_id"].removeprefix("fld"))]["field_name"]
+            value = self.cell_value(table_id, record, name)
+            if cond["operator"] == "isEmpty":
+                return value in (None, "", [])
+            want = json.loads(cond["value"])
+            if want is True or want == [True]:
+                return value is True
+            return value in [options[cond["field_id"]].get(w) for w in want]
+
+        if view.get("filter_v3"):
+            spec = view["filter_v3"]
+            join = all if spec["logic"] == "and" else any
+            return [r for r in records if join(v3(r, c) for c in spec["conditions"])] if spec["conditions"] else records
+        info = (view.get("property") or {}).get("filter_info")
+        if not info or not info.get("conditions"):
+            return records
+        join = all if info["conjunction"] == "and" else any
+        return [r for r in records if join(v1(r, c) for c in info["conditions"])]
+
+    def _view_layout(self, method: str, api: str, request: httpx.Request) -> httpx.Response | None:
         """Base v3 可见列与画册卡片（2026-10-27 实测）：可见列 GET / PUT 给的都是列名（不是字段 id），PUT 整份覆盖
         （认列名也认字段 id，主键列总在第一个，没列出的藏起来；表格视图里和 v1 的 hidden_fields 是同一份设置）；
         卡片封面只有画册 / 看板有、必须是附件列，给的是字段 id，没设过是第一个附件列。"""
-        match = re.fullmatch(
-            r"/base/v3/bases/\w+/tables/(\w+)/views/(\w+)/(visible_fields|card)", api
-        )
+        match = re.fullmatch(r"/base/v3/bases/\w+/tables/(\w+)/views/(\w+)/(visible_fields|card)", api)
         if not match or method not in ("PUT", "GET"):
             return None
         table_id, view_id, what = match.groups()
         view = next(
-            (
-                v
-                for v in self.bitable_views.get(table_id) or []
-                if v["view_id"] == view_id
-            ),
+            (v for v in self.bitable_views.get(table_id) or [] if v["view_id"] == view_id),
             None,
         )
         if view is None:
             return httpx.Response(200, json={"code": 1254003, "msg": "WrongViewId"})
-        fields = [
-            self._field_view(i, f)
-            for i, f in enumerate(self.bitable_tables[table_id].get("fields") or [])
-        ]
-        invalid = httpx.Response(
-            200, json={"code": 800010521, "msg": "invalid_request: invalid_request"}
-        )
+        fields = [self._field_view(i, f) for i, f in enumerate(self.bitable_tables[table_id].get("fields") or [])]
+        invalid = httpx.Response(200, json={"code": 800010521, "msg": "invalid_request: invalid_request"})
         if what == "card":
             if view.get("view_type") not in ("gallery", "kanban"):
                 return invalid
@@ -1925,16 +2656,12 @@ class FakeProvider:
             for item in json.loads(request.content)["visible_fields"]:
                 field_id = item if item in ids else by_name.get(item)
                 if field_id is None:
-                    return httpx.Response(
-                        200, json={"code": 800030201, "msg": "not_found: not_found"}
-                    )
+                    return httpx.Response(200, json={"code": 800030201, "msg": "not_found: not_found"})
                 if field_id not in wanted:
                     wanted.append(field_id)
             view["visible"] = [ids[0], *(f for f in wanted if f != ids[0])]
             if view.get("view_type") != "gallery":
-                view.setdefault("property", {})["hidden_fields"] = [
-                    f for f in ids if f not in view["visible"]
-                ]
+                view.setdefault("property", {})["hidden_fields"] = [f for f in ids if f not in view["visible"]]
         names = {f["field_id"]: f["field_name"] for f in fields}
         return httpx.Response(
             200,
@@ -1943,6 +2670,186 @@ class FakeProvider:
                 "data": [names[f] for f in self._visible(table_id, view)],
             },
         )
+
+    _BLOCK_TYPES = frozenset(
+        {
+            "column",
+            "bar",
+            "line",
+            "pie",
+            "ring",
+            "area",
+            "combo",
+            "scatter",
+            "funnel",
+            "wordCloud",
+            "radar",
+            "ranking",
+            "statistics",
+            "nps",
+            "text",
+        }
+    )
+    _OPS = {
+        1: {"is", "isNot", "contains", "doesNotContain"},
+        2: {"is", "isNot", "isGreater", "isGreaterEqual", "isLess", "isLessEqual"},
+        3: {"is", "isNot"},
+        5: {"is", "isGreater", "isLess"},
+        7: {"is"},
+    }
+
+    def _block_problem(self, app: str, body: dict[str, Any]) -> str | None:
+        """建仪表盘组件的请求哪里不合飞书的规矩（lark-base-dashboard-block-config.md）；合规返回 None。"""
+        kind, name = body.get("type"), body.get("name")
+        if not name or kind not in self._BLOCK_TYPES:
+            return "name / type"
+        pos = body.get("position")
+        if pos is not None:
+            if set(pos) != {"x", "y", "w", "h"} or not all(isinstance(v, int) for v in pos.values()):
+                return "position 要 x / y / w / h 四个整数"
+            if pos["x"] < 0 or pos["y"] < 0 or not 1 <= pos["w"] <= 12 or pos["x"] + pos["w"] > 12 or pos["h"] < 1:
+                return "position 超出 12 列栅格"
+        cfg = body.get("data_config") or {}
+        if kind == "text":
+            return None if cfg.get("text") and set(cfg) == {"text"} else "text 只要 text"
+        table = next(
+            (t for tid, t in self.bitable_tables.items() if self.bitable_table_apps.get(tid) == app and t.get("name") == cfg.get("table_name")),
+            None,
+        )
+        if table is None:
+            return "table_name 不是这本表格里的表名"
+        fields = {f["field_name"]: f for f in table.get("fields") or []}
+        if bool(cfg.get("series")) == bool(cfg.get("count_all")):
+            return "series 与 count_all 二选一"
+        for item in cfg.get("series") or []:
+            field = fields.get(item.get("field_name"))
+            if field is None or field.get("type") != 2 or item.get("rollup") not in ("SUM", "MAX", "MIN", "AVERAGE"):
+                return "series 要数字列和 SUM / MAX / MIN / AVERAGE"
+        group_by = cfg.get("group_by") or []
+        if len(group_by) > 2:
+            return "group_by 最多 2 个"
+        for item in group_by:
+            if item.get("field_name") not in fields or item.get("mode", "integrated") not in ("integrated", "enumerated"):
+                return "group_by 列不对"
+            sort = item.get("sort")
+            if sort and (sort.get("type") not in ("group", "value", "view") or sort.get("order") not in ("asc", "desc")):
+                return "group_by.sort 不对"
+        if "number_format" in cfg and kind != "statistics":
+            return "number_format 只有指标卡能用"
+        fmt = cfg.get("number_format")
+        if fmt is not None and (
+            fmt.get("formatName", "digital")
+            not in (
+                "digital",
+                "digital_without_separator",
+                "percentage_rounded",
+                "cyn_rounded",
+                "dollar_rounded",
+            )
+            or not isinstance(fmt.get("precision", 0), int)
+            or not 0 <= fmt.get("precision", 0) <= 9
+        ):
+            return "number_format 的 formatName / precision 不对"
+        flt = cfg.get("filter")
+        if flt:
+            if flt.get("conjunction") not in ("and", "or"):
+                return "filter.conjunction"
+            for cond in flt.get("conditions") or []:
+                field = fields.get(cond.get("field_name"))
+                if field is None:
+                    return "filter 列不在表里"
+                op, value, kind_of = (
+                    cond.get("operator"),
+                    cond.get("value"),
+                    field.get("type"),
+                )
+                if op in ("isEmpty", "isNotEmpty"):
+                    if "value" in cond:
+                        return "为空 / 不为空不带 value"
+                    continue
+                if op not in self._OPS.get(kind_of, set()):
+                    return f"{field['field_name']} 不能用 {op}"
+                if kind_of == 5 and not (isinstance(value, list) and len(value) == 2 and value[0] == "ExactDate" and isinstance(value[1], int)):
+                    return '日期筛选要 ["ExactDate", 毫秒]'
+                if kind_of == 3 and value not in {o["name"] for o in (field.get("property") or {}).get("options") or []}:
+                    return "单选筛选要写选项名"
+        return None
+
+    def _dashboards(self, method: str, api: str, request: httpx.Request, seq: int) -> httpx.Response | None:
+        """仪表盘：v1 列出（bitable:app 就能读）；Base v3 建 / 删仪表盘、列 / 建组件（照官方 data_config 规则校验）。"""
+
+        def ok(data: dict[str, Any]) -> httpx.Response:
+            return httpx.Response(200, json={"code": 0, "data": data})
+
+        listed = re.fullmatch(r"/bitable/v1/apps/(\w+)/dashboards", api)
+        if listed and method == "GET":
+            items = [{"block_id": d["dashboard_id"], "name": d["name"], "share_config": None} for d in self.bitable_dashboards.get(listed.group(1), [])]
+            return ok({"dashboards": items, "has_more": False, "total": len(items)})
+        match = re.fullmatch(r"/base/v3/bases/(\w+)/dashboards(?:/(\w+))?(?:/(blocks))?", api)
+        if not match:
+            return None
+        if self.dashboard_denied:
+            return httpx.Response(
+                200,
+                json={
+                    "code": 99991672,
+                    "msg": "Access denied. One of the following scopes is required: [base:dashboard:create]",
+                },
+            )
+        app, dashboard_id, blocks = match.groups()
+        boards = self.bitable_dashboards.setdefault(app, [])
+        if method == "GET" and not dashboard_id:
+            items = [{"dashboard_id": b["dashboard_id"], "name": b["name"]} for b in boards]
+            return ok({"items": items, "has_more": False, "total": len(items)})
+        if method == "POST" and not dashboard_id:
+            body = json.loads(request.content)
+            board = {"dashboard_id": f"blkD{seq}", "name": body["name"], "blocks": []}
+            boards.append(board)
+            return ok({"dashboard_id": board["dashboard_id"], "name": board["name"]})
+        board = next((b for b in boards if b["dashboard_id"] == dashboard_id), None)
+        if board is None:
+            return httpx.Response(200, json={"code": 800030104, "msg": "not_found: not_found"})
+        if method == "DELETE" and not blocks:
+            if self.dashboard_fail_deletes.get(app, 0) > 0:
+                self.dashboard_fail_deletes[app] -= 1
+                return httpx.Response(200, json={"code": 1254000, "msg": "fake failure"})
+            boards.remove(board)
+            return ok({})
+        if method == "GET" and not blocks:
+            return ok(
+                {
+                    "dashboard_id": board["dashboard_id"],
+                    "name": board["name"],
+                    "blocks": [
+                        {
+                            "block_id": b["block_id"],
+                            "block_name": b["name"],
+                            "block_type": b["type"],
+                        }
+                        for b in board["blocks"]
+                    ],
+                }
+            )
+        if method == "GET" and blocks:
+            return ok({"items": board["blocks"], "has_more": False})
+        if method == "POST" and blocks:
+            if self.dashboard_fail_blocks > 0:
+                self.dashboard_fail_blocks -= 1
+                return httpx.Response(200, json={"code": 1254000, "msg": "fake failure"})
+            body = json.loads(request.content)
+            problem = self._block_problem(app, body)
+            if problem:
+                return httpx.Response(200, json={"code": 800010521, "msg": f"invalid_request: {problem}"})
+            block = {"block_id": f"cht{seq}", **body}
+            board["blocks"].append(block)
+            return ok(
+                {
+                    "block_id": block["block_id"],
+                    "name": body["name"],
+                    "type": body["type"],
+                }
+            )
+        return None
 
     def _blocks(
         self, method: str, api: str, request: httpx.Request, seq: int
@@ -1959,28 +2866,43 @@ class FakeProvider:
 
         if block_id == "list" and action is None:
             parent = body.get("parent_id")
-            # 文件夹带着它在哪个文件夹里（没传 parent_id 时列出全部文件夹，嵌套的也在）
-            items = [
-                {
-                    "id": f["id"],
-                    "name": f["name"],
-                    "parent_id": f.get("parent_id"),
-                    "type": "folder",
-                }
-                for f in self.bitable_folders.values()
-                if f["app"] == app and (parent is None or f.get("parent_id") == parent)
-            ] + [
-                {
-                    "id": t,
-                    "name": self.bitable_tables[t].get("name"),
-                    "parent_id": p,
-                    "type": "table",
-                }
-                for t, p in self.bitable_parents.items()
-                if self.bitable_table_apps.get(t) == app
-                and t in self.bitable_tables
-                and p == parent
-            ]
+            # 每个块带着它在哪个文件夹里；没传 parent_id 时列出全部块，文件夹里的也在（2026-11-23 线上实测：
+            # 数据表、仪表盘、文件夹、自动化流程都列）
+            items = (
+                [
+                    {
+                        "id": f["id"],
+                        "name": f["name"],
+                        "parent_id": f.get("parent_id"),
+                        "type": "folder",
+                    }
+                    for f in self.bitable_folders.values()
+                    if f["app"] == app
+                    and (parent is None or f.get("parent_id") == parent)
+                ]
+                + [
+                    {
+                        "id": t,
+                        "name": self.bitable_tables[t].get("name"),
+                        "parent_id": self.bitable_parents.get(t),
+                        "type": "table",
+                    }
+                    for t, owner in self.bitable_table_apps.items()
+                    if owner == app
+                    and t in self.bitable_tables
+                    and (parent is None or self.bitable_parents.get(t) == parent)
+                ]
+                + [
+                    {
+                        "id": d["dashboard_id"],
+                        "name": d["name"],
+                        "parent_id": d.get("parent_id"),
+                        "type": "dashboard",
+                    }
+                    for d in self.bitable_dashboards.get(app, [])
+                    if parent is None or d.get("parent_id") == parent
+                ]
+            )
             return ok({"blocks": items, "total": len(items)})
         if block_id is None:
             if body.get("type") != "folder":
@@ -1993,6 +2915,19 @@ class FakeProvider:
                 or self.bitable_folders[parent]["app"] != app
             ):
                 return httpx.Response(200, json={"code": 1254004, "msg": "NotFound"})
+            # 2026-11-05 线上：文件夹只能套两层（在子文件夹里再建文件夹报 800010107）
+            if parent is not None and self.bitable_folders[parent].get("parent_id") is not None:
+                return httpx.Response(
+                    200, json={"code": 800010107, "msg": "invalid_request: invalid_request"}
+                )
+            # 2026-11-05 线上：同一本表格里文件夹不能重名（不同父文件夹也不行）
+            if any(
+                f["app"] == app and f["name"] == body["name"]
+                for f in self.bitable_folders.values()
+            ):
+                return httpx.Response(
+                    200, json={"code": 800010106, "msg": "validation_error: validation_error"}
+                )
             folder = {
                 "id": f"bfl{seq}",
                 "name": body["name"],
@@ -2009,17 +2944,32 @@ class FakeProvider:
             )
         if action == "move":
             parent = body.get("parent_id")
-            if block_id not in self.bitable_tables or (
-                parent is not None and parent not in self.bitable_folders
-            ):
+            board = next(
+                (b for b in self.bitable_dashboards.get(app, []) if b["dashboard_id"] == block_id),
+                None,
+            )
+            if parent is not None and parent not in self.bitable_folders:
+                return httpx.Response(200, json={"code": 1254004, "msg": "NotFound"})
+            if board is not None:
+                # 2026-11-04 线上实测：仪表盘也能挪进文件夹，返回 {id, name, parent_id, type: dashboard}
+                board["parent_id"] = parent
+                return ok({"id": block_id, "name": board["name"], "parent_id": parent, "type": "dashboard"})
+            if block_id not in self.bitable_tables:
                 return httpx.Response(200, json={"code": 1254004, "msg": "NotFound"})
             self.bitable_parents[block_id] = parent
             return ok({})
         return None
 
-    def _table_copy(
-        self, method: str, api: str, request: httpx.Request, seq: int
-    ) -> httpx.Response | None:
+    def block_count(self, app: str) -> int:
+        """这本表格占上限的块：数据表 + 仪表盘（文件夹不算）。"""
+        tables = sum(
+            1
+            for t, owner in self.bitable_table_apps.items()
+            if owner == app and t in self.bitable_tables
+        )
+        return tables + len(self.bitable_dashboards.get(app, []))
+
+    def _table_copy(self, method: str, api: str, request: httpx.Request, seq: int) -> httpx.Response | None:
         """Base v3 复制数据表（2026-10-28 线上实测）：只复制结构时同步返回 success；列和视图（id 都不变，筛选、排序、
         可见列、封面，连只能在界面里设的封面效果，这里记作视图上的 cover_fit）都跟着复制，记录不复制；新表落在源表
         所在的文件夹里。同名报 800010102，源表不在报 800030104。新表上的 copied_from 记着从哪张复制的。"""
@@ -2027,20 +2977,20 @@ class FakeProvider:
         if not match or method != "POST":
             return None
         app, source = match.groups()
-        if (
-            source not in self.bitable_tables
-            or self.bitable_table_apps.get(source) != app
-        ):
+        if source not in self.bitable_tables or self.bitable_table_apps.get(source) != app:
+            return httpx.Response(200, json={"code": 800030104, "msg": "not_found: not_found"})
+        limit = self.bitable_block_limit.get(app)
+        if limit is not None and self.block_count(app) >= limit:
             return httpx.Response(
-                200, json={"code": 800030104, "msg": "not_found: not_found"}
+                200,
+                json={
+                    "code": 800080105,
+                    "msg": "unsafe_operation_blocked: The base has reached a block count limit.",
+                },
             )
         body = json.loads(request.content)
         name = body.get("name")
-        taken = any(
-            t.get("name") == name
-            for tid, t in self.bitable_tables.items()
-            if self.bitable_table_apps.get(tid) == app
-        )
+        taken = any(t.get("name") == name for tid, t in self.bitable_tables.items() if self.bitable_table_apps.get(tid) == app)
         if body.get("range") != "schema" or taken:
             return httpx.Response(
                 200,
@@ -2054,14 +3004,10 @@ class FakeProvider:
         }
         self.bitable_table_apps[table_id] = app
         self.bitable_parents[table_id] = self.bitable_parents.get(source)
-        self.bitable_views[table_id] = json.loads(
-            json.dumps(self.bitable_views.get(source) or [])
-        )
+        self.bitable_views[table_id] = json.loads(json.dumps(self.bitable_views.get(source) or []))
         for (owner, view_id), config in list(self.bitable_view_sorts.items()):
             if owner == source:
-                self.bitable_view_sorts[(table_id, view_id)] = json.loads(
-                    json.dumps(config)
-                )
+                self.bitable_view_sorts[(table_id, view_id)] = json.loads(json.dumps(config))
         return httpx.Response(
             200,
             json={
@@ -2082,9 +3028,7 @@ class FakeProvider:
             if moved is not None:
                 return moved
             if any(m == method and part in api for m, part in self.bitable_fail):
-                return httpx.Response(
-                    200, json={"code": 1254000, "msg": "fake failure"}
-                )
+                return httpx.Response(200, json={"code": 1254000, "msg": "fake failure"})
             self._bitable_seq += 1
             seq = self._bitable_seq
             if method == "POST" and api == "/bitable/v1/apps":
@@ -2097,12 +3041,7 @@ class FakeProvider:
                 self.bitable_apps.append(app)
                 return ok({"app": app})
             if method == "POST" and api == "/drive/v1/medias/upload_all":
-                form = {
-                    k.decode(): v.decode()
-                    for k, v in re.findall(
-                        rb'name="(\w+)"\r\n\r\n([^\r]*)\r\n', request.content
-                    )
-                }
+                form = {k.decode(): v.decode() for k, v in re.findall(rb'name="(\w+)"\r\n\r\n([^\r]*)\r\n', request.content)}
                 token = f"file{seq}"
                 self.bitable_files[token] = form
                 return ok({"file_token": token})
@@ -2111,17 +3050,17 @@ class FakeProvider:
                 if self.subscribe_error:
                     code, msg = self.subscribe_error
                     return httpx.Response(200, json={"code": code, "msg": msg})
-                self.bitable_subscriptions.append(
-                    (api.split("/")[4], request.url.params.get("file_type"))
-                )
+                self.bitable_subscriptions.append((api.split("/")[4], request.url.params.get("file_type")))
                 return ok({})
-            if method == "POST" and re.fullmatch(
-                r"/drive/v1/permissions/\w+/members", api
-            ):
-                self.bitable_members.append(
-                    {**json.loads(request.content), **dict(request.url.params)}
-                )
-                return ok({"member": json.loads(request.content)})
+            if method == "POST" and re.fullmatch(r"/drive/v1/permissions/\w+/members", api):
+                body = json.loads(request.content)
+                if self.member_exists and body.get("member_id") == self.member_exists:
+                    return httpx.Response(200, json={"code": 1063003, "msg": "member already exists"})
+                self.bitable_members.append({**body, **dict(request.url.params)})
+                return ok({"member": body})
+            dashboards = self._dashboards(method, api, request, seq)
+            if dashboards is not None:
+                return dashboards
             blocks = self._blocks(method, api, request, seq)
             if blocks is not None:
                 return blocks
@@ -2137,17 +3076,16 @@ class FakeProvider:
             layout = self._view_layout(method, api, request)
             if layout is not None:
                 return layout
+            filtered = self._view_filter(method, api, request)
+            if filtered is not None:
+                return filtered
             # /bitable/v1/apps/<app>/tables[/<table>[/views | /records[/<record>]]]
             parts = api.split("/")
             if len(parts) >= 6 and parts[1:4] == ["bitable", "v1", "apps"]:
                 table_id = parts[6] if len(parts) > 6 else None
                 rest = parts[7:]
                 if method == "GET" and len(parts) == 6:
-                    items = [
-                        {"table_id": t, "name": table.get("name")}
-                        for t, table in self.bitable_tables.items()
-                        if self.bitable_table_apps.get(t) == parts[4]
-                    ]
+                    items = [{"table_id": t, "name": table.get("name")} for t, table in self.bitable_tables.items() if self.bitable_table_apps.get(t) == parts[4]]
                     return ok({"items": items, "has_more": False, "total": len(items)})
                 if method == "POST" and len(parts) == 6:
                     table = json.loads(request.content)["table"]
@@ -2174,15 +3112,10 @@ class FakeProvider:
                 if method == "POST" and rest == ["views"]:
                     body = json.loads(request.content)
                     key = (table_id, body.get("view_name"))
-                    if self.bitable_view_reserved.get(key) or any(
-                        v["view_name"] == body.get("view_name")
-                        for v in self.bitable_views.get(table_id) or []
-                    ):
+                    if self.bitable_view_reserved.get(key) or any(v["view_name"] == body.get("view_name") for v in self.bitable_views.get(table_id) or []):
                         if self.bitable_view_reserved.get(key):
                             self.bitable_view_reserved[key] -= 1
-                        return httpx.Response(
-                            200, json={"code": 1254020, "msg": "ViewNameDuplicated"}
-                        )
+                        return httpx.Response(200, json={"code": 1254020, "msg": "ViewNameDuplicated"})
                     self.bitable_tables[table_id]["views"].append(body)
                     view = {"view_id": f"vew{seq}", **body}
                     self.bitable_views.setdefault(table_id, []).append(view)
@@ -2190,9 +3123,7 @@ class FakeProvider:
                 if method == "GET" and rest == ["views"]:
                     return ok(
                         {
-                            "items": [
-                                dict(v) for v in self.bitable_views.get(table_id) or []
-                            ],
+                            "items": [dict(v) for v in self.bitable_views.get(table_id) or []],
                             "has_more": False,
                             "page_token": None,
                         }
@@ -2203,38 +3134,25 @@ class FakeProvider:
                     before = self.bitable_views.get(table_id) or []
                     left = [v for v in before if v["view_id"] != rest[1]]
                     if len(left) == len(before):
-                        return httpx.Response(
-                            200, json={"code": 1254003, "msg": "WrongViewId"}
-                        )
+                        return httpx.Response(200, json={"code": 1254003, "msg": "WrongViewId"})
                     self.bitable_views[table_id] = left
                     return ok({"view_id": rest[1]})
                 if method == "GET" and rest[:1] == ["views"] and len(rest) == 2:
                     view = next(
-                        (
-                            v
-                            for v in self.bitable_views.get(table_id) or []
-                            if v["view_id"] == rest[1]
-                        ),
+                        (v for v in self.bitable_views.get(table_id) or [] if v["view_id"] == rest[1]),
                         None,
                     )
                     if view is None:
-                        return httpx.Response(
-                            200, json={"code": 1254003, "msg": "WrongViewId"}
-                        )
+                        return httpx.Response(200, json={"code": 1254003, "msg": "WrongViewId"})
                     return ok({"view": dict(view)})
                 if rest == ["fields"]:
                     table = self.bitable_tables[table_id]
                     if method == "POST":
-                        table.setdefault("fields", []).append(
-                            json.loads(request.content)
-                        )
+                        table.setdefault("fields", []).append(json.loads(request.content))
                         return ok({"field": {"field_id": f"fld{seq}"}})
                     return ok(
                         {
-                            "items": [
-                                self._field_view(i, f)
-                                for i, f in enumerate(table.get("fields") or [])
-                            ],
+                            "items": [self._field_view(i, f) for i, f in enumerate(table.get("fields") or [])],
                             "has_more": False,
                             "page_token": None,
                         }
@@ -2257,51 +3175,51 @@ class FakeProvider:
                     body = json.loads(request.content)
                     if body == fields[index]:
                         # 和飞书一样：内容一点没变时报 DataNotChange
-                        return httpx.Response(
-                            200, json={"code": 1254606, "msg": "DataNotChange"}
-                        )
+                        return httpx.Response(200, json={"code": 1254606, "msg": "DataNotChange"})
                     old, new = fields[index]["field_name"], body["field_name"]
+                    # 单选：带着原选项 id 改了名字的，格子里的值跟着变（飞书格子里存的是选项 id）
+                    before = {o.get("id") or f"opt{index}_{j}": o["name"] for j, o in enumerate((fields[index].get("property") or {}).get("options") or [])}
+                    option_renames = {before[o["id"]]: o["name"] for o in (body.get("property") or {}).get("options") or [] if o.get("id") in before and before[o["id"]] != o["name"]}
                     fields[index] = body
                     if old != new:
                         for r, t in self.bitable_record_tables.items():
                             if t == table_id and old in self.bitable_records.get(r, {}):
-                                self.bitable_records[r][new] = self.bitable_records[
-                                    r
-                                ].pop(old)
+                                self.bitable_records[r][new] = self.bitable_records[r].pop(old)
+                    if option_renames:
+                        for r, t in self.bitable_record_tables.items():
+                            value = self.bitable_records.get(r, {}).get(new)
+                            if t == table_id and value in option_renames:
+                                self.bitable_records[r][new] = option_renames[value]
                     return ok({"field": {"field_id": rest[1], **body}})
                 if rest[:1] == ["records"]:
                     if method == "POST" and len(rest) == 1:
                         fields = json.loads(request.content)["fields"]
+                        if self._writes_formula(table_id, [fields]):
+                            return self._formula_write_error()
                         if self.bitable_reject_person and "选中人" in fields:
-                            return httpx.Response(
-                                200, json={"code": 1254066, "msg": "UserFieldConvFail"}
-                            )
+                            return httpx.Response(200, json={"code": 1254066, "msg": "UserFieldConvFail"})
                         record_id = f"rec{seq}"
                         self.bitable_records[record_id] = fields
                         self.bitable_record_tables[record_id] = table_id
                         return ok({"record": {"record_id": record_id}})
                     if method == "GET" and len(rest) == 1:
                         # 列记录：按插入顺序分页，page_token 是下一页的起点
-                        ids = [
-                            r
-                            for r in self.bitable_records
-                            if self.bitable_record_tables.get(r) == table_id
-                        ]
+                        ids = [r for r in self.bitable_records if self.bitable_record_tables.get(r) == table_id]
                         size = int(request.url.params.get("page_size", 500))
                         start = int(request.url.params.get("page_token") or 0)
                         page = ids[start : start + size]
                         more = start + size < len(ids)
-                        automatic = request.url.params.get("automatic_fields") in ("true", "True", "1")
+                        automatic = request.url.params.get("automatic_fields") in (
+                            "true",
+                            "True",
+                            "1",
+                        )
                         return ok(
                             {
                                 "items": [
                                     {
                                         "record_id": r,
-                                        "fields": {
-                                            k: v
-                                            for k, v in self.bitable_records[r].items()
-                                            if v not in (False, None)
-                                        },
+                                        "fields": self._read_fields(table_id, r),
                                         **(
                                             {
                                                 "last_modified_by": {"id": self.bitable_modifiers[r]},
@@ -2319,12 +3237,23 @@ class FakeProvider:
                             }
                         )
                     if method == "POST" and rest == ["records", "batch_update"]:
+                        if self._writes_formula(
+                            table_id,
+                            [i["fields"] for i in json.loads(request.content)["records"]],
+                        ):
+                            return self._formula_write_error()
                         for item in json.loads(request.content)["records"]:
-                            self.bitable_records[item["record_id"]].update(
-                                item["fields"]
-                            )
+                            self.bitable_records[item["record_id"]].update(item["fields"])
                         return ok({"records": []})
                     if method == "POST" and rest == ["records", "batch_create"]:
+                        if self._writes_formula(
+                            table_id,
+                            [i["fields"] for i in json.loads(request.content)["records"]],
+                        ):
+                            return self._formula_write_error()
+                        token = request.url.params.get("client_token")
+                        if token and token in self.bitable_batch_tokens:
+                            return ok({"records": self.bitable_batch_tokens[token]})
                         # 按传进来的顺序追加在表的末尾
                         created = []
                         for item in json.loads(request.content)["records"]:
@@ -2332,63 +3261,45 @@ class FakeProvider:
                             record_id = f"rec{self._bitable_seq}"
                             self.bitable_records[record_id] = dict(item["fields"])
                             self.bitable_record_tables[record_id] = table_id
-                            created.append(
-                                {"record_id": record_id, "fields": item["fields"]}
+                            created.append({"record_id": record_id, "fields": item["fields"]})
+                        if token:
+                            self.bitable_batch_tokens[token] = created
+                        if self.bitable_batch_lost > 0:
+                            self.bitable_batch_lost -= 1
+                            return httpx.Response(
+                                200, json={"code": 1255002, "msg": "RpcError"}
                             )
                         return ok({"records": created})
                     if method == "POST" and rest == ["records", "batch_delete"]:
                         # 和飞书一样：有一条不存在整批失败
                         ids = json.loads(request.content)["records"]
                         if any(r not in self.bitable_records for r in ids):
-                            return httpx.Response(
-                                200, json={"code": 1254043, "msg": "RecordIdNotFound"}
-                            )
+                            return httpx.Response(200, json={"code": 1254043, "msg": "RecordIdNotFound"})
                         for record_id in ids:
                             self.bitable_records.pop(record_id, None)
-                        return ok(
-                            {
-                                "records": [
-                                    {"deleted": True, "record_id": r} for r in ids
-                                ]
-                            }
-                        )
+                        return ok({"records": [{"deleted": True, "record_id": r} for r in ids]})
                     if method == "POST" and rest == ["records", "batch_get"]:
                         body = json.loads(request.content)
-                        found = [
-                            r for r in body["record_ids"] if r in self.bitable_records
-                        ]
+                        found = [r for r in body["record_ids"] if r in self.bitable_records]
                         return ok(
                             {
                                 "records": [
                                     {
                                         "record_id": r,
-                                        "fields": {
-                                            k: v
-                                            for k, v in self.bitable_records[r].items()
-                                            if v not in (False, None)
-                                        },
-                                        **(
-                                            {
-                                                "last_modified_by": {
-                                                    "id": self.bitable_modifiers[r]
-                                                }
-                                            }
-                                            if body.get("automatic_fields")
-                                            and r in self.bitable_modifiers
-                                            else {}
-                                        ),
+                                        "fields": self._read_fields(table_id, r),
+                                        **({"last_modified_by": {"id": self.bitable_modifiers[r]}} if body.get("automatic_fields") and r in self.bitable_modifiers else {}),
+                                        **({"shared_url": f"https://example.feishu.cn/record/share-{r}"} if body.get("with_shared_url") else {}),
                                     }
                                     for r in found
                                 ],
-                                "absent_record_ids": [
-                                    r for r in body["record_ids"] if r not in found
-                                ],
+                                "absent_record_ids": [r for r in body["record_ids"] if r not in found],
                             }
                         )
                     if method == "PUT" and len(rest) == 2:
-                        self.bitable_records[rest[1]].update(
-                            json.loads(request.content)["fields"]
-                        )
+                        body_fields = json.loads(request.content)["fields"]
+                        if self._writes_formula(table_id, [body_fields]):
+                            return self._formula_write_error()
+                        self.bitable_records[rest[1]].update(body_fields)
                         return ok({"record": {"record_id": rest[1]}})
                     if method == "DELETE" and len(rest) == 2:
                         self.bitable_records.pop(rest[1], None)
@@ -2403,21 +3314,10 @@ class FakeProvider:
             if method == "PUT":
                 if self.oss_fail_puts > 0:
                     self.oss_fail_puts -= 1
-                    return httpx.Response(
-                        503, text="<Error><Code>ServiceUnavailable</Code></Error>"
-                    )
-                if (
-                    request.headers.get("x-oss-forbid-overwrite") == "true"
-                    and key in self.oss_objects
-                ):
-                    return httpx.Response(
-                        409, text="<Error><Code>FileAlreadyExists</Code></Error>"
-                    )
-                meta = {
-                    k: v
-                    for k, v in request.headers.items()
-                    if k.lower().startswith("x-oss-meta-")
-                }
+                    return httpx.Response(503, text="<Error><Code>ServiceUnavailable</Code></Error>")
+                if request.headers.get("x-oss-forbid-overwrite") == "true" and key in self.oss_objects:
+                    return httpx.Response(409, text="<Error><Code>FileAlreadyExists</Code></Error>")
+                meta = {k: v for k, v in request.headers.items() if k.lower().startswith("x-oss-meta-")}
                 self.oss_objects[key] = (request.content, meta)
                 return httpx.Response(200)
             if method == "DELETE":
@@ -2429,9 +3329,7 @@ class FakeProvider:
                 return httpx.Response(404, text="<Error><Code>NoSuchKey</Code></Error>")
             body, meta = self.oss_objects[key]
             if method == "HEAD":
-                return httpx.Response(
-                    200, headers={**meta, "x-oss-object-size": str(len(body))}
-                )
+                return httpx.Response(200, headers={**meta, "x-oss-object-size": str(len(body))})
             return httpx.Response(200, content=body)
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -2449,13 +3347,49 @@ class FakeProvider:
             )
         if request.url.host == "open.feishu.cn":
             if path.endswith("/tenant_access_token/internal"):
+                with self.lock:
+                    self.feishu_token_requests += 1
                 return httpx.Response(
                     200,
-                    json={"code": 0, "tenant_access_token": "t-test", "expire": 7200},
+                    json={
+                        "code": 0,
+                        "tenant_access_token": "t-test",
+                        "expire": self.feishu_token_expire,
+                    },
+                )
+            if self.feishu_token_invalid > 0:
+                with self.lock:
+                    self.feishu_token_invalid -= 1
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 99991663,
+                        "msg": "Invalid access token for authorization. Please make a request with token attached.",
+                    },
                 )
             if path.endswith("/im/v1/messages"):
                 body = json.loads(request.content)
                 content = json.loads(body["content"])
+                receiver = body.get("receive_id")
+                if self.feishu_fail_receivers.get(receiver, 0) > 0:
+                    with self.lock:
+                        self.feishu_fail_receivers[receiver] -= 1
+                    return httpx.Response(200, json={"code": 230013, "msg": "Bot has NO availability to this user."})
+                with self.lock:
+                    self.feishu_sent.append(
+                        {
+                            "to": receiver,
+                            "id_type": request.url.params.get("receive_id_type"),
+                            "msg_type": body["msg_type"],
+                            "title": content["header"]["title"]["content"]
+                            if body["msg_type"] == "interactive"
+                            else self.feishu_files.get(content.get("file_key"), {}).get(
+                                "name"
+                            )
+                            if body["msg_type"] == "file"
+                            else content.get("text"),
+                        }
+                    )
                 if body["msg_type"] == "interactive":
                     if self.feishu_reject_cards:
                         return httpx.Response(
@@ -2464,23 +3398,103 @@ class FakeProvider:
                     with self.lock:
                         self.feishu_cards.append(content)
                         self.feishu_messages.append(card_text(content))
+                elif body["msg_type"] == "file":
+                    if content.get("file_key") not in self.feishu_files:
+                        return httpx.Response(
+                            200, json={"code": 230001, "msg": "invalid file_key"}
+                        )
+                    with self.lock:
+                        self.feishu_file_messages.append(content["file_key"])
                 else:
                     with self.lock:
                         self.feishu_messages.append(content["text"])
                 return httpx.Response(
                     200, json={"code": 0, "data": {"message_id": "om_test"}}
                 )
+            if path.endswith("/bot/v3/info"):
+                if self.bot_open_id is None:
+                    # 不用 token 失效的码（99991663 程序会重取 token 再问一次）
+                    return httpx.Response(
+                        200, json={"code": 99991672, "msg": "Access denied"}
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 0,
+                        "msg": "ok",
+                        "bot": {"open_id": self.bot_open_id, "app_name": "Deerflow"},
+                    },
+                )
+            if path.endswith("/im/v1/chats") and request.method == "POST":
+                if self.feishu_chat_scope_missing:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "code": 99991672,
+                            "msg": "Access denied. One of the following scopes is required: [im:chat:create, im:chat].",
+                        },
+                    )
+                params = dict(request.url.params)
+                body = json.loads(request.content)
+                with self.lock:
+                    same = next(
+                        (
+                            c
+                            for c in self.feishu_chats
+                            if c["params"].get("uuid") == params.get("uuid")
+                        ),
+                        None,
+                    )
+                    chat_id = (
+                        same["chat_id"]
+                        if same
+                        else f"oc_group_{len({c['chat_id'] for c in self.feishu_chats}) + 1}"
+                    )
+                    self.feishu_chats.append(
+                        {"params": params, "body": body, "chat_id": chat_id}
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 0,
+                        "data": {
+                            "chat_id": chat_id,
+                            "name": body.get("name"),
+                            "owner_id": body.get("owner_id"),
+                        },
+                    },
+                )
             if path.endswith("/im/v1/images"):
                 with self.lock:
                     key = f"img_v3_{len(self.feishu_images) + 1}"
                     self.feishu_images[key] = {"bytes": len(request.content)}
                 return httpx.Response(200, json={"code": 0, "data": {"image_key": key}})
+            if path.endswith("/im/v1/files"):
+                if self.feishu_fail_files > 0:
+                    with self.lock:
+                        self.feishu_fail_files -= 1
+                    return httpx.Response(200, json={"code": 99991400, "msg": "request trigger frequency limit"})
+                form = _multipart_fields(request)
+                with self.lock:
+                    key = f"file_v3_{len(self.feishu_files) + 1}"
+                    self.feishu_files[key] = {
+                        "name": form["file_name"].decode("utf-8"),
+                        "type": form["file_type"].decode("utf-8"),
+                        "data": form["file"],
+                    }
+                return httpx.Response(200, json={"code": 0, "data": {"file_key": key}})
+            contact = re.fullmatch(r"/open-apis/contact/v3/users/([\w-]+)", path)
+            if contact and request.method == "GET":
+                return self._contact(contact.group(1))
             table_response = self._bitable(request, path.removeprefix("/open-apis"))
             if table_response is not None:
                 return table_response
             return httpx.Response(404, json={"code": 404})
         if request.url.host == "mooya.test":
             return self._mooya(request)
+        if request.url.host == "oss.mooya.test":
+            # mooya 签好的图案下载链接（/temu/listed/<id>/pattern 给的）
+            return httpx.Response(200, content=self.mooya_pattern_files.get(path) or make_png(len(path), size=(80, 80)))
         if request.url.host == "img.test":
             # 妙手图（人工上的款的主图）；路径带 gone 的是妙手清掉了的图
             if "gone" in path:
@@ -2496,13 +3510,11 @@ class FakeProvider:
         payload = json.loads(request.content)
         if path == "/v1/chat/completions":
             system = payload["messages"][0]["content"]
-            stage = (
-                system.split("# 当前阶段：", 1)[1].split()[0]
-                if "# 当前阶段：" in system
-                else "PROBE"
-            )
+            stage = system.split("# 当前阶段：", 1)[1].split()[0] if "# 当前阶段：" in system else "PROBE"
             with self.lock:
                 self.stage_counts[stage] += 1
+            if stage in self.stage_status:
+                return httpx.Response(self.stage_status[stage], text="bad gateway")
             if stage == "PROBE" or "# 当前阶段：" not in system:
                 content = '{"ok": true}'
             elif stage in self.overrides:
@@ -2536,9 +3548,7 @@ class FakeProvider:
             if mode == "timeout":
                 raise httpx.ReadTimeout("模拟读超时", request=request)
             if mode == "503":
-                return httpx.Response(
-                    503, text="upstream unavailable", headers={"retry-after": "0"}
-                )
+                return httpx.Response(503, text="upstream unavailable", headers={"retry-after": "0"})
             if mode == "400":
                 return httpx.Response(400, text="content policy")
             if mode == "500_param":
@@ -2546,14 +3556,8 @@ class FakeProvider:
                     500,
                     text='{"error":{"message":"litellm.APIConnectionError: 所有调用池均失败(2次尝试): L0:x=HTTP 400: Unknown parameter: \'format\'."}}',
                 )
-            if (
-                mode == "edit_rejects_format"
-                and "images" in payload["vendor_params"]
-                and "format" in payload["vendor_params"]
-            ):
-                return httpx.Response(
-                    500, text="HTTP 400: Unknown parameter: 'format'."
-                )
+            if mode == "edit_rejects_format" and "images" in payload["vendor_params"] and "format" in payload["vendor_params"]:
+                return httpx.Response(500, text="HTTP 400: Unknown parameter: 'format'.")
             if mode == "identical":
                 data = make_png(7)
             elif mode == "similar":
@@ -2569,12 +3573,39 @@ class FakeProvider:
             )
         return httpx.Response(404, text="not found")
 
+    def _contact(self, open_id: str) -> httpx.Response:
+        """通讯录取一个人（2026-11-03 线上实测：应用没开通讯录权限时回 99991672）；不在 contact_names 里的回 41050。"""
+        with self.lock:
+            self.contact_calls.append(open_id)
+        if self.contact_denied:
+            return httpx.Response(
+                400,
+                json={
+                    "code": 99991672,
+                    "msg": "Access denied. One of the following scopes is required: [contact:contact.base:readonly]",
+                },
+            )
+        if self.contact_no_name:
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "user": {
+                            "open_id": open_id,
+                            "union_id": f"on_{open_id[-8:]}",
+                            "mobile_visible": False,
+                        }
+                    },
+                },
+            )
+        name = self.contact_names.get(open_id)
+        if name is None:
+            return httpx.Response(200, json={"code": 41050, "msg": "no user authority error"})
+        return httpx.Response(200, json={"code": 0, "data": {"user": {"open_id": open_id, "name": name}}})
+
     def image_payloads(self) -> list[dict[str, Any]]:
-        return [
-            json.loads(r["body"])
-            for r in self.requests
-            if r["path"] == "/v1/images/generations"
-        ]
+        return [json.loads(r["body"]) for r in self.requests if r["path"] == "/v1/images/generations"]
 
     def calls_by_path(self) -> dict[str, int]:
         out: dict[str, int] = defaultdict(int)
@@ -2594,6 +3625,17 @@ def _reset_pg_schema(url: str) -> None:
     with psycopg.connect(url, autocommit=True, connect_timeout=10) as conn:
         conn.execute("DROP SCHEMA IF EXISTS public CASCADE")
         conn.execute("CREATE SCHEMA public")
+
+
+@pytest.fixture(autouse=True)
+def _no_container_memory(monkeypatch: pytest.MonkeyPatch) -> None:
+    """按内存放行（memguard）缺省读不到容器内存：Postgres 用例在网关容器里跑，否则会读到线上真实的占用。
+    测内存放行的用例自己写一份假的 memory.stat 再指过去。"""
+    from podflow import memguard
+
+    missing = Path("/nonexistent-podflow-cgroup")
+    monkeypatch.setattr(memguard, "CGROUP_V1", missing / "memory.stat")
+    monkeypatch.setattr(memguard, "CGROUP_V2_DIR", missing)
 
 
 @pytest.fixture
@@ -2635,6 +3677,22 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     # 三处组合用构图不动时改不了的字段默认关着：假拆解里判成不可变的小变化字段会全进组合池、改动现有用例的槽位；
     # test_dictionary_05 里单独打开
     cfg.setdefault("plan", {})["combo_layout_fields"] = False
+    # 覆盖改动默认关着：假 P05 只改锚点，开着会被判覆盖不够而丢掉；test_coverage 里单独打开
+    cfg["plan"]["coverage"] = {"enabled": False}
+    # 出图前的合理性复核（P18）与二次大变化底图检查（P19）默认关着（样例与线上开着）：开着时每组 P05 多一次调用、
+    # 每张底图多一次调用，会改动现有用例的调用次数；test_theme_coherence 里单独打开
+    cfg["plan"]["coherence_review"] = {"enabled": False}
+    cfg["plan"].setdefault("derived", {})["base_check"] = False
+    # 节日锁与中文字（S02H / P20，样例与线上开着）默认关着：开着时拆解 / 策划前多一次 P20 调用，会改动现有用例的
+    # 调用次数；test_fission_locks 里单独打开
+    cfg["plan"]["fission_locks"] = False
+    # 每方向只出抽中的一种（plan.mode_ratio，样例与线上 2:1）默认关着：现有用例按大变化文生图 + 图生图双开写的；
+    # 写成 null 才盖得住样例的值，test_fission_upgrade 里单独打开
+    cfg["plan"]["mode_ratio"] = None
+    # 每日销量定时推送默认关着（样例开着）：开着时 digest.run_schedule 每次都多问 mooya、多记 meta；test_daily_sales 里单独打开
+    cfg.setdefault("notify", {}).setdefault("daily_sales", {})["enabled"] = False
+    # 定时排队卡默认关着（样例开着）：开着时 digest.run_schedule 每次都多算一遍排队、多记 meta；test_queue_view 里单独打开
+    cfg["notify"].setdefault("queue_report", {})["enabled"] = False
     # 出图 worker 默认一条工位、没活马上退出：多工位并发与空闲等待在 test_worker_lanes 里单独测
     cfg.setdefault("batch", {})["workers"] = 1
     cfg["batch"]["worker_idle_seconds"] = 0
@@ -2654,13 +3712,10 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     }
     for model in FANOUT_MODELS:
         cfg["prices"]["image"][model] = {"per_image": 0.5}
-    cfg_path.write_text(
-        yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False), encoding="utf-8"
-    )
+    cfg_path.write_text(yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
     secrets = tmp_path / "secrets.env"
     secrets.write_text(
-        "LITELLM_API_KEY=test-key\nMOOYA_SERVICE_TOKEN=test-mooya-token\n"
-        "MIAOSHOU_APP_KEY=ak_test\nMIAOSHOU_APP_SECRET=as_test_secret\n",
+        "LITELLM_API_KEY=test-key\nMOOYA_SERVICE_TOKEN=test-mooya-token\nMIAOSHOU_APP_KEY=ak_test\nMIAOSHOU_APP_SECRET=as_test_secret\n",
         encoding="utf-8",
     )
     os.chmod(secrets, 0o600)
@@ -2676,9 +3731,7 @@ def set_config(home: Path, dotted: str, value: Any) -> None:
     for part in parts[:-1]:
         node = node.setdefault(part, {})
     node[parts[-1]] = value
-    path.write_text(
-        yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False), encoding="utf-8"
-    )
+    path.write_text(yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
 
 
 @pytest.fixture
@@ -2687,13 +3740,13 @@ def fake(monkeypatch: pytest.MonkeyPatch) -> FakeProvider:
     monkeypatch.setattr(
         http,
         "make_client",
-        lambda timeout: httpx.Client(
-            transport=httpx.MockTransport(provider.handler), timeout=timeout
-        ),
+        lambda timeout: httpx.Client(transport=httpx.MockTransport(provider.handler), timeout=timeout),
     )
     monkeypatch.setattr(llm, "_sleep", lambda s: None)
     monkeypatch.setattr(jobmod, "_sleep", lambda s: None)
     monkeypatch.setattr(views, "_sleep", provider.view_waits.append)
+    # 机器人 open_id 按进程记着：每个用例从头问
+    monkeypatch.setattr(feishu, "_BOTS", {})
     return provider
 
 

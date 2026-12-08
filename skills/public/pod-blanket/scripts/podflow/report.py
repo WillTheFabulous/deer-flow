@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 from collections import Counter
 from typing import Any
 
@@ -9,8 +10,8 @@ from . import budget, labels, state
 from .context import Ctx
 from .stages.common import subject_label, task_label
 from .stages.feedback import batch_metrics
-from .stages.job import BACKLOG_TYPES, backlog_count
-from .util import local_day, loads, parse_iso, utcnow
+from .stages.job import BACKLOG_TYPES, backlog_count, review_backlog_limit
+from .util import iso, local_day, loads, parse_iso, utcnow
 
 
 def trial_window(ctx: Ctx) -> dict[str, Any]:
@@ -82,8 +83,8 @@ def snapshot(ctx: Ctx) -> dict[str, Any]:
             "预算上限为 0：不会发起任何付费调用（在 podflow.yaml 填写 budget）"
         )
     backlog = backlog_count(ctx)
-    limit = int(ctx.setting("batch.review_backlog_limit", 50))
-    if backlog >= limit:
+    limit = review_backlog_limit(ctx)
+    if limit is not None and backlog >= limit:
         alerts.append(f"待人工审核积压 {backlog} ≥ 上限 {limit}：已停止新增生成")
     for fam in families:
         if fam["status"] == "exhausted":
@@ -174,6 +175,75 @@ def daily(ctx: Ctx, day: str | None = None) -> dict[str, Any]:
     }
 
 
+QC_REPORT_TOP = 8
+
+
+def qc_report(ctx: Ctx, days: int = 7) -> dict[str, Any]:
+    """质检抽样报表（只读，`podctl report qc --days 7`）：最近几天出的图按方向类型分——抽中几张、没抽中几张、
+    质检暂停 / 调用失败几张；抽中的里模型判定（只记不修时是 observed_decision）的分布、人工选中率、
+    fail 最多的检查项。看一两周误判率再决定要不要开自动修复。"""
+    days = max(1, int(days))
+    since = iso(utcnow() - dt.timedelta(days=days))
+    rows = ctx.db.q(
+        "SELECT a.asset_id, a.qc_json, a.human_decision, a.status, v.plan_json FROM assets a"
+        " LEFT JOIN variants v ON v.variant_id = a.variant_id"
+        " WHERE a.created_at >= ? AND a.status NOT IN ('superseded', 'failed') ORDER BY a.asset_id",
+        (since,),
+    )
+    by_kind: dict[str, dict[str, Any]] = {}
+    fails: Counter[str] = Counter()
+    for row in rows:
+        plan = loads(row["plan_json"], {}) or {}
+        kind = plan.get("kind") or plan.get("task_type") or "未知"
+        entry = by_kind.setdefault(
+            kind,
+            {
+                "assets": 0,
+                "sampled": 0,
+                "not_sampled": 0,
+                "unchecked_other": 0,
+                "decisions": Counter(),
+                "picked_by_decision": Counter(),
+            },
+        )
+        entry["assets"] += 1
+        qc = loads(row["qc_json"], {}) or {}
+        decision = qc.get("decision")
+        if decision == "unchecked":
+            if str(qc.get("reason") or "").startswith("质检抽样未抽中"):
+                entry["not_sampled"] += 1
+            else:
+                entry["unchecked_other"] += 1
+            continue
+        if not qc.get("result"):
+            continue
+        entry["sampled"] += 1
+        observed = qc.get("observed_decision") or decision or "?"
+        entry["decisions"][observed] += 1
+        if row["human_decision"] == "approved":
+            entry["picked_by_decision"][observed] += 1
+        for check in (qc.get("result") or {}).get("checks") or []:
+            if isinstance(check, dict) and check.get("verdict") == "fail":
+                fails[str(check.get("criterion") or "检查项")] += 1
+    return {
+        "days": days,
+        "since": since,
+        "observe_only": bool(ctx.setting("qc.observe_only", False)),
+        "sample": ctx.setting("qc.sample") or None,
+        "by_kind": {
+            kind: {
+                **{k: v for k, v in e.items() if not isinstance(v, Counter)},
+                "decisions": dict(e["decisions"]),
+                "picked_by_decision": dict(e["picked_by_decision"]),
+            }
+            for kind, e in sorted(by_kind.items())
+        },
+        "top_fail_checks": [
+            {"criterion": c, "count": n} for c, n in fails.most_common(QC_REPORT_TOP)
+        ],
+    }
+
+
 def text_summary(snap: dict[str, Any]) -> str:
     """给飞书通知用的简短中文摘要。"""
     b = snap["budget"]
@@ -185,7 +255,12 @@ def text_summary(snap: dict[str, Any]) -> str:
         f"POD 毛毯流水线｜{b['day']}",
         money,
         f"任务：{snap['jobs'] or '无'}；素材：{snap['assets'] or '无'}",
-        f"待审：{snap['review_backlog']['count']}（上限 {snap['review_backlog']['limit']}）",
+        "待审："
+        + (
+            f"{snap['review_backlog']['count']}（不设上限）"
+            if snap["review_backlog"]["limit"] is None
+            else f"{snap['review_backlog']['count']}（上限 {snap['review_backlog']['limit']}）"
+        ),
     ]
     if snap["alerts"]:
         lines.append("异常：" + "；".join(snap["alerts"]))

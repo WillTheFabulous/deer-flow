@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "P16 既有角色识别 result",
+  "type": "object",
+  "required": ["known_units"],
+  "properties": {
+    "known_units": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["unit_id", "source"],
+        "properties": {
+          "unit_id": {"type": "string", "description": "照抄 units 里的 unit_id"},
+          "source": {"type": "string", "minLength": 1, "maxLength": 60, "description": "作品名加角色名；认不准作品时写「疑似某作品角色」"},
+          "evidence": {"type": "string", "description": "看得见的标志性特征，不超过 60 个字"}
+        }
+      }
+    },
+    "notes": {"type": "string"}
+  }
+}

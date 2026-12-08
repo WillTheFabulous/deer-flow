@@ -929,7 +929,7 @@ def test_reanalyze_turns_a_legacy_family_into_field_planning(
     spec = loads(
         ctx.db.scalar("SELECT spec_json FROM families WHERE family_version = 2")
     )
-    assert spec["field_schema"] == "0.5"
+    assert spec["field_schema"] == "0.6"
     # 方向记录接着算：上一版做过的方向进了这一轮 P05
     assert any("主题方案1" in t and "待出图" in t for t in _p05_payloads(fake)[-3:])
     assert not [

@@ -96,13 +96,19 @@ def test_candidate_rows_use_the_label(home, fake, seed_image, spawned) -> None: 
         )
 
 
+def _link_column(ctx, fake, record_id: str) -> str:
+    """下载链接那一列：「选中的款」叫「下载图案」（2026-11-09 起），候选表仍是「下载原图」。"""
+    selection = feishu_table.base(ctx)["table_id"]
+    return feishu_table.PATTERN_FIELD if fake.bitable_record_tables[record_id] == selection else "下载原图"
+
+
 def _old_style(ctx, fake) -> None:
     """把表里的行改回改版前的样子：素材只有编号、缩略图和下载名也是编号。"""
     for record_id, row in fake.bitable_records.items():
         asset_id = row["素材"].split("_", 1)[0]
         row["素材"] = asset_id
         row["缩略图"] = [{"file_token": f"old-{record_id}"}]
-        row["下载原图"] = {"link": f"https://old/{asset_id}.png", "text": "旧链接"}
+        row[_link_column(ctx, fake, record_id)] = {"link": f"https://old/{asset_id}.png", "text": "旧链接"}
 
 
 def test_relabel_existing_rows(home, fake, seed_image, spawned, capsys) -> None:  # noqa: F811
@@ -146,10 +152,11 @@ def test_relabel_existing_rows(home, fake, seed_image, spawned, capsys) -> None:
         assert fake.bitable_files[row["缩略图"][0]["file_token"]]["file_name"] == (
             f"{label}.jpg"
         )
+        column = _link_column(ctx, fake, record_id)
         if asset_id == dropped and fake.bitable_record_tables[record_id] != selection:
-            assert row["下载原图"]["link"].startswith("https://old/")
+            assert row[column]["link"].startswith("https://old/")
         else:
-            assert f"{quote(label, safe='')}.png" in _disposition(row["下载原图"])
+            assert f"{quote(label, safe='')}.png" in _disposition(row[column])
     # 选中的那张在两张表里都改了
     assert {
         fake.bitable_record_tables[r]

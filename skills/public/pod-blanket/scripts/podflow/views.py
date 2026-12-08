@@ -9,6 +9,29 @@
   这套设置的版本）。2026-10-30 实测：PATCH 视图时 filter_info 给 null 会被忽略，要给空条件
   {"conjunction": "and", "conditions": []} 才去掉筛选；删掉一个视图后马上把别的视图改成它的名字、改掉名字后马上建同名
   视图都没撞上 1254020（照旧留着重试）。
+- 候选表视图版本 7（2026-11-03 用户定）：上面四个之后，每家店一个画册「1店已选」「2店已选」…（ensure_store_boards）：
+  只放这家店那一列勾着、选款结果是已选中的原图行，卡片上只有这家店的勾（主键「素材」总在卡片上，去不掉），人在这里
+  取消勾就是把这一款从这家店去掉。按表里有的店铺列建，以后新加的店补一个；id 记在 {"store:<列名>": view_id}。
+  2026-11-03 实测：勾选框「是」的 value 写 "true"（读回来是 "[true]"），和单选「是」用「且」连能筛出来。
+- 候选表视图版本 8（2026-11-04 用户定）：画册「待选」除了选款结果是待选的行，还放「类型」是「原图」的原图案行（表顶下面
+  那一行，缩略图是这个任务的原图案，「排序」在所有候选行前面，所以是「待选」第一张）：筛选是两列各一个「是」用「或」连
+  （pending_filter）；别的画册不放它（它的选款结果是空的）。版本 6、7 的表只改「待选」的筛选（set_pending_filter）。
+- 候选表视图版本 9（2026-11-04 用户定）：「已选中」「N店已选」按勾筛，勾上马上出现（不等犹豫期过了程序写选款结果）。
+  「已选中」要的是「选款结果 = 已选中，或 选款结果 = 待选且勾了任意一家店」，v1 / v3 筛选都不支持条件组（v3 报 800010535
+  Nested filters are not supported），所以每张表加一列程序管的公式列（Layout.pick_field，ensure_pick_field）由飞书
+  当场算这一行算不算已选（「是」/ 空），「已选中」筛它为「是」，「N店已选」筛它为「是」且这家店勾着；「待选」不变（犹豫期里
+  两边都在）。筛选用 Base v3 PUT …/views/:view/filter {"logic": "and", "conditions": [[列名, "==", 值]]}（set_filter；
+  勾选框值写 true、文本写 "是"），v1 改名不会冲掉它。公式里的列写成 bitable::$table[表].$field[列]，表名写死在里面：
+  从模板复制来的表要按自己的表 id 重写一遍（candidates.repair_pick_field）。新加的列会自己出现在表格视图里，由
+  Layout.hidden 藏起来；不会自己上画册卡片。
+- 候选表视图版本 11（2026-11-10 用户定）：公式里的勾选框直接当条件（OR(列, 列…)）。2026-11-10 实测 `勾选框=TRUE`、
+  `=TRUE()` 都永远不成立，版本 9 的公式在犹豫期里一直是空的，勾上要等程序写了「已选中」才出现。「N店已选」不再看公式列，
+  直接按勾选框筛：这家店那一列勾着、且选款结果不为空（v3 写 [列, "non_empty"]，读回来是 [列, "non_empty", null]）。
+  套图行和表顶几行的选款结果是空的，所以不在里面。「已选中」要「（已选中，或待选且勾了店）且不是套图行」，一层筛选写不出来，
+  仍筛公式列。同一次把人手改过的这两种筛选改回来（set_filter 不一样就写）。
+- 候选表视图版本 12（2026-11-11 用户定）：「N店已选」的卡片在这家店的勾后面再放「2D 标签」（Layout.beside，和店铺一起勾的列），
+  其余不变；表里没有这一列的老表照旧只有主键和这家店的勾。版本 11 起的表重摆时不再重写已有画册的筛选（人手改过的不改回，
+  2026-11-11 用户定；candidates._FILTERS_SINCE、ensure_store_boards(refilter=)）。
 - 选中的款（视图版本 2，2026-10-30 用户定）：从左到右是表格「全部」（第一个，不筛选，「不上了」的款只在这里）、画册
   「看图」、表格「待上架」（上架状态是待上架、上架失败或为空）、「上架中」「已上架」；「看图」和「待上架」一样筛。新建的表
   建表时就这样建；之前那一套（第一个表格「待上架」+ 画册「看图」+ 表格「已上架」「全部」）在表格同步时就地改：先删掉后面的
@@ -16,7 +39,8 @@
   「已上架」（新建的总在最后，接口调不了先后）。五个 id 记在 feishu_table 表格信息的 views 里。
 - 列的先后与画册卡片（Layout，2026-10-27）：表格视图开头放人最常点的几列（勾选框、下载链接），其余列照原来的先后，
   人藏起来的列照旧藏着，人自己加的列跟着它左边那一列走；画册卡片上只放定好的几个字段，封面是缩略图。
-- 开关 table.views（缺省 true）；同一个开关也管候选表表名前面的【已选N款】【选款完成】【有新图】。
+- 开关 table.views（缺省 true）；同一个开关也管候选表表名前面的出图 / 选款进度（【未出完】【已出完·已选N张】
+  【已出完·选款完成】【未出完·有新图】…，见 candidates.mark_for）。
 - 飞书「更新视图」（PATCH /bitable/v1/apps/:app/tables/:table/views/:view，权限 bitable:app）2026-10-25 实测只认这种写法：
   单选「是」的 value 写选项 id 列表的 JSON 字符串，「为空」不带 value；改名和筛选可以一次提交，画册视图也能筛。
 - 刚改掉的视图名飞书要过一会儿才放开：紧接着建同名视图会报 1254020 ViewNameDuplicated（2026-10-25 线上 13 张表都碰上），
@@ -64,6 +88,14 @@ CANDIDATE_BOARDS = (ALL_GALLERY_VIEW, PICKED_VIEW, PENDING_VIEW)
 _BOARD_NAMES = frozenset({GALLERY_VIEW, *CANDIDATE_BOARDS})
 # 去掉视图筛选（filter_info 给 null 飞书不理）
 NO_FILTER: dict[str, Any] = {"conjunction": "and", "conditions": []}
+# 候选表每家店一个画册（视图版本 7）：画册名是店铺列名的第一段（店铺的 label）加这个后缀，id 的键是前缀加列名
+STORE_BOARD_SUFFIX = "已选"
+STORE_KEY_PREFIX = "store:"
+# 公式列（视图版本 9）算出来的「算已选」
+PICK_YES = "是"
+# Base v3 筛选「不为空」：写两项 [列, "non_empty"]，读回来是三项（第三项 null）；写 isNotEmpty 也认，notEmpty、!= "" 报错
+NON_EMPTY = "non_empty"
+_FORMULA = 20
 TO_LIST_VIEW = "待上架"
 IN_PROGRESS_VIEW = "上架中"
 LISTED_VIEW = "已上架"
@@ -153,6 +185,55 @@ def is_option(field: dict[str, Any], option: str) -> dict[str, Any]:
             }
         ],
     }
+
+
+def store_board_name(column: str) -> str:
+    """店铺列「3店 CozWeave H」的画册名「3店已选」。"""
+    return f"{column.split(' ', 1)[0]}{STORE_BOARD_SUFFIX}"
+
+
+def store_key(column: str) -> str:
+    return f"{STORE_KEY_PREFIX}{column}"
+
+
+def store_boards(ids: dict[str, str]) -> dict[str, str]:
+    """视图 id 里的店铺画册：{店铺列名: view_id}（按记下的先后）。"""
+    return {
+        key.removeprefix(STORE_KEY_PREFIX): view_id
+        for key, view_id in ids.items()
+        if key.startswith(STORE_KEY_PREFIX)
+    }
+
+
+def either_option(pairs: list[tuple[dict[str, Any], str]]) -> dict[str, Any]:
+    """几列单选各「是」一个选项，满足其一就行：[(列, 选项)…] 每对一个「是」，用「或」连。"""
+    return {
+        "conjunction": "or",
+        "conditions": [
+            {
+                "field_id": field["field_id"],
+                "operator": "is",
+                "value": json.dumps([_option(field, option)]),
+            }
+            for field, option in pairs
+        ],
+    }
+
+
+def pending_filter(
+    fields: list[dict[str, Any]],
+    *,
+    state_field: str,
+    pending_option: str,
+    original: tuple[str, str] | None = None,
+) -> dict[str, Any]:
+    """候选表画册「待选」的筛选：选款结果是 pending_option；给了 original（(列名, 选项)）时，这一列是这个选项的行
+    （原图案行）也放进来。列或选项还没有时报 KeyError（要等列先跟上）。"""
+    state = _field(fields, state_field)
+    if not original:
+        return is_option(state, pending_option)
+    column, option = original
+    return either_option([(state, pending_option), (_field(fields, column), option)])
 
 
 def any_option(field: dict[str, Any], options: list[str]) -> dict[str, Any]:
@@ -256,6 +337,10 @@ class Layout:
     hidden：表格视图里藏起来的列（「排序」）。
     gallery / cover：画册卡片上的字段（主键列总在第一个）和封面（附件列）；gallery 为 None 时画册不动。
     picked / whole：候选表画册「已选中」「全部画册」的卡片字段（None = 同 gallery，gallery 是画册「待选」的）。
+    stores：候选表每家店一个画册的店铺列（按先后），卡片上放主键、这一列和 beside。
+    beside：紧跟店铺列的列（「2D 标签」：和店铺一起勾），「N店已选」的卡片上也放；不进 picks。
+    pick_field / picks：候选表「算已选」的公式列和算它时看的勾选框（「选中」和店铺列）；pick_field 为 None 时
+    「已选中」照旧按选款结果筛（「N店已选」都直接按勾选框筛）。
     """
 
     front: tuple[str, ...]
@@ -265,6 +350,10 @@ class Layout:
     cover: str | None = None
     picked: tuple[str, ...] | None = None
     whole: tuple[str, ...] | None = None
+    stores: tuple[str, ...] = ()
+    beside: tuple[str, ...] = ()
+    pick_field: str | None = None
+    picks: tuple[str, ...] = ()
 
     def boards(self) -> tuple[tuple[str, ...] | None, ...]:
         """候选表三个画册（CANDIDATE_BOARDS 的先后）各自的卡片字段。"""
@@ -273,6 +362,15 @@ class Layout:
             self.picked if self.picked is not None else self.gallery,
             self.gallery,
         )
+
+    def store_cards(self, column: str) -> tuple[str, ...]:
+        """店铺画册的卡片字段：主键（画册卡片上去不掉）、这家店那一列和紧跟店铺列的列（beside，如「2D 标签」）。"""
+        return (*(self.gallery or ())[:1], column, *self.beside)
+
+    def store_galleries(self, ids: dict[str, str]) -> dict[str, tuple[str, ...]]:
+        """{店铺画册 id: 卡片字段}（ids 是视图 id，只认 stores 里的列）。"""
+        found = store_boards(ids)
+        return {found[c]: self.store_cards(c) for c in self.stores if c in found}
 
 
 def arrange(current: list[str], layout: Layout) -> list[str]:
@@ -330,6 +428,103 @@ def set_visible_fields(
         f"{_v3_view(info, table_id, view_id)}/visible_fields",
         {"visible_fields": names},
     )
+
+
+def set_filter(
+    api: feishu.Client,
+    info: dict[str, Any],
+    table_id: str,
+    view_id: str,
+    conditions: list[list[Any]],
+) -> bool:
+    """Base v3 写视图筛选（全「且」）：conditions = [[列名, "==", 值]…]，勾选框值写 true、文本写字符串，「不为空」写
+    [列名, NON_EMPTY]；已经是这样的不写（v3 写接口有频率限制）。返回写了没有。"""
+    path = f"{_v3_view(info, table_id, view_id)}/filter"
+    body = {"logic": "and", "conditions": conditions}
+    current = _v3_call(api, "GET", path) or {}
+    if current.get("logic") == body["logic"] and _padded(current.get("conditions") or []) == _padded(conditions):
+        return False
+    _v3_put(api, path, body)
+    return True
+
+
+def _padded(conditions: list[list[Any]]) -> list[list[Any]]:
+    """v3 读回来的条件都是三项（「不为空」这种没有值的第三项是 null）：比较前补齐。"""
+    return [[*c, *([None] * (3 - len(c)))] for c in conditions]
+
+
+def pick_formula(
+    table_id: str,
+    fields: list[dict[str, Any]],
+    *,
+    state_field: str,
+    picked_option: str,
+    pending_option: str,
+    picks: tuple[str, ...],
+) -> str:
+    """「算已选」的公式：选款结果是 picked_option，或是 pending_option 且 picks 里有一个勾着 → 「是」，否则空。
+    勾选框直接当条件（`列=TRUE` / `列=TRUE()` 在飞书里永远不成立，2026-11-10 实测）；表里还没有的勾选框不算。"""
+    by_name = {f["field_name"]: f for f in fields}
+
+    def ref(name: str) -> str:
+        return f"bitable::$table[{table_id}].$field[{by_name[name]['field_id']}]"
+
+    state = ref(state_field)
+    cond = f'{state}="{picked_option}"'
+    ticks = [ref(c) for c in picks if c in by_name]
+    if ticks:
+        cond = f'OR({cond},AND({state}="{pending_option}",OR({",".join(ticks)})))'
+    return f'IF({cond},"{PICK_YES}","")'
+
+
+def ensure_pick_field(
+    api: feishu.Client,
+    info: dict[str, Any],
+    table_id: str,
+    *,
+    fields: list[dict[str, Any]],
+    state_field: str,
+    picked_option: str,
+    pending_option: str,
+    layout: Layout,
+    help_text: str = "",
+) -> list[dict[str, Any]]:
+    """建好或改对 layout.pick_field 这一列公式（没有就建，公式不一样就改：店铺列变了、从模板复制来的表引用的还是模板）。
+    返回表里现在的列（写过就重新列一遍）。"""
+    name = layout.pick_field
+    if not name:
+        return fields
+    want = pick_formula(
+        table_id,
+        fields,
+        state_field=state_field,
+        picked_option=picked_option,
+        pending_option=pending_option,
+        picks=layout.picks,
+    )
+    path = f"/bitable/v1/apps/{table_registry.app_for(info, table_id)}/tables/{table_id}/fields"
+    body: dict[str, Any] = {"field_name": name, "type": _FORMULA, "property": {"formula_expression": want}}
+    if help_text:
+        body["description"] = {"disable_sync": True, "text": help_text}
+    found = next((f for f in fields if f.get("field_name") == name), None)
+    if found is None:
+        api.call("POST", path, json=body)
+    elif (found.get("property") or {}).get("formula_expression") != want:
+        api.call("PUT", f"{path}/{found['field_id']}", json=body)
+    else:
+        return fields
+    return list_fields(api, info, table_id)
+
+
+def picked_conditions(layout: Layout) -> list[list[Any]]:
+    """画册「已选中」：公式列算出来是「是」。"""
+    return [[layout.pick_field, "==", PICK_YES]]
+
+
+def store_conditions(column: str, state_field: str) -> list[list[Any]]:
+    """画册「N店已选」（视图版本 11）：这家店那一列勾着，且选款结果不为空（套图行、表顶几行是空的）。直接看勾选框，
+    勾上立刻出现。"""
+    return [[column, "==", True], [state_field, NON_EMPTY]]
 
 
 def set_cover(
@@ -445,8 +640,13 @@ def _gallery(views: list[dict[str, Any]]) -> str | None:
 
 def _candidate_boards(views: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """候选表里程序管的画册（按表里的先后）：叫「看图」「全部画册」「已选中」「待选」的；一个都没有时用第一个画册
-    （关着默认视图时建的「看图」被人改过名）。"""
-    boards = [v for v in views if v.get("view_type") == "gallery"]
+    （关着默认视图时建的「看图」被人改过名），店铺画册「N店已选」不算。"""
+    boards = [
+        v
+        for v in views
+        if v.get("view_type") == "gallery"
+        and not str(v.get("view_name") or "").endswith(STORE_BOARD_SUFFIX)
+    ]
     named = [v for v in boards if v.get("view_name") in _BOARD_NAMES]
     return named or boards[:1]
 
@@ -456,9 +656,9 @@ def _rename_boards(
     info: dict[str, Any],
     table_id: str,
     plan: list[tuple[dict[str, Any], str]],
-    filters: dict[str, dict[str, Any]],
+    filters: dict[str, dict[str, Any] | None],
 ) -> None:
-    """已有的画册按 plan [(视图, 目标名字)] 的先后依次改名、改成 filters 里那个名字的筛选：前一个让出的名字正好给
+    """已有的画册按 plan [(视图, 目标名字)] 的先后依次改名、改成 filters 里那个名字的筛选（None 只改名）：前一个让出的名字正好给
     后一个（之前的「已选中」改成「全部画册」，之前的「待选」改成「已选中」）。目标名字被排在后面、还没改的画册占着时
     （人在飞书里拖过视图的先后）依次改不过去：先都改成临时名字，再改成目标名字。"""
     held = {view.get("view_name"): i for i, (view, _name) in enumerate(plan)}
@@ -480,6 +680,50 @@ def _rename_boards(
         view["view_name"] = name
 
 
+def ensure_store_boards(
+    api: feishu.Client,
+    info: dict[str, Any],
+    table_id: str,
+    *,
+    state_field: str,
+    layout: Layout,
+    order_field: str | None = None,
+    resort: bool = False,
+    fields: list[dict[str, Any]] | None = None,
+    existing: list[dict[str, Any]] | None = None,
+    refilter: bool = True,
+) -> dict[str, str]:
+    """layout.stores 里每家店一个画册「N店已选」（视图版本 7）：按名字认已有的、没有就在最后建，筛选写成这家店那一列
+    勾着且选款结果不为空（视图版本 11，store_conditions，不看公式列）；refilter=False 时已有的画册不重写筛选（人手改过的
+    不改回），只给新建的写；给了 order_field 时新建的按它升序排（resort 时都重设）。卡片和封面不在这里摆（交给
+    apply_layout，见 Layout.store_galleries）。表里还没有的店铺列跳过。返回 {"store:<列名>": view_id}。"""
+    if not layout.stores:
+        return {}
+    if fields is None:
+        fields = list_fields(api, info, table_id)
+    if existing is None:
+        existing = list_views(api, info, table_id)
+    # 没有选款结果这一列时 KeyError（什么都没动）
+    _field(fields, state_field)
+    by_name = {f["field_name"]: f for f in fields}
+    out: dict[str, str] = {}
+    for column in layout.stores:
+        if column not in by_name:
+            continue
+        name = store_board_name(column)
+        view_id = _named(existing, "gallery", name)
+        created = view_id is None
+        if view_id is None:
+            view_id = _create(api, info, table_id, name, "gallery")
+            existing.append({"view_id": view_id, "view_name": name, "view_type": "gallery"})
+        if created or refilter:
+            set_filter(api, info, table_id, view_id, store_conditions(column, state_field))
+        if order_field and (resort or created):
+            set_sort(api, info, table_id, view_id, order_field)
+        out[store_key(column)] = view_id
+    return out
+
+
 def ensure_candidate_views(
     api: feishu.Client,
     info: dict[str, Any],
@@ -492,14 +736,29 @@ def ensure_candidate_views(
     layout: Layout,
     order_field: str | None = None,
     resort: bool = True,
+    original: tuple[str, str] | None = None,
+    pick_help: str = "",
 ) -> dict[str, str]:
-    """候选表四个视图（视图版本 6）：第一个表格视图「全部」（去掉筛选），画册「全部画册」（选款结果是 all_options 之一）、
-    「已选中」（picked_option）、「待选」（pending_option），按这个先后排：已有的画册按表里的先后依次分给这三个名字、
-    就地改名改筛选，缺的在最后补建（见模块说明）；之前那一套最后的表格「全部」先删掉。给了 order_field 时新建的视图都按
-    它升序排，resort 为真时四个都重设（已经按「排序」排好的不用）；最后按 layout 摆「全部」的列（「排序」列由
-    layout.hidden 藏起来）、三个画册的卡片（layout.boards()）和封面。返回 {all, all_gallery, picked, pending}。
+    """候选表的默认视图（视图版本 9）：第一个表格视图「全部」（去掉筛选），画册「全部画册」（选款结果是 all_options 之一）、
+    「已选中」（公式列算已选，picked_conditions；没有公式列时是 picked_option）、「待选」（pending_option，给了 original
+    时再加上原图案行，见 pending_filter），按这个先后排：有公式列的先建好 / 改对它（ensure_pick_field，pick_help 是
+    列说明）。已有的画册按表里的先后依次分给这三个名字、
+    就地改名改筛选，缺的在最后补建（见模块说明）；之前那一套最后的表格「全部」先删掉。再按 layout.stores 每家店一个
+    画册（ensure_store_boards）。给了 order_field 时新建的视图都按它升序排，resort 为真时都重设（已经按「排序」排好的
+    不用）；最后按 layout 摆「全部」的列（「排序」列由 layout.hidden 藏起来）、画册的卡片（layout.boards() /
+    store_cards）和封面。返回 {all, all_gallery, picked, pending, "store:<列名>"…}。
     可以重复执行，做到一半失败的下一次照同样的分配接着做。"""
-    fields = list_fields(api, info, table_id)
+    fields = ensure_pick_field(
+        api,
+        info,
+        table_id,
+        fields=list_fields(api, info, table_id),
+        state_field=state_field,
+        picked_option=picked_option,
+        pending_option=pending_option,
+        layout=layout,
+        help_text=pick_help,
+    )
     state = _field(fields, state_field)
     views = list_views(api, info, table_id)
     grid = _first_grid(views)
@@ -515,10 +774,16 @@ def ensure_candidate_views(
     _patch(
         api, info, table_id, first, name=_rename(grid, ALL_VIEW), filter_info=NO_FILTER
     )
-    filters = {
+    # 有公式列时「已选中」在 v1 里只改名，筛选另用 v3 写（v1 写不了公式列的条件）
+    filters: dict[str, dict[str, Any] | None] = {
         ALL_GALLERY_VIEW: any_option(state, all_options),
-        PICKED_VIEW: is_option(state, picked_option),
-        PENDING_VIEW: is_option(state, pending_option),
+        PICKED_VIEW: None if layout.pick_field else is_option(state, picked_option),
+        PENDING_VIEW: pending_filter(
+            fields,
+            state_field=state_field,
+            pending_option=pending_option,
+            original=original,
+        ),
     }
     plan = list(zip(_candidate_boards(views), CANDIDATE_BOARDS))
     _rename_boards(api, info, table_id, plan, filters)
@@ -528,17 +793,33 @@ def ensure_candidate_views(
         ids[name] = _create(api, info, table_id, name, "gallery")
         created.add(ids[name])
         _patch(api, info, table_id, ids[name], filter_info=filters[name])
+    if layout.pick_field:
+        set_filter(api, info, table_id, ids[PICKED_VIEW], picked_conditions(layout))
     if order_field:
         for view_id in (first, *(ids[name] for name in CANDIDATE_BOARDS)):
             if resort or view_id in created:
                 set_sort(api, info, table_id, view_id, order_field)
+    stores = ensure_store_boards(
+        api,
+        info,
+        table_id,
+        state_field=state_field,
+        layout=layout,
+        order_field=order_field,
+        resort=resort,
+        fields=fields,
+        existing=views,
+    )
     apply_layout(
         api,
         info,
         table_id,
         layout,
         grids=(first,),
-        galleries=dict(zip((ids[name] for name in CANDIDATE_BOARDS), layout.boards())),
+        galleries={
+            **dict(zip((ids[name] for name in CANDIDATE_BOARDS), layout.boards())),
+            **layout.store_galleries(stores),
+        },
         fields=fields,
     )
     return {
@@ -546,7 +827,36 @@ def ensure_candidate_views(
         "all_gallery": ids[ALL_GALLERY_VIEW],
         "picked": ids[PICKED_VIEW],
         "pending": ids[PENDING_VIEW],
+        **stores,
     }
+
+
+def set_pending_filter(
+    api: feishu.Client,
+    info: dict[str, Any],
+    table_id: str,
+    view_id: str,
+    *,
+    state_field: str,
+    pending_option: str,
+    original: tuple[str, str] | None = None,
+    fields: list[dict[str, Any]] | None = None,
+) -> None:
+    """只改候选表画册「待选」的筛选（视图版本 6、7 的表升到 8：带上原图案行，见 pending_filter）。"""
+    if fields is None:
+        fields = list_fields(api, info, table_id)
+    _patch(
+        api,
+        info,
+        table_id,
+        view_id,
+        filter_info=pending_filter(
+            fields,
+            state_field=state_field,
+            pending_option=pending_option,
+            original=original,
+        ),
+    )
 
 
 # 「选中的款」之前那一套里排在画册后面的两个表格视图：升级时删掉，三个状态视图要排在画册后面重建

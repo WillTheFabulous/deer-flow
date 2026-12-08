@@ -5,6 +5,8 @@ merged_into 指向并入的字段（0.3 起绘制技法 D42–D44 并入 D41）�
 0.4 起可变字段另记挂在哪（可变单元 / 整幅）、能挂哪类单元、部位、互斥与档位，给按「单元 × 字段」组合策划用（subjects.py）。
 0.5 起另记能进哪几类槽位（slots：绘制技法不进小变化，动作姿态这类动态字段也进单字段大改）与哪一版加的字段
 （since：之前拆的图上没判断过）。
+0.6 起动态字段显式写 dynamic；新增「元素增删」三个字段（op：add 加元素 / 加背景挂整幅，remove 删元素挂单元，
+整个去掉），richness 写它们在哪几档画面丰富度上开；整体配色也进单字段大改，change_forms「色彩基调」是配色基调清单。
 """
 
 from __future__ import annotations
@@ -25,6 +27,16 @@ SWAP_FIELD = "D09"
 # 绘制技法：单字段大改与二次大变化里换画法大类（按换画法清单分），三处组合里同一画法大类内整幅调整
 TECHNIQUE_FIELD = "D41"
 TECHNIQUE_FAMILY_ASPECT = "画法大类"
+# 整体配色：每处改它的都从配色基调清单里分一种不重复的基调（单字段大改与二次大变化里是整套换基调）
+PALETTE_FIELD = "D37"
+PALETTE_ASPECT = "色彩基调"
+# 元素增删（0.6）：add 往画面里加东西（加元素、加背景），remove 把一个单元整个去掉
+ADD, REMOVE = "add", "remove"
+OPS = (ADD, REMOVE)
+# 画面丰富度（程序按画面档案的可变单元数判）：主体少 / 适中 / 丰富；增删元素字段写了在哪几档开
+SPARSE, NORMAL, RICH = "sparse", "normal", "rich"
+RICHNESS_LEVELS = (SPARSE, NORMAL, RICH)
+RICHNESS_LABELS = {SPARSE: "主体少", NORMAL: "适中", RICH: "画面丰富"}
 # 字段挂在哪（0.4）：可变单元上 / 整幅上；单元类型、显著度与 requires 的取值
 UNIT, CANVAS = "unit", "canvas"
 UNIT_KINDS = ("character", "object", "decoration", "prop", "text")
@@ -129,19 +141,53 @@ def slot_kinds(field_id: Any) -> list[str]:
 
 
 def is_dynamic(field_id: Any) -> bool:
-    """动态字段：小变化层、又能进单字段大改的字段（动作姿态、朝向视线、距离互动、承托依附、陪衬角色）。
+    """动态字段：字典里写了 dynamic 的（动作姿态、朝向视线、距离互动、承托依附、陪衬角色）。
 
-    小变化里照 small_change 留在原位置改；大变化里可以连带调整位置、大小和布局。"""
+    小变化里照 small_change 留在原位置改；大变化里可以连带调整位置、大小和布局。整体配色、加元素、加背景也能进
+    单字段大改，但不是动态字段。"""
     fid = canonical(field_id)
-    return bool(fid) and tier(fid) == SMALL and BIG in slot_kinds(fid)
+    return (
+        bool(fid) and tier(fid) == SMALL and bool(_canonical_entry(fid).get("dynamic"))
+    )
+
+
+def op(field_id: Any) -> str | None:
+    """元素增删：add（加元素、加背景）/ remove（删元素）；其余字段是改已有的东西，返回 None。"""
+    value = _canonical_entry(field_id).get("op")
+    return value if value in OPS else None
+
+
+def is_add(field_id: Any) -> bool:
+    return op(field_id) == ADD
+
+
+def is_remove(field_id: Any) -> bool:
+    return op(field_id) == REMOVE
+
+
+def richness_levels(field_id: Any) -> tuple[str, ...]:
+    """这个字段在哪几档画面丰富度上开（加元素、加背景：主体少与适中；删元素：丰富）；没写的字段每档都开。"""
+    levels = _canonical_entry(field_id).get("richness")
+    if not levels:
+        return RICHNESS_LEVELS
+    return tuple(level for level in RICHNESS_LEVELS if level in levels)
+
+
+def _forms(field_id: str, aspect: str) -> list[str]:
+    for form in change_forms(field_id):
+        if form.get("aspect") == aspect:
+            return [str(f) for f in form.get("forms") or [] if f]
+    return []
 
 
 def technique_families() -> list[str]:
     """绘制技法的画法大类（change_forms 里「画法大类」那一组）：换画法清单从这里分。"""
-    for form in change_forms(TECHNIQUE_FIELD):
-        if form.get("aspect") == TECHNIQUE_FAMILY_ASPECT:
-            return [str(f) for f in form.get("forms") or [] if f]
-    return []
+    return _forms(TECHNIQUE_FIELD, TECHNIQUE_FAMILY_ASPECT)
+
+
+def palette_families() -> list[str]:
+    """整体配色的色彩基调（change_forms 里「色彩基调」那一组）：配色基调清单从这里分。"""
+    return _forms(PALETTE_FIELD, PALETTE_ASPECT)
 
 
 def since(field_id: Any) -> str | None:
@@ -159,6 +205,13 @@ def big_change(field_id: Any) -> str:
     """单字段大改时怎么改（绘制技法：换画法大类；动态字段：连带调整布局的大改）；没写的返回空串。"""
     e = entry(field_id)
     return (e or {}).get("big_change", "") if BIG in slot_kinds(field_id) else ""
+
+
+def holiday_change(field_id: Any) -> str:
+    """节日图（S02H 认出的节日，2026-11-25）上单字段大改 / 二次大变化怎么改：主题叙事三个字段只在同一个节日里换；
+    没写的返回空串（照 big_change）。"""
+    e = entry(field_id)
+    return (e or {}).get("holiday_change", "") if BIG in slot_kinds(field_id) else ""
 
 
 def change_forms(field_id: Any) -> list[dict[str, Any]]:

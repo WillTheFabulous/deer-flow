@@ -2043,15 +2043,21 @@ def sync_table(
     return {"written": written} if written else {}
 
 
-def has_table_work(ctx: Ctx, info: dict[str, Any] | None = None) -> bool:
-    """「选中的款」还要补上架几列 / 选项，或有行的上架几列和该有的不一样。"""
+def has_table_work(ctx: Ctx, info: dict[str, Any] | None = None, *, memo: dict[str, bool] | None = None) -> bool:
+    """「选中的款」还要补上架几列 / 选项，或有行的上架几列和该有的不一样。
+    行的比对不看传进来的是哪一份（按份同步时由 books.scoped 圈定），一次要算好几秒：同一轮对每一份都问时传同一个 memo，
+    只算一次（feishu_table._has_work，2026-11-11：15 份各算一遍要 74 秒，巡检被网关 30 秒超时掐断）。"""
     info = info if info is not None else feishu_table.base(ctx)
     if not info or not enabled(ctx) or not feishu_table.listing_ready(info):
         return False
     try:
         if not ready(info) or not pipeline_ready(info):
             return True
-        return bool(_changes(ctx, None, _cache(ctx), extended=True))
+        if memo is None:
+            return bool(_changes(ctx, None, _cache(ctx), extended=True))
+        if "temu" not in memo:
+            memo["temu"] = bool(_changes(ctx, None, _cache(ctx), extended=True))
+        return memo["temu"]
     except ConfigError:
         return False
 
@@ -2351,9 +2357,12 @@ def alerts(ctx: Ctx) -> list[dict[str, Any]]:
 
 
 def notify_failed(ctx: Ctx, asset_ids: list[str]) -> dict[str, Any]:
-    """这一轮刚记成没上成的款：发一张两行红卡（哪几款、为什么；去哪看、怎么重来）。发不出不重试，状态总结里照样有。"""
-    from . import notify  # 通知依赖视图模块，放到用时再导入
+    """这一轮刚记成没上成的款：发一张两行红卡（哪几款、为什么；去哪看、怎么重来）。发不出不重试。
+    精简通知时不发，下一张动销报告的异常里写上架要你看的。"""
+    from . import digest, notify  # 通知依赖视图模块，放到用时再导入
 
+    if digest.enabled(ctx):
+        return {"sent": False, "reason": digest.QUIET}
     if not ctx.setting("temu.alert_failures", True):
         return {"sent": False, "reason": "temu.alert_failures 关着"}
     rows = [r for r in _rows(ctx, (STATE_FAILED,), asset_ids=sorted(set(asset_ids)))]

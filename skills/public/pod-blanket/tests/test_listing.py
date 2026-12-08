@@ -181,7 +181,7 @@ def test_new_base_has_listing_columns_and_views(home, fake, seed_image) -> None:
     assert fake.visible_names(info["table_id"], "待上架")[:4] == [
         "素材",
         "缩略图",
-        "下载原图",
+        "下载图案",
         "下载套图",
     ]
     assert fake.visible_names(info["table_id"], "看图") == names[:4]
@@ -248,10 +248,10 @@ def test_old_views_get_download_columns_first(home, fake, seed_image) -> None:
     out = feishu_table.sync(ctx)
     assert out["views"]["views"] == info["views"]
     # 下载链接挪到前面，人加的「下载情况」跟着「下载套图」；其余照原来的先后
-    expected = ["素材", "缩略图", "下载原图", "下载套图", "下载情况"] + [
+    expected = ["素材", "缩略图", "下载图案", "下载套图", "下载情况"] + [
         n
         for n in names
-        if n not in ("素材", "缩略图", "下载原图", "下载套图", "下载情况")
+        if n not in ("素材", "缩略图", "下载图案", "下载套图", "下载情况")
     ]
     for name in ("全部", "待上架", "上架中", "已上架"):
         assert fake.visible_names(table_id, name) == expected

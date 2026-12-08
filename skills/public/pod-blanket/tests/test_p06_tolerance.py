@@ -139,6 +139,32 @@ def test_two_json_objects_in_one_answer(ctx, fake, seed_image, shape) -> None:
     assert repaired["picked"] == (1 if shape == "note_first" else 0)
 
 
+def test_blocked_answer_is_not_asked_for_prompts(ctx, fake, seed_image) -> None:
+    """线上 2026-11-04 F102：P06 判 blocked、没写提示词，以前退回要它补 gpt 提示词，第二次照样 blocked，
+    每个任务白花一次调用。现在 blocked / failed 不再跑提示词校验，任务直接带原因停下。"""
+    bootstrap(ctx, seed_image, limit=1)
+
+    def respond(payload: dict) -> str:
+        result = default_result("P06", payload, fake)
+        result.pop("prompts", None)
+        result.pop("i2i_prompts", None)
+        out = envelope("P06", result, status="blocked")
+        out["unknowns"] = [{"reason": "保留项与排除项冲突"}]
+        out["next_action"] = "改任务范围后重新编译"
+        return json.dumps(out, ensure_ascii=False)
+
+    fake.overrides["P06"] = respond
+    Worker(ctx, max_minutes=5).run()
+    assert fake.stage_counts["P06"] == 1
+    assert _events(ctx, "stage_output_rejected") == []
+    job = ctx.db.q1("SELECT status, last_error FROM jobs WHERE job_id = 'J0001'")
+    assert job["status"] == "failed"
+    assert (
+        "P06 返回 blocked" in job["last_error"]
+        and "保留项与排除项冲突" in job["last_error"]
+    )
+
+
 def test_rejected_answers_are_saved_for_diagnosis(ctx, fake, seed_image) -> None:
     bootstrap(ctx, seed_image, limit=1)
 
@@ -172,6 +198,45 @@ def test_json_objects_parsing() -> None:
     assert llm.json_objects('{"a": 1}{"b": 2}') == [{"a": 1}, {"b": 2}]
     with pytest.raises(json.JSONDecodeError):
         llm.json_objects('{"a": [1, 2')
+
+
+def _cut_tail(full: dict) -> str:
+    """线上 2026-11-04 18:30–19:05 的样子：写到 "next_action": "…", 就停了，少了最外层的「}」。"""
+    text = json.dumps(full, ensure_ascii=False, indent=2)
+    assert text.endswith("\n}")
+    return text[: -len("\n}")] + ",\n  "
+
+
+def test_missing_closing_brace_is_closed() -> None:
+    full = {
+        "status": "complete",
+        "result": {"a": [1, 2]},
+        "next_action": "程序校验后出图",
+    }
+    assert llm.json_objects(_cut_tail(full)) == [full]
+    assert llm.json_objects('{"a": 1,') == [{"a": 1}]
+    # 截在字符串里、截在里层、截在键后面：都不补，照常报错重答
+    for broken in (
+        '{"a": 1, "next_action": "写到一半',
+        '{"a": 1, "result": {"prompts": {"gpt": "x"},',
+        '{"a": 1, "next_action"',
+        '{"a": 1, "next_action": ',
+    ):
+        with pytest.raises(json.JSONDecodeError):
+            llm.json_objects(broken)
+
+
+def test_truncated_answer_is_used_without_asking_again(ctx, fake, seed_image) -> None:
+    bootstrap(ctx, seed_image, limit=1)
+    fake.overrides["P06"] = lambda payload: _cut_tail(
+        envelope("P06", default_result("P06", payload, fake))
+    )
+    Worker(ctx, max_minutes=5).run()
+    assert fake.stage_counts["P06"] == 1
+    assert ctx.db.scalar("SELECT status FROM jobs WHERE job_id = 'J0001'") == "complete"
+    (repaired,) = _events(ctx, "stage_output_repaired")
+    assert repaired["closed_tail"] is True and repaired["objects"] == 1
+    assert _events(ctx, "stage_output_rejected") == []
 
 
 def test_s06_is_requeued_once_then_fails(ctx, fake, seed_image) -> None:

@@ -6,7 +6,8 @@
 
 - 领什么：给了 --job 只领这些；来源是 directions / fix 的每次领取都现查「人确认过的方向 + 选款里要求修改的任务」，
   新确认的批次、刚点的「修改」几秒内就开工；其余来源（巡检、手动「开始出图」）领全部就绪任务，巡检拉起的在连续运行
-  窗口关掉后只领确认过的方向和修改。领取顺序见 state.claim_job（batch.queue_order）。
+  窗口关掉后只领确认过的方向和修改。领取顺序见 state.claim_job（batch.queue_order，缺省 day_person：修改最先，
+  其余先出更早那天上传的、同一天按人轮流，见 fair_order）。
 - 什么时候退出：没活等 batch.worker_idle_seconds（前台跑的不等）；领满 --batch 个；暂停、丢主租约时工位在下一步开始前
   放下任务；跑满 batch.worker_lifetime_minutes 或 podflow.yaml / secrets.env / 引擎代码有变化（稳定 30 秒后）就交接：
   先交出主租约、拉起接班的 worker，自己只把手上这几步做完再退出，不留空档。
@@ -20,12 +21,23 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import bg, budget, directions, fixes, limits, llm, report, state, store
+from . import (
+    bg,
+    budget,
+    directions,
+    fair_order,
+    fixes,
+    limits,
+    llm,
+    report,
+    state,
+    store,
+)
 from .context import Ctx
 from .db import log_event
 from .stages.common import StageError
 from .stages.feedback import finished_batches, run_s11
-from .stages.job import advance_job, backlog_count
+from .stages.job import advance_job, backlog_count, review_backlog_limit
 from .stages.plan import plan_batch, plannable_families
 from .util import dumps, now_iso, utcnow
 
@@ -63,9 +75,11 @@ def blocked_resumable(ctx: Ctx) -> bool:
     if estimate is None:
         return False
     ok, _ = budget.can_afford(ctx.db, ctx.cfg, estimate)
-    return ok and backlog_count(ctx) < int(
-        ctx.setting("batch.review_backlog_limit", 50)
-    )
+    if not ok:
+        return False
+    limit = review_backlog_limit(ctx)
+    # 不设上限时，待选多少都不挡已经确认的方向接着出
+    return limit is None or backlog_count(ctx) < limit
 
 
 def plannable_family(ctx: Ctx) -> str | None:
@@ -159,8 +173,9 @@ class Worker:
                 else 0.0
             )
         self.idle_seconds = max(0.0, float(idle_seconds))
-        order = str(ctx.setting("batch.queue_order", "fair"))
-        self.queue_order = order if order in state.QUEUE_ORDERS else "fair"
+        order = str(ctx.setting("batch.queue_order", fair_order.ORDER))
+        self.queue_order = order if order in state.QUEUE_ORDERS else fair_order.ORDER
+        self.tz = str(ctx.setting("timezone", "Asia/Shanghai"))
         self.reload_check = bool(ctx.setting("batch.worker_reload_check", True))
         self._lock = threading.Lock()
         self._claim_lock = threading.Lock()
@@ -277,6 +292,7 @@ class Worker:
                 include_blocked=blocked_resumable(ctx),
                 job_ids=self._scope(),
                 order=self.queue_order,
+                tz=self.tz,
             )
             if job is None:
                 return None

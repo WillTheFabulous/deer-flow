@@ -59,6 +59,8 @@ PROFILE_KEYS = (
     "composition",
     "mood",
     "text_elements",
+    # 卖点（2026-11-06 起 P13 写）：这张图靠什么吸引人、裂变时不能丢的东西，P04 / P05 / P06 / P07 都看得到
+    "core_appeal",
     "harmony_rules",
     "corrections",
 )
@@ -100,6 +102,61 @@ def clean_hint(hint: str | None) -> str | None:
     if len(text) > HINT_CHARS:
         raise StageError(f"补充要求最多 {HINT_CHARS} 个字，现在 {len(text)} 个")
     return text or None
+
+
+# 画面描述里的吸引力假设（2026-11-06 起 P13 顺带写，接替单独一步的 P03）：补齐 P03 的字段形状
+HYPOTHESIS_SOURCE = "P13"
+
+
+def hypotheses_from_description(
+    desc: dict[str, Any] | None,
+) -> list[dict[str, Any]] | None:
+    """画面描述里写的吸引力假设，补成 P03 的形状（evidence_refs / alternative_explanations / missing_evidence 为空，
+    status 为 unvalidated）；描述没写（旧描述、描述关着）时为 None，由 S03 另跑 P03。"""
+    raw = ((desc or {}).get("result") or {}).get("hypotheses")
+    if not isinstance(raw, list):
+        return None
+    out = []
+    for i, h in enumerate(raw, 1):
+        if not isinstance(h, dict) or not h.get("possible_effect"):
+            continue
+        out.append(
+            {
+                "hypothesis_id": str(h.get("hypothesis_id") or f"H{i:02d}"),
+                "feature_refs": [str(r) for r in h.get("feature_refs") or []],
+                "possible_effect": str(h["possible_effect"]),
+                "evidence_refs": list(h.get("evidence_refs") or []),
+                "alternative_explanations": list(h.get("alternative_explanations") or []),
+                "missing_evidence": list(h.get("missing_evidence") or []),
+                "test_axis": str(h.get("test_axis") or ""),
+                "status": "unvalidated",
+            }
+        )
+    return out or None
+
+
+# 主题绑定（P13 的 theme_tie，2026-11-19）：单元 / 配色本身绑定的主题、季节、节日或题材，改主题叙事时要换成新主题里的对应物
+THEME_TAG_CHARS = 12
+THEME_TAGS_MAX = 4
+
+
+def theme_tags(value: Any) -> list[str]:
+    """规范化 theme_tie：只收非空字符串，去重保序，每个截到 THEME_TAG_CHARS 字、最多 THEME_TAGS_MAX 个；
+    没写、写成 null 或不是列表（旧描述）都是空列表。"""
+    if not isinstance(value, list):
+        return []
+    out: list[str] = []
+    for item in value:
+        text = " ".join(item.split())[:THEME_TAG_CHARS] if isinstance(item, str) else ""
+        if text and text not in out:
+            out.append(text)
+    return out[:THEME_TAGS_MAX]
+
+
+def palette_theme(data: dict[str, Any] | None) -> list[str]:
+    """配色的主题绑定（palette.theme_tie）：画面描述的 result 或 reference_profile 都行；没写为空列表。"""
+    palette = (data or {}).get("palette")
+    return theme_tags(palette.get("theme_tie")) if isinstance(palette, dict) else []
 
 
 def change_units(desc: dict[str, Any] | None) -> list[dict[str, Any]]:

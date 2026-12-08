@@ -96,6 +96,26 @@ def test_program_writes_are_not_human_edits(home, fake, seed_image) -> None:
     assert ctx.db.scalar("SELECT COUNT(*) FROM table_cell_log") == 0
 
 
+def test_modifier_does_not_count_the_app_bot_as_a_person() -> None:
+    """应用机器人自己也是 ou_ 开头（2026-11-10 查实）：最后修改人是它的记录算程序写的，by 为空。"""
+    item = {
+        "last_modified_by": {"id": "ou_app_bot"},
+        "last_modified_time": 1794239880000,
+    }
+    assert cells.modifier(item, frozenset({"ou_app_bot"})) == (
+        None,
+        "2026-11-09T15:58:00Z",
+    )
+    assert cells.modifier(item)[0] == "feishu:ou_app_bot"
+    assert (
+        cells.modifier({"last_modified_by": {"id": "ou_x"}}, frozenset({"ou_app_bot"}))[
+            0
+        ]
+        == "feishu:ou_x"
+    )
+    assert cells.modifier({"last_modified_by": {"id": "cli_app"}})[0] is None
+
+
 def test_row_snapshot_before_delete(home, fake, seed_image) -> None:
     ctx, asset_id = _selected(home, fake, seed_image)
     record = _selected_record(ctx, asset_id)

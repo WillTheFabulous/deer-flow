@@ -9,8 +9,18 @@ from types import SimpleNamespace
 
 import pytest
 
-from conftest import reopen, set_config
-from podflow import bg, images, maintenance, notify, store, ui
+from conftest import card_text, reopen, set_config
+from podflow import (
+    auto_retry,
+    bg,
+    digest,
+    doctor,
+    images,
+    maintenance,
+    notify,
+    store,
+    ui,
+)
 from podflow.stages import seed as seedmod
 from podflow.stages.common import (
     StageError,
@@ -135,10 +145,12 @@ def test_image_to_image_uses_the_pattern(home, fake, seed_image) -> None:
 def test_fallback_models_and_resume_after_failure(home, fake, seed_image) -> None:
     ctx = _enable(home)
     seedmod.add_seed(ctx, seed_image)
+    # 出图接口一时出错（线上 11-18 16:46 sunburst 两个调用池都超时、回 500）：停在 S01P 等再跑
     for model in ("gpt-image-2.5-flare", "gpt-image-2.5-sunburst"):
-        fake.image_modes_by_model[f"{model}+images"] = "400"
-    with pytest.raises(StageError, match="图案提取没成功"):
+        fake.image_modes_by_model[f"{model}+images"] = "503"
+    with pytest.raises(seedmod.PatternUnavailable, match="图案提取没成功"):
         seedmod.analyze(ctx, "S01")
+    assert seedmod.pattern_skip(ctx, "S01") is None
     # 停在 S01P：接入做完了，还没拆解
     seed = get_seed(ctx, "S01")
     assert seed["status"] == "ingested" and seed["latest_analysis_id"] is None
@@ -154,6 +166,72 @@ def test_fallback_models_and_resume_after_failure(home, fake, seed_image) -> Non
     extracted = out["steps"][0]
     assert extracted["model"] == "gpt-image-2.5-sunburst" and extracted["version"] == 2
     assert [a["status"] for a in extracted["attempts"]] == ["failed", "ok"]
+
+
+def test_any_outage_waits_for_a_rerun(home, fake, seed_image, capsys) -> None:
+    """一个模型被拒、另一个一时没回结果：还有希望提出来，照样停下等自动重试，不改用原图。"""
+    ctx = _enable(home)
+    seedmod.add_seed(ctx, seed_image)
+    fake.image_modes_by_model["gpt-image-2.5-flare+images"] = "400"
+    fake.image_modes_by_model["gpt-image-2.5-sunburst+images"] = "timeout"
+    err = run_error(capsys, "seed", "analyze", "S01")
+    assert err["error"] == "PatternUnavailable" and auto_retry.transient_failure(err)
+    assert seedmod.pattern_skip(ctx, "S01") is None
+    assert get_seed(ctx, "S01")["latest_analysis_id"] is None
+
+
+def test_refused_pattern_falls_back_to_the_original(
+    home, fake, seed_image, capsys
+) -> None:
+    """线上 11-18 S574：图案提取被安全系统拒绝（包在 500 里的 HTTP 400），以前拆解停在 S01P、没有候选表。
+    现在改用原图接着拆（2026-11-19 用户定），记下来之后不再提取；人手动重新提取成了就回到用图案。"""
+    ctx = _enable(home)
+    seedmod.add_seed(ctx, seed_image)
+    for model in ("gpt-image-2.5-flare", "gpt-image-2.5-sunburst"):
+        fake.image_modes_by_model[f"{model}+images"] = "400"
+    out = seedmod.analyze(ctx, "S01")
+    assert [s["stage"] for s in out["steps"]] == ["S01", "S01P", "S02", "S03", "S04"]
+    assert out["steps"][1]["skipped"] is True
+    assert out["pattern_error"].startswith(
+        "S01 图案提取没成功：gpt-image-2.5-flare HTTP 400"
+    )
+    seed = get_seed(ctx, "S01")
+    assert reference_path(ctx, seed) == seed["original_path"]
+    assert seedmod.pattern_skip(ctx, "S01")["reason"] == out["pattern_error"]
+    # 拆解只看原图一张
+    content = _user_content(fake, "P02")
+    assert sum(1 for part in content if part.get("type") == "image_url") == 1
+    # 之后再跑（自动重试续跑、重新拆解）都不再提取
+    assert seedmod.analyze(ctx, "S01")["steps"] == []
+    seedmod.analyze(ctx, "S01", reanalyze=True)
+    assert len(_extract_payloads(fake)) == 2
+
+    summary = bg.summarize("analyze", {**out, "seed_id": "S01"})
+    assert summary["pattern_error"].startswith("S01 图案提取没成功")
+    card = notify.bg_card(ctx, {"kind": "analyze", "subject": "S01"}, summary, ok=True)
+    assert "图案提取被出图模型拒绝" in card_text(card)
+    assert "（图案提取被拒，改用原图）" in card_text(
+        digest._family_card(ctx, "analyze", "S01", summary)
+    )
+    check = next(
+        c for c in doctor.run(ctx)["checks"] if c["check"].startswith("图案提取被拒")
+    )
+    assert check["ok"] and check["detail"].startswith("S01：")
+    assert (
+        run(capsys, "seed", "show", "S01")["pattern_skip"]["reason"]
+        == out["pattern_error"]
+    )
+
+    # 人手动重新提取成了：记录清掉，之后都用图案
+    fake.image_modes_by_model.clear()
+    extracted = run(capsys, "seed", "extract", "S01")
+    assert seedmod.pattern_skip(ctx, "S01") is None
+    assert run(capsys, "seed", "show", "S01")["pattern_skip"] is None
+    assert reference_path(ctx, get_seed(ctx, "S01")) == extracted["pattern_path"]
+    check = next(
+        c for c in doctor.run(ctx)["checks"] if c["check"].startswith("图案提取被拒")
+    )
+    assert check["detail"] == "没有"
 
 
 def test_restricted_reference_is_never_extracted(home, fake, seed_image) -> None:
@@ -241,6 +319,33 @@ def test_disabled_keeps_the_old_flow(home, fake, seed_image, capsys) -> None:
     assert sum(1 for part in content if part.get("type") == "image_url") == 1
     err = run_error(capsys, "seed", "extract", "S01")
     assert "图案提取关着" in err["detail"]
+
+
+def test_reanalyze_falls_back_when_refused(home, fake, seed_image) -> None:
+    """图案提取关着时拆过的老图，打开后重新拆解：提取被拒同样改用原图接着做。"""
+    ctx = reopen(home)
+    seedmod.add_seed(ctx, seed_image)
+    seedmod.analyze(ctx, "S01")
+    ctx = _enable(home)
+    for model in ("gpt-image-2.5-flare", "gpt-image-2.5-sunburst"):
+        fake.image_modes_by_model[f"{model}+images"] = "400"
+    out = seedmod.analyze(ctx, "S01", reanalyze=True)
+    assert out["reanalyzed"] is True and out["steps"][0]["stage"] == "S01P"
+    assert out["steps"][0]["skipped"] is True and out["pattern_error"]
+    assert [s["stage"] for s in out["steps"]][-1] == "S04"
+    assert seedmod.pattern_skip(ctx, "S01")
+
+
+def test_purge_removes_the_skip_record(home, fake, seed_image) -> None:
+    ctx = _enable(home)
+    seedmod.add_seed(ctx, seed_image)
+    for model in ("gpt-image-2.5-flare", "gpt-image-2.5-sunburst"):
+        fake.image_modes_by_model[f"{model}+images"] = "400"
+    seedmod.analyze(ctx, "S01")
+    assert seedmod.pattern_skip(ctx, "S01")
+    maintenance.purge_old(ctx, seeds=["S01"], by="tester")
+    assert ctx.db.scalar("SELECT COUNT(*) FROM seed_pattern_skips") == 0
+    assert ctx.db.scalar("SELECT COUNT(*) FROM seeds") == 0
 
 
 def test_purge_removes_the_pattern(home, fake, seed_image) -> None:

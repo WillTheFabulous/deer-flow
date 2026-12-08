@@ -254,6 +254,10 @@ def test_listing_order_moves_size_chart_to_third() -> None:
         PLAN_IDS[7],
         PLAN_IDS[8],
     ]
+    # mooya 11-04 起新包 05 沙发搭毯在前，旧包可能 04 在前：两种先后都放行
+    flipped = [files[1], files[0], *files[2:]]
+    assert temu_assets.slot_problems(flipped) == []
+    assert temu_assets.main_kind({"files": [{"plan_id": flipped[0]["plan_id"]}]}) == "沙发搭毯"
     # 04 / 05 不在前两位、少一张、尺码图不在最后：都不自动上
     swapped = [files[2], *files[:2], *files[3:]]
     assert any("第 1–2 张" in p for p in temu_assets.slot_problems(swapped))

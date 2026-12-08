@@ -23,7 +23,7 @@ from .config import ConfigError
 from .context import Ctx
 from .db import log_event
 from .stages.common import StageError
-from .util import now_iso
+from .util import iso, now_iso, parse_iso, utcnow
 
 PREFIX_RE = re.compile(r"^[A-Za-z]{1,6}$")
 KEY_RE = re.compile(r"^[a-z][a-z0-9_]{0,15}$")
@@ -200,10 +200,24 @@ def _seed_of(ctx: Ctx, asset_id: str) -> str:
     return seed
 
 
+def chosen_moment(at: str | None) -> str:
+    """选中时刻：给了人勾的时刻（犹豫期定下来的款）就用它，统一写法、不晚于现在；没给是现在。"""
+    when = parse_iso(at) if at else None
+    now = utcnow()
+    return iso(min(when, now)) if when is not None and when.tzinfo is not None else iso(now)
+
+
 def choose(
-    ctx: Ctx, asset_id: str, store_keys: list[str], *, by: str, source: str = "table"
+    ctx: Ctx,
+    asset_id: str,
+    store_keys: list[str],
+    *,
+    by: str,
+    source: str = "table",
+    at: str | None = None,
 ) -> list[str]:
-    """这一款要上这几家店（只加不减，已经有的不动）。返回新加的店铺 key。"""
+    """这一款要上这几家店（只加不减，已经有的不动）。返回新加的店铺 key。at 是人勾的时刻（犹豫期过了才定下来的款，
+    chosen_at 记勾的那一刻，仪表盘按它分日子）；不给就是现在。"""
     known = {s.key for s in all_stores(ctx)}
     keys = [k for k in dict.fromkeys(store_keys) if k in known]
     if not keys:
@@ -211,6 +225,7 @@ def choose(
     seed_id = _seed_of(ctx, asset_id)
     added: list[str] = []
     now = now_iso()
+    chosen = chosen_moment(at)
     with ctx.db.tx() as conn:
         for key in keys:
             old = conn.execute(
@@ -223,13 +238,13 @@ def choose(
                 conn.execute(
                     "UPDATE store_listings SET state = ?, chosen_by = ?, chosen_at = ?, source = ?,"
                     " updated_at = ? WHERE asset_id = ? AND store_key = ?",
-                    (STATE_CHOSEN, by, now, source, now, asset_id, key),
+                    (STATE_CHOSEN, by, chosen, source, now, asset_id, key),
                 )
             else:
                 conn.execute(
                     "INSERT INTO store_listings(asset_id, store_key, seed_id, state, chosen_by, chosen_at,"
                     " source, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (asset_id, key, seed_id, STATE_CHOSEN, by, now, source, now, now),
+                    (asset_id, key, seed_id, STATE_CHOSEN, by, chosen, source, now, now),
                 )
             added.append(key)
             trace.record(

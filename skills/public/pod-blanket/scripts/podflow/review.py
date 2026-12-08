@@ -345,6 +345,115 @@ def decide(
     }
 
 
+def withdraw(
+    ctx: Ctx, asset_id: str, *, by: str, note: str, source: str = "table"
+) -> str | None:
+    """已经选中的款撤回成没选中（2026-11-03：候选表里把它的店铺全去掉了）：最近一条选款待审的决定改成 rejected、
+    素材的 human_decision 跟着改，记事件和轨迹。候选表、「选中的款」由调用方和下一次表格同步跟着改。
+    不是选中的返回 None，否则返回改的那条待审（没有待审记录时为空字符串）。"""
+    with ctx.db.tx() as conn:
+        asset = conn.execute(
+            "SELECT human_decision FROM assets WHERE asset_id = ?", (asset_id,)
+        ).fetchone()
+        if not asset or asset["human_decision"] != "approved":
+            return None
+        review = conn.execute(
+            "SELECT review_id FROM reviews WHERE subject_type = 'asset_selection' AND subject_id = ?"
+            " AND status = 'decided' ORDER BY created_at DESC, review_id DESC LIMIT 1",
+            (asset_id,),
+        ).fetchone()
+        now = now_iso()
+        if review:
+            conn.execute(
+                "UPDATE reviews SET decision = 'rejected', decided_by = ?, decided_at = ?, note = ? WHERE review_id = ?",
+                (by, now, note, review["review_id"]),
+            )
+        conn.execute(
+            "UPDATE assets SET human_decision = 'rejected', updated_at = ? WHERE asset_id = ?",
+            (now, asset_id),
+        )
+        review_id = review["review_id"] if review else ""
+        log_event(
+            conn,
+            asset_id,
+            "selection_withdrawn",
+            {"review_id": review_id, "by": by, "note": note},
+        )
+        trace.record(
+            conn,
+            asset_id,
+            "select",
+            frm="approved",
+            to="rejected",
+            actor=by,
+            source=source,
+            reason=note,
+            payload={"review_id": review_id},
+        )
+    return review_id
+
+
+def reinstate(
+    ctx: Ctx,
+    asset_id: str,
+    *,
+    review_id: str,
+    decided_by: str,
+    decided_at: str,
+    note: str,
+    by: str,
+    reason: str,
+) -> bool:
+    """撤回成没选中的款改回选中（2026-11-10，`review restore`：程序把它误当成人去掉了全部店铺）：那条选款待审的决定改回
+    approved、确认人和时间用当初的，素材 human_decision 跟着改，记事件和轨迹（轨迹的操作人是做修复的 by）。
+    不是没选中的返回 False。候选表、「选中的款」由调用方和下一次表格同步跟着改。"""
+    with ctx.db.tx() as conn:
+        asset = conn.execute(
+            "SELECT human_decision FROM assets WHERE asset_id = ?", (asset_id,)
+        ).fetchone()
+        if not asset or asset["human_decision"] != "rejected":
+            return False
+        now = now_iso()
+        if review_id:
+            conn.execute(
+                "UPDATE reviews SET decision = 'approved', decided_by = ?, decided_at = ?, note = ?"
+                " WHERE review_id = ? AND subject_id = ?",
+                (decided_by, decided_at, note, review_id, asset_id),
+            )
+        conn.execute(
+            "UPDATE assets SET human_decision = 'approved', updated_at = ? WHERE asset_id = ?",
+            (now, asset_id),
+        )
+        log_event(
+            conn,
+            asset_id,
+            "selection_restored",
+            {
+                "review_id": review_id,
+                "by": by,
+                "decided_by": decided_by,
+                "decided_at": decided_at,
+                "reason": reason,
+            },
+        )
+        trace.record(
+            conn,
+            asset_id,
+            "select",
+            frm="rejected",
+            to="approved",
+            actor=by,
+            source="repair",
+            reason=reason,
+            payload={
+                "review_id": review_id,
+                "decided_by": decided_by,
+                "decided_at": decided_at,
+            },
+        )
+    return True
+
+
 def requeue_asset(
     ctx: Ctx, asset_id: str, stage: str, *, by: str, note: str
 ) -> dict[str, Any]:

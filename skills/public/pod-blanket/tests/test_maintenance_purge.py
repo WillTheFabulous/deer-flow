@@ -133,11 +133,18 @@ def test_purge_removes_old_rows_files_and_table_rows_but_keeps_the_new_round(
     new_variants = _ids(
         ctx, f"SELECT variant_id FROM variants WHERE batch_id = '{new_batch}'"
     )
+    # 二次大变化底图检查（P19，2026-11-19）的缓存跟着图删
+    with ctx.db.tx() as conn:
+        conn.execute(
+            "INSERT INTO base_checks(asset_id, variant_id, verdict, created_at) VALUES(?, ?, 'pass', ?)",
+            (old_assets[0], old_variants[0], now_iso()),
+        )
 
     out = maintenance.purge_old(
         ctx, family_id="F01", keep_version=2, seeds=["S02"], by="tester"
     )
     assert out["dry_run"] is False
+    assert ctx.db.scalar("SELECT COUNT(*) FROM base_checks") == 0
     assert out["table"] == {"deleted": 1, "errors": []} and not fake.bitable_records
     assert out["files"]["errors"] == [] and out["files"]["objects"] > 0
 

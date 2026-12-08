@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "P17 规格比例判定 result",
+  "type": "object",
+  "required": ["method", "anchor_x", "anchor_y", "reason"],
+  "properties": {
+    "method": {"type": "string", "enum": ["stretch", "crop"], "description": "stretch 拉伸（不丢内容）/ crop 裁切（保持图形比例）"},
+    "anchor_x": {"type": "string", "enum": ["left", "center", "right"], "description": "裁宽度时保留哪一边；拉伸写 center"},
+    "anchor_y": {"type": "string", "enum": ["top", "center", "bottom"], "description": "裁高度时保留哪一边；拉伸写 center"},
+    "has_border": {"type": "boolean", "description": "有没有边框或沿四边的完整装饰"},
+    "edge_content": {"type": "boolean", "description": "要被裁的两边贴边处有没有不能丢的内容"},
+    "reason": {"type": "string", "minLength": 1, "maxLength": 120, "description": "一句话依据，不超过 60 个字"}
+  }
+}
