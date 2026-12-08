@@ -2940,7 +2940,8 @@ blob_storage:
 # Controls whether the HTTP gateway exposes custom-agent SOUL/USER.md management.
 # Keep this disabled unless the gateway is behind a trusted authenticated admin boundary.
 agents_api:
-  enabled: false
+  enabled: true   # Fork（2026-12-07）：网页里选 pod-blanket 人设对话要它。都要登录、自助注册关着；成员在网页改人设只会在
+                  # 本人目录生成一份覆盖（他的飞书对话也跟着用这份，之后重装的人设他收不到），删除碰不到全局人设。关掉改回 false
 
 # ============================================================================
 # Skill Self-Evolution Configuration
@@ -3386,6 +3387,9 @@ channels:
     enabled: true
     app_id: $FEISHU_APP_ID
     app_secret: $FEISHU_APP_SECRET
+    # Fork：飞书默认人设 pod-blanket（没切过人设的会话扔图直接进裂变）；/agent default 切回通用助手
+    session:
+      assistant_id: pod-blanket
 
   wechat:
     enabled: false
@@ -3911,3 +3915,19 @@ auth:
 #                                         # also match a host-owned table name.
 #     config:
 #       label: example                    # extension-private values, if any
+
+# Fork（2026-12-07）：POD 网页端（feature-plans/pod-web-console）。代码在 backend/app/channels/fork/pod_web/，
+# 不是装出来的包，不经 deerflow extensions 管理；网关重启后生效，加载失败只记诊断、网关照常启动。
+# config 下的值见 pod_web/settings.py：网页发起的 podctl 同时几个、只读卡片缓存几秒、网关内存实占到多少拒绝网页请求、
+# 推送图片本机缓存上限（MB）。改了要重启网关。
+plugins:
+  - name: pod-web
+    use: app.channels.fork.pod_web:install
+    enabled: true
+    config:
+      enabled: true
+      podctl_concurrency: 2
+      podctl_timeout_seconds: 90   # 任务列表 / 历史任务这类视图引擎要跑 30 秒上下（2026-12-07 实测），飞书那边是 30 秒
+      cache_seconds: 60           # 只读卡片缓存；网页上的写操作会清空，飞书那边的改动最多晚一分钟
+      memory_reject_ratio: 0.85
+      image_cache_mb: 300

@@ -4,7 +4,7 @@
 - ChannelStore 扩展字段：工作目录 / 人设 / 模型 / 多会话注册表 / open_id 映射，以及 set_thread_id 合并写
 - 记忆视图与流式进度的纯函数
 - ForkChannelManager：/repo /model /agent /sessions /memory /status /help、人设钉线程与兼容旧线程、流式进度
-- ForkFeishuChannel：卡片构建、裸命令回卡片、卡片回调、机器人菜单、失败通知卡片、绑定身份与未绑定门禁
+- ForkFeishuChannel：卡片构建、裸命令回卡片、卡片回调、机器人菜单、失败通知卡片、绑定身份与未绑定门禁、多图合并与下载
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from app.channels.fork import feishu as fork_feishu
+from app.channels.fork import inbound_batch
 from app.channels.fork import manager as fork_manager
 from app.channels.fork.feishu import (
     CardActionContext,
@@ -1058,3 +1059,138 @@ class TestFeishuBotMenu:
         calls_before = channel._publish_synthetic_command.call_count
         channel._on_bot_menu(self._menu("UNKNOWN"))
         assert channel._publish_synthetic_command.call_count == calls_before
+
+
+def _image_event(image_key: str, message_id: str, *, root_id: str | None = None) -> MagicMock:
+    event = MagicMock()
+    event.event.message.chat_id = "chat-1"
+    event.event.message.message_id = message_id
+    event.event.message.chat_type = "p2p"
+    event.event.message.root_id = root_id
+    event.event.message.parent_id = None
+    event.event.message.thread_id = None
+    event.event.message.content = json.dumps({"image_key": image_key})
+    event.event.sender.sender_id.open_id = "ou_x"
+    return event
+
+
+class TestFeishuInboundBatch:
+    """电脑版飞书一次发多张图 = 多条单图消息：按停顿合并成一条，每张图用自己那条消息的编号下载。"""
+
+    @staticmethod
+    def _channel() -> ForkFeishuChannel:
+        channel = ForkFeishuChannel(MessageBus(), config={"app_id": "a", "app_secret": "s"})
+        channel._add_reaction = AsyncMock()
+        channel._ensure_running_card_started = MagicMock()
+        return channel
+
+    @staticmethod
+    def _clocked(monkeypatch) -> tuple[ForkFeishuChannel, list[float]]:
+        clock = [1000.0]
+        monkeypatch.setattr(inbound_batch, "time", SimpleNamespace(time=lambda: clock[0]))
+        channel = TestFeishuInboundBatch._channel()
+        channel._schedule_batch_flush = MagicMock()
+        channel._schedule_prepare_inbound = MagicMock()
+        return channel, clock
+
+    def test_images_with_short_pauses_join_one_batch(self, monkeypatch):
+        channel, clock = self._clocked(monkeypatch)
+
+        for n in range(1, 6):
+            channel._on_message(_image_event(f"img_{n}", f"om-{n}"))
+            clock[0] += 0.4
+
+        (batch,) = channel._pending_inbound_batches.values()
+        inbound = batch["inbound"]
+        assert [f["message_id"] for f in inbound.files] == ["om-1", "om-2", "om-3", "om-4", "om-5"]
+        assert [f["image_key"] for f in inbound.files] == ["img_1", "img_2", "img_3", "img_4", "img_5"]
+        assert inbound.metadata["batched_message_ids"] == ["om-1", "om-2", "om-3", "om-4", "om-5"]
+        assert inbound.text == "\n\n".join(["[image]"] * 5)
+        channel._schedule_batch_flush.assert_called_once_with(("chat-1", "ou_x"), "om-1")
+        channel._schedule_prepare_inbound.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("limits", "gaps", "first_batch"),
+        [
+            ({}, [0.4, 3.0], ["om-1", "om-2"]),
+            ({"FORK_INBOUND_BATCH_MAX_FILES": 2}, [0.1, 0.1], ["om-1", "om-2"]),
+            ({"FORK_INBOUND_BATCH_MAX_SPAN_SECONDS": 1.0}, [0.6, 0.6], ["om-1", "om-2"]),
+        ],
+        ids=["pause", "max_files", "max_span"],
+    )
+    def test_long_pause_or_full_batch_hands_over_and_starts_new(self, monkeypatch, limits, gaps, first_batch):
+        for name, value in limits.items():
+            monkeypatch.setattr(inbound_batch, name, value)
+        channel, clock = self._clocked(monkeypatch)
+
+        channel._on_message(_image_event("img_1", "om-1"))
+        for n, gap in enumerate(gaps, start=2):
+            clock[0] += gap
+            channel._on_message(_image_event(f"img_{n}", f"om-{n}"))
+
+        channel._schedule_prepare_inbound.assert_called_once()
+        anchor, handed = channel._schedule_prepare_inbound.call_args.args
+        assert anchor == "om-1"
+        assert channel._schedule_prepare_inbound.call_args.kwargs["source_message_ids"] == first_batch
+        assert [f["message_id"] for f in handed.files] == first_batch
+        (batch,) = channel._pending_inbound_batches.values()
+        assert batch["anchor_message_id"] == "om-3" and batch["message_ids"] == ["om-3"]
+
+    def test_batch_is_published_once_after_the_pause(self, monkeypatch):
+        monkeypatch.setattr(inbound_batch, "FORK_INBOUND_BATCH_QUIET_SECONDS", 0.25)
+        message_ids = [f"om-{n}" for n in range(1, 5)]
+
+        async def go():
+            channel = self._channel()
+            channel._main_loop = asyncio.get_running_loop()
+            for n, message_id in enumerate(message_ids, start=1):
+                channel._on_message(_image_event(f"img_{n}", message_id))
+                await asyncio.sleep(0.1)
+
+            inbound = await asyncio.wait_for(channel.bus.get_inbound(), timeout=2.0)
+            await asyncio.sleep(0.4)
+            with pytest.raises(asyncio.QueueEmpty):
+                channel.bus.get_inbound_nowait()
+            return channel, inbound
+
+        channel, inbound = _run(go())
+        assert inbound.thread_ts == "om-1"
+        assert [f["message_id"] for f in inbound.files] == message_ids
+        assert channel._pending_inbound_batches == {}
+        channel._ensure_running_card_started.assert_called_once()
+        assert [c.args for c in channel._add_reaction.call_args_list] == [(message_id, "OK") for message_id in message_ids]
+
+    def test_each_image_downloads_with_its_own_message_id(self):
+        channel = self._channel()
+
+        async def fake_download(message_id, resource_key, kind, thread_id, *, user_id=None):
+            return "Failed to obtain the [image]" if resource_key == "img_2" else f"/mnt/user-data/uploads/{resource_key}.png"
+
+        channel._receive_single_file = AsyncMock(side_effect=fake_download)
+        files = [{"image_key": f"img_{n}", "message_id": f"om-{n}"} for n in (1, 2, 3)]
+        inbound = InboundMessage(channel_name="feishu", chat_id="chat-1", user_id="ou_x", text="[image]\n\n[image]\n\n[image]", thread_ts="om-1", files=files)
+
+        result = _run(channel.receive_file(inbound, "t1", user_id="u1"))
+
+        assert [c.args[:3] for c in channel._receive_single_file.call_args_list] == [("om-1", "img_1", "image"), ("om-2", "img_2", "image"), ("om-3", "img_3", "image")]
+        assert result.text == "/mnt/user-data/uploads/img_1.png\n\n[第 2 张图片没收到（下载失败或超过 20MB），请重发]\n\n/mnt/user-data/uploads/img_3.png"
+
+    def test_rich_text_images_use_the_message_itself(self):
+        channel = self._channel()
+        channel._receive_single_file = AsyncMock(side_effect=["/mnt/user-data/uploads/a.png", "Failed to obtain the [file]"])
+        files = [{"image_key": "img_a"}, {"file_key": "file_b"}]
+        inbound = InboundMessage(channel_name="feishu", chat_id="chat-1", user_id="ou_x", text="看看 [image] [file]", thread_ts="om-post", files=files)
+
+        result = _run(channel.receive_file(inbound, "t1"))
+
+        assert [c.args[0] for c in channel._receive_single_file.call_args_list] == ["om-post", "om-post"]
+        assert result.text == "看看 /mnt/user-data/uploads/a.png [文件没收到（下载失败或超过 20MB），请重发]"
+
+    def test_reply_with_image_is_not_batched(self):
+        channel = self._channel()
+        channel._schedule_prepare_inbound = MagicMock()
+
+        channel._on_message(_image_event("img_1", "om-reply", root_id="om-root"))
+
+        channel._schedule_prepare_inbound.assert_called_once()
+        assert channel._pending_inbound_batches == {}

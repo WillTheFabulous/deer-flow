@@ -13,23 +13,38 @@
 #   - 装上游的 postgres extra（psycopg）：pod-blanket 的业务库在 Mooya 的 Postgres 上。
 #     构建参数与运行时的 UV_EXTRAS 必须一致：启动时 dev-entrypoint 按它 `uv sync --locked`，
 #     镜像里没装的 extra 会在启动时去 PyPI 下载（宿主机直连基本不通）。改了要 rebuild-dev.sh --reset-venv。
-#   - 前端默认不启动（2026-10-31）：Next.js 开发服务器常驻 5–9G 内存，飞书机器人、POD 流水线都不依赖它。
-#     要用网页时 `... --profile web up -d --no-build frontend`，用完 `... stop frontend`；
-#     nginx 每次请求才解析前端地址，前端停着时 /api/* 照常转发，网页 502。
-#   - gateway 内存上限 6G（峰值约 4.5G，含 podctl 拉起的出图 worker）。
+#   - 前端常驻生产模式（2026-12-07）：不跑 Next.js 开发服务器（常驻 5–9G，10-31 起因此停过），改成 next start，
+#     实测常驻约 0.1–0.2G，上限 1G。构建产物 frontend/.next 由 scripts/fork/build-frontend.sh 在限内存的一次性容器里生成，
+#     改了 frontend/ 源码要重新跑它（它会重启前端容器）。nginx 只依赖 gateway：前端停着时 /api/* 照常转发，网页 502。
+#   - gateway 内存上限 7G（2026-11-30 由 6G 提上来：常驻约 2.1–2.8G，拆解每个约 0.45G、同时最多 8 个，
+#     对话框规格图每个约 0.2G、同时最多 3 个，引擎按内存实占放行，见 pod-blanket memguard.py）。
+#     11-29 一次 26 个拆解把 6G 吃满，网关 worker 被 OOM 杀掉。改了线上要 `docker update --memory 7g deer-flow-gateway`。
+#   - gateway 开 init（2026-11-11）：podctl 后台任务以新会话拉起，父进程退出后过继给 1 号进程；
+#     上游 dev-entrypoint 让 uv 当 1 号，它不回收孤儿，12 天攒了约 6800 个僵尸。改了要 force-recreate gateway。
 #
 # 新增项目根目录时三处必须一致：这里的 bind、config.yaml sandbox.mounts、然后 force-recreate gateway。
 services:
   frontend:
-    profiles: ["web"]
+    command: ["sh", "-c", "cd frontend && exec ./node_modules/.bin/next start --port 3000 > /app/logs/frontend.log 2>&1"]
+    environment:
+      - NODE_ENV=production
+      - NODE_OPTIONS=--max-old-space-size=768
+      - NEXT_TELEMETRY_DISABLED=1
+    volumes:
+      - ../frontend/.next:/app/frontend/.next
+    deploy:
+      resources:
+        limits:
+          memory: 1G
   nginx:
     depends_on: !override
       - gateway
   gateway:
+    init: true
     deploy:
       resources:
         limits:
-          memory: 6G
+          memory: 7G
     build:
       args:
         UV_EXTRAS: postgres

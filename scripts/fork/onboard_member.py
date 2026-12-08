@@ -1,4 +1,4 @@
-"""Fork：不经网页开通团队成员（2026-10-31 起 deer-flow 前端默认不启动）。
+"""Fork：不经网页开通团队成员（自助注册关着）。
 
 在 gateway 容器里跑，直接连主库（与网关同一份 config.yaml）：
 
@@ -7,23 +7,29 @@
 
 - ``add --email``：建普通账号（不设密码，只走飞书），接着给一个飞书连接码。
 - ``code --email``：给已有账号再要一个连接码（码过期了，或要在某个群里绑定）。
-- ``list``：列出所有账号和各自绑着的飞书会话数。
+- ``web --email [--reset]``：给账号开网页登录（2026-12-07，网页端 POD 用）：设一个一次性初始密码、首次登录强制到
+  /setup 改密码（邮箱可以照填原来的）。密码不打印，追加写进数据目录的 ``member_web_credentials.txt``（600），
+  一人一行，发给本人后删掉那一行。已经能网页登录的要加 ``--reset`` 才重置（旧密码和已登录的网页会话随之失效）。
+- ``list``：列出所有账号、各自绑着的飞书会话数、能不能网页登录。
 
 连接码与网页「设置 → 连接飞书」是同一套（``channel_connections._create_state``）：一次性、10 分钟有效、
 每人最多 5 个没用掉的码。成员在机器人单聊里（群里就 @机器人）发 ``/connect <码>`` 就绑定上。
-以后要给某人开网页登录：临时起前端，再用上游 ``python -m app.gateway.auth.reset_admin --email <邮箱>`` 设密码。
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import os
+import secrets
 import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 PROVIDER = "feishu"
+WEB_CREDENTIALS_FILENAME = "member_web_credentials.txt"
 
 
 class MemberError(RuntimeError):
@@ -73,6 +79,39 @@ async def add_member(session_factory: Any, email: str) -> dict[str, Any]:
     return {"created": True, **await issue_code(session_factory, user.email)}
 
 
+def write_web_credentials(base_dir: Path, email: str, password: str) -> Path:
+    """一人一行追加进 600 的凭证文件（上游 credential_file 每次覆盖，几个人一起开通会只剩最后一个）。"""
+    target = base_dir / WEB_CREDENTIALS_FILENAME
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+        if fh.tell() == 0:
+            fh.write("# 成员网页登录的初始密码（onboard_member.py web）：发给本人后删掉那一行；首次登录会要求改密码，邮箱照填原来的\n")
+        fh.write(f"{datetime.now().astimezone():%Y-%m-%d %H:%M%z}  {email}  {password}\n")
+    os.chmod(target, 0o600)
+    return target.resolve()
+
+
+async def enable_web(session_factory: Any, email: str, *, reset: bool = False, base_dir: Path | None = None) -> dict[str, Any]:
+    from app.gateway.auth.password import hash_password
+    from app.gateway.auth.repositories.sqlite import SQLiteUserRepository
+    from deerflow.config.paths import get_paths
+
+    repo = SQLiteUserRepository(session_factory)
+    user = await repo.get_user_by_email(email.strip())
+    if user is None:
+        raise MemberError(f"没有账号 {email.strip()}：新成员先用 add")
+    if user.password_hash and not reset:
+        raise MemberError(f"{user.email} 已经能网页登录：要重置密码加 --reset")
+    password = secrets.token_urlsafe(12)
+    user.password_hash = hash_password(password)
+    user.token_version += 1
+    user.needs_setup = True
+    await repo.update_user(user)
+    path = write_web_credentials(base_dir or get_paths().base_dir, user.email, password)
+    return {"email": user.email, "credentials": path, "reset": reset}
+
+
 async def list_members(session_factory: Any) -> list[dict[str, Any]]:
     from app.gateway.auth.repositories.sqlite import SQLiteUserRepository
     from deerflow.persistence.channel_connections.sql import ChannelConnectionRepository
@@ -117,6 +156,11 @@ async def _run(args: argparse.Namespace) -> int:
                 web = "可网页登录" if row["web_login"] else "只走飞书"
                 print(f"{row['email']:40s} {row['role']:6s} 飞书绑定 {row['feishu']}  {web}")
             return 0
+        if args.cmd == "web":
+            result = await enable_web(session_factory, args.email, reset=args.reset)
+            print(f"已{'重置' if result['reset'] else '开通'} {result['email']} 的网页登录：初始密码在 {result['credentials']}（600，没有打印出来）")
+            print("发给本人后删掉那一行；他首次登录会被带到 /setup 改密码（邮箱照填原来的）。")
+            return 0
         fn = add_member if args.cmd == "add" else issue_code
         _print_code(await fn(session_factory, args.email))
         return 0
@@ -132,7 +176,10 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("add", help="建普通账号并给一个飞书连接码").add_argument("--email", required=True)
     sub.add_parser("code", help="给已有账号再要一个飞书连接码").add_argument("--email", required=True)
-    sub.add_parser("list", help="列出账号和飞书绑定数")
+    web = sub.add_parser("web", help="给账号开网页登录（一次性初始密码写进 600 文件，首次登录强制改密码）")
+    web.add_argument("--email", required=True)
+    web.add_argument("--reset", action="store_true", help="已经能网页登录的也重置密码")
+    sub.add_parser("list", help="列出账号、飞书绑定数和能不能网页登录")
     return parser.parse_args(argv)
 
 

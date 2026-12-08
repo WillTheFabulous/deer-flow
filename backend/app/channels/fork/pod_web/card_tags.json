@@ -1,0 +1,19 @@
+{
+  "comment": "网页卡片渲染器（fork/pod-web-ui/src/card）认得的飞书卡片元素；Python 测试扫描飞书工作台和引擎推送卡片用到的元素，必须都在这里",
+  "tags": [
+    "action",
+    "button",
+    "checker",
+    "column",
+    "column_set",
+    "fallback_text",
+    "form",
+    "hr",
+    "img",
+    "input",
+    "lark_md",
+    "markdown",
+    "note",
+    "plain_text"
+  ]
+}

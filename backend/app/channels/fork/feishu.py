@@ -11,6 +11,8 @@
 - 启用 channel_connections 后，卡片与合成命令按绑定身份解析人设 / 记忆 / 当前会话（与 manager 的运行身份一致）；
   要求绑定而未绑定时只回绑定提示。
 - 运行卡片正文上方渲染 todos / 子任务进度；子任务失败另发红头通知卡片。
+- 一次发多张图：按停顿合并成一条消息、每张图用自己那条消息的编号下载（inbound_batch.FeishuInboundBatchMixin）。
+- POD 单聊只发图：网关直接登记、拉起后台拆解，不经过人设（pod_intake.PodImageIntakeMixin）。
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ from typing import Any
 
 from app.channels.commands import strip_leading_mentions
 from app.channels.feishu import FeishuChannel
+from app.channels.fork.inbound_batch import FeishuInboundBatchMixin
 from app.channels.fork.manager import (
     BOT_MENU_SOURCE,
     CARD_ACTION_SOURCE,
@@ -34,7 +37,8 @@ from app.channels.fork.manager import (
 )
 from app.channels.fork.memory_view import MEMORY_SCOPES, render_memory
 from app.channels.fork.personas import DEFAULT_PERSONA, DEFAULT_PERSONA_LABEL, list_personas, persona_label
-from app.channels.fork.pod_cards import POD_CARD_ACTIONS, POD_CARD_KIND, PodCardsMixin
+from app.channels.fork.pod_cards import POD_CARD_ACTIONS, POD_CARD_KIND, QUICK_QUEUE_GROUP, PodCardsMixin
+from app.channels.fork.pod_intake import PodImageIntakeMixin
 from app.channels.fork.progress import NOTIFICATION_METADATA_KEY, PROGRESS_STEPS_KEY, PROGRESS_TODOS_KEY, render_progress_block
 from app.channels.fork.workdir import list_project_workdirs, normalize_workdir
 from app.channels.manager import _auth_disabled_owner_user_id, _channel_storage_user_id
@@ -256,7 +260,7 @@ def build_notification_card(text: str, *, title: str = "子任务执行失败") 
     return json.dumps(_card(title, [_markdown(text)], template="red"))
 
 
-class ForkFeishuChannel(PodCardsMixin, FeishuChannel):
+class ForkFeishuChannel(PodImageIntakeMixin, FeishuInboundBatchMixin, PodCardsMixin, FeishuChannel):
     """fork 的飞书渠道；未覆盖的行为与上游 FeishuChannel 完全一致。"""
 
     # -- 生命周期 -------------------------------------------------------------
@@ -429,6 +433,20 @@ class ForkFeishuChannel(PodCardsMixin, FeishuChannel):
         await self._send_interactive(await self._card_or_binding_hint(kind, chat_id, open_id), reply_to=msg_id)
         logger.info("[Feishu] %s card sent: chat_id=%s", kind, chat_id)
 
+    async def _reply_pod_quick(self, msg_id: str, chat_id: str, open_id: str | None, quick: tuple[str, str]) -> None:
+        """POD 快捷查询（只发编号 /「规格图 货号」/「销量」/「排队」）的回复：单聊没绑定给绑定提示，否则由引擎出卡片。
+        群里 @机器人 问排队不查绑定（群里要单独再绑一次）：引擎只认推送群（--chat），别的群回一句话。"""
+        if quick[0] == QUICK_QUEUE_GROUP:
+            card: dict[str, Any] | str = await self._pod_quick_card(open_id, quick, chat_id=chat_id)
+        else:
+            identity = await self._resolve_identity(chat_id, open_id)
+            if identity.blocked:
+                card = self._build_card_content(_BINDING_REQUIRED_TEXT)
+            else:
+                card = await self._pod_quick_card(open_id, quick)
+        await self._send_interactive(card, reply_to=msg_id)
+        logger.info("[Feishu] pod %s reply sent: chat_id=%s ref=%s", quick[0], chat_id, quick[1])
+
     async def _create_card_of_kind(self, chat_id: str | None, open_id: str | None, kind: str) -> None:
         await self._send_interactive(await self._card_or_binding_hint(kind, chat_id, open_id), chat_id=chat_id, open_id=open_id)
         logger.info("[Feishu] %s card created: chat_id=%s open_id=%s", kind, chat_id, open_id)
@@ -463,9 +481,24 @@ class ForkFeishuChannel(PodCardsMixin, FeishuChannel):
         text = content.get("text") if isinstance(content, dict) else None
         if not isinstance(text, str):
             return False
-        kind = _CARD_COMMANDS.get(strip_leading_mentions(text.strip()).strip().lower())
+        stripped = strip_leading_mentions(text.strip()).strip()
+        kind = _CARD_COMMANDS.get(stripped.lower())
         if kind is None:
-            return False
+            # POD 单聊里只发一个编号、「规格图 货号」「销量」「排队」：直接回查询卡片，不经过人设；群里只认 @机器人「排队」
+            # （pod_cards._pod_quick_command）
+            parent_id = self._non_empty_str(getattr(message, "parent_id", None))
+            quick = self._pod_quick_command(
+                chat_id,
+                open_id,
+                stripped,
+                parent_id=parent_id,
+                chat_type=self._non_empty_str(getattr(message, "chat_type", None)),
+                mentioned=stripped != text.strip(),
+            )
+            if quick is None:
+                return False
+            self._schedule(self._reply_pod_quick(msg_id, chat_id, open_id, quick), name="pod_quick", msg_id=msg_id)
+            return True
         self._schedule(self._reply_card_of_kind(msg_id, chat_id, open_id, kind), name=f"send_{kind}_card", msg_id=msg_id)
         return True
 

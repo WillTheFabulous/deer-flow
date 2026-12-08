@@ -1,0 +1,19 @@
+{
+  "name": "deer-flow-pod-web-ui",
+  "private": true,
+  "type": "module",
+  "description": "Fork：POD 网页端插件的前端（Preact + TypeScript），产物在 backend/app/channels/fork/pod_web/static。用 scripts/fork/build-pod-web.sh 构建",
+  "scripts": {
+    "build": "node build.mjs",
+    "check": "tsc --noEmit",
+    "test": "node build.mjs --test"
+  },
+  "dependencies": {
+    "preact": "10.29.8"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "esbuild": "0.27.7",
+    "typescript": "5.9.3"
+  }
+}

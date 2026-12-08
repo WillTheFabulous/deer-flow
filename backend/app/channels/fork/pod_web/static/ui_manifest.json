@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "entry": "dist/index.mjs",
+  "files": [
+    "dist/index.mjs"
+  ]
+}

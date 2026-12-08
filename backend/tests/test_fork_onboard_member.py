@@ -116,6 +116,46 @@ def test_list_counts_only_live_feishu_bindings(tmp_path: Path):
     assert rows["fresh@example.com"]["web_login"] is False
 
 
+def test_web_sets_a_one_time_password_and_forces_setup(tmp_path: Path):
+    from app.gateway.auth.password import verify_password
+    from app.gateway.auth.repositories.sqlite import SQLiteUserRepository
+
+    async def body(sf):
+        created = await onboard.add_member(sf, "web@example.com")
+        before = await SQLiteUserRepository(sf).get_user_by_email("web@example.com")
+        result = await onboard.enable_web(sf, " web@example.com ", base_dir=tmp_path / "home")
+        after = await SQLiteUserRepository(sf).get_user_by_email("web@example.com")
+        return created, before, result, after
+
+    _created, before, result, after = _run(tmp_path, body)
+    path = result["credentials"]
+    assert path == (tmp_path / "home" / onboard.WEB_CREDENTIALS_FILENAME).resolve()
+    assert path.stat().st_mode & 0o777 == 0o600
+    line = path.read_text(encoding="utf-8").splitlines()[-1]
+    password = line.split()[-1]
+    assert "web@example.com" in line and len(password) >= 16
+    assert after.password_hash and verify_password(password, after.password_hash)
+    assert after.needs_setup is True
+    assert after.token_version == before.token_version + 1
+
+
+def test_web_appends_one_line_per_member_and_refuses_reset_without_flag(tmp_path: Path):
+    async def body(sf):
+        for email in ("a@example.com", "b@example.com"):
+            await onboard.add_member(sf, email)
+            await onboard.enable_web(sf, email, base_dir=tmp_path)
+        with pytest.raises(onboard.MemberError, match="--reset"):
+            await onboard.enable_web(sf, "a@example.com", base_dir=tmp_path)
+        await onboard.enable_web(sf, "a@example.com", reset=True, base_dir=tmp_path)
+        with pytest.raises(onboard.MemberError, match="add"):
+            await onboard.enable_web(sf, "nobody@example.com", base_dir=tmp_path)
+
+    _run(tmp_path, body)
+    lines = (tmp_path / onboard.WEB_CREDENTIALS_FILENAME).read_text(encoding="utf-8").splitlines()
+    assert lines[0].startswith("#")
+    assert [line.split()[2] for line in lines[1:]] == ["a@example.com", "b@example.com", "a@example.com"]
+
+
 def test_binding_switch_is_read_from_config():
     def config(enabled: bool, feishu: bool):
         return SimpleNamespace(channel_connections=SimpleNamespace(enabled=enabled, feishu=SimpleNamespace(enabled=feishu)))

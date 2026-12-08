@@ -1,0 +1,2 @@
+# backend/.gitignore 忽略所有 dist/；这里的 dist/index.mjs 是网页 POD 的构建产物（scripts/fork/build-pod-web.sh 生成），要随代码提交
+!dist/

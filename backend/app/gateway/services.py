@@ -1884,6 +1884,10 @@ async def start_run(
             internal_owner_user=internal_owner_user,
             request_context=getattr(body, "context", None),
         )
+        # Fork：网页对话按登录人的飞书绑定写 channel_user_id（服务端查，见 app/channels/fork/web_identity.py）
+        from app.channels.fork.web_identity import inject_web_channel_identity
+
+        await inject_web_channel_identity(config, request)
 
         conversation_references = list(getattr(body, "conversation_references", None) or [])
         if conversation_references:

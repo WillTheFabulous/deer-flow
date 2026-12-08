@@ -10,12 +10,14 @@
 - 进入 / 返回 POD 专属对话：切换已有会话或新建、记录并清除返回指针
 - 定时巡检：进程内只起一个、出错退避、跟随渠道 start / stop
 - ChannelStore 的 pod_return_thread 不进会话快照；已绑定账号新建线程时会话快照记对人设
+- 只发图快速登记（pod_intake.py）：单聊只发图时网关直接 seed add + seed analyze、回编号卡片，其余交回人设
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,12 +25,15 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from app.channels.fork import pod_bridge, pod_cards
+from app.channels.feishu import FEISHU_MAX_INBOUND_FILE_BYTES, FeishuChannel
+from app.channels.fork import pod_bridge, pod_cards, pod_intake
 from app.channels.fork.feishu import ChatIdentity, ForkFeishuChannel
+from app.channels.fork.inbound_batch import FeishuInboundBatchMixin
 from app.channels.fork.manager import CARD_ACTION_SOURCE, ForkChannelManager
 from app.channels.fork.pod_bridge import PodBridge, PodctlError
 from app.channels.fork.pod_cards import (
     BACKGROUND_NOTICE,
+    CUSTOM_USAGE,
     POD_PERSONA,
     PodCardsMixin,
     build_pod_dashboard_card,
@@ -39,8 +44,10 @@ from app.channels.fork.pod_cards import (
     build_pod_reviews_card,
     build_pod_tasks_card,
     build_pod_timeline_card,
+    parse_custom_request,
 )
-from app.channels.message_bus import InboundMessage, InboundMessageType, MessageBus
+from app.channels.fork.pod_intake import IntakeOutcome, PodImageIntakeMixin, compact_ids, intake_reply
+from app.channels.message_bus import RESOLVED_FROM_PENDING_CLARIFICATION_METADATA_KEY, InboundMessage, InboundMessageType, MessageBus
 from app.channels.store import ChannelStore
 
 
@@ -166,7 +173,9 @@ class TestPodCardBuilders:
     def test_dashboard_buttons_follow_state(self):
         card = build_pod_dashboard_card(DASHBOARD, notice="**巡检结论**：窗口未开")
         assert card["config"]["update_multi"] is True and card["header"]["template"] == "blue"
-        assert _labels(card) == ["待审（2）", "任务列表", "刷新", "巡检一次", "暂停", "最近动态", "已选款", "日报", "开启连续运行", "进入 POD 对话", "返回原会话"]
+        assert _labels(card) == ["待审（2）", "任务列表", "刷新", "巡检一次", "暂停", "最近动态", "已选款", "日报", "销量", "排队", "开启连续运行", "进入 POD 对话", "返回原会话"]
+        assert next(b for b in _buttons(card) if b["text"]["content"] == "销量")["value"] == {"action": "pod_sales"}
+        assert next(b for b in _buttons(card) if b["text"]["content"] == "排队")["value"] == {"action": "pod_queue"}
         assert next(b for b in _buttons(card) if b["text"]["content"] == "任务列表")["value"] == {"action": "pod_tasks"}
         assert card["elements"][0]["content"] == "**巡检结论**：窗口未开"
         paused = build_pod_dashboard_card({**DASHBOARD, "paused": True, "level": "paused", "alerts": ["积压"], "trial_active": True})
@@ -175,14 +184,14 @@ class TestPodCardBuilders:
         stop = next(b for b in _buttons(paused) if b.get("value", {}).get("action") == "pod_trial_stop")
         assert stop["text"]["content"] == "停止连续运行"
 
-        # 选款表建好后：「已选款」后面多一个「选款表」，点了直接打开表格（链接按钮，不走回调），正好 12 个、每行 4 个
+        # 选款表建好后：「已选款」后面多一个「选款表」，点了直接打开表格（链接按钮，不走回调），14 个、每行 4 个
         url = "https://example.feishu.cn/base/bascn1"
         linked = build_pod_dashboard_card({**DASHBOARD, "table_url": url})
-        assert _labels(linked) == ["待审（2）", "任务列表", "刷新", "巡检一次", "暂停", "最近动态", "已选款", "选款表", "日报", "开启连续运行", "进入 POD 对话", "返回原会话"]
+        assert _labels(linked) == ["待审（2）", "任务列表", "刷新", "巡检一次", "暂停", "最近动态", "已选款", "选款表", "日报", "销量", "排队", "开启连续运行", "进入 POD 对话", "返回原会话"]
         table = next(b for b in _buttons(linked) if b["text"]["content"] == "选款表")
         assert table == {"tag": "button", "text": {"tag": "plain_text", "content": "选款表"}, "type": "default", "url": url}
         rows = [e["actions"] for e in linked["elements"] if e["tag"] == "action"]
-        assert [len(r) for r in rows] == [4, 4, 4] and rows[1][-1] is not None and rows[1][-1]["text"]["content"] == "选款表"
+        assert [len(r) for r in rows] == [4, 4, 4, 2] and rows[1][-1] is not None and rows[1][-1]["text"]["content"] == "选款表"
         # 不是 https 的链接不画
         bogus = build_pod_dashboard_card({**DASHBOARD, "table_url": "javascript:alert(1)"})
         assert "选款表" not in _labels(bogus) and not [b for b in _buttons(bogus) if "url" in b]
@@ -474,6 +483,74 @@ class TestPodCardActions:
         assert ("pause", "--reason", "飞书工作台暂停") in bridge.calls and ("resume", "--by", "feishu:ou_x") in bridge.calls
         texts = [json.dumps(card, ensure_ascii=False) for _, card in host.patched]
         assert "试运行窗口未开" in texts[0] and "已暂停" in texts[1] and "已恢复" in texts[2] and "POD 日报" in texts[3]
+
+    def test_sales_button_patches_the_engine_card(self, store):
+        sales_card = {"header": {"title": {"tag": "plain_text", "content": "POD 销量｜11-13 周五"}}, "elements": []}
+        bridge = _FakeBridge({("ui", "sales"): {"title": "POD 销量｜11-13 周五", "lines": ["**合计** 12 件"], "card": sales_card}})
+        host = _Host(store, bridge)
+        host._card_action_pod_sales(_ctx(store, {}))
+        host.drain()
+        assert bridge.calls == [("ui", "sales", "--date=昨天")]
+        assert host.patched[0][1] is sales_card
+        # 引擎没给卡片（老版本）：用标题和行画一张
+        bridge = _FakeBridge({("ui", "sales"): {"title": "POD 销量｜11-13 周五", "lines": ["**合计** 12 件"]}})
+        host = _Host(store, bridge)
+        host._card_action_pod_sales(_ctx(store, {}))
+        host.drain()
+        assert "**合计** 12 件" in json.dumps(host.patched[0][1], ensure_ascii=False)
+
+    def test_queue_button_and_refresh_patch_the_engine_card(self, store):
+        queue_card = {"header": {"title": {"tag": "plain_text", "content": "POD 排队｜11-23 18:00"}}, "elements": []}
+        bridge = _FakeBridge({("ui", "queue"): {"title": "POD 排队", "lines": ["**套图**：排队 3 款"], "card": queue_card}})
+        host = _Host(store, bridge)
+        host._card_action_pod_queue(_ctx(store, {"action": "pod_queue"}))
+        # 排队卡「刷新」带着看的是谁（引擎给 open_id，姓名也认）
+        host._card_action_pod_queue(_ctx(store, {"action": "pod_queue", "person": "ou_0123456789abcdef0123456789abcdef"}))
+        host._card_action_pod_queue(_ctx(store, {"action": "pod_queue", "person": "盘帅"}))
+        host.drain()
+        viewer = ("--viewer", "feishu:ou_x")
+        assert bridge.calls == [
+            ("ui", "queue", *viewer),
+            ("ui", "queue", *viewer, "--person=ou_0123456789abcdef0123456789abcdef"),
+            ("ui", "queue", *viewer, "--person=盘帅"),
+        ]
+        assert host.patched[0][1] is queue_card
+        # 奇怪的值不进命令行；群里点的照旧只提示去单聊
+        for bad in ("-x", "a" * 71, "盘帅\n--all"):
+            assert host._card_action_pod_queue(_ctx(store, {"person": bad}))["toast"]["type"] == "error"
+        assert host._card_action_pod_queue(_ctx(store, {}, chat_id="group-1"))["toast"]["type"] == "warning"
+        assert host.scheduled == []
+        # 引擎没给卡片（老版本）：用标题和行画一张
+        host = _Host(store, _FakeBridge({("ui", "queue"): {"title": "POD 排队", "lines": ["**套图**：排队 3 款"]}}))
+        host._card_action_pod_queue(_ctx(store, {}))
+        host.drain()
+        assert "排队 3 款" in json.dumps(host.patched[0][1], ensure_ascii=False)
+
+    def test_table_link_is_for_whoever_is_looking(self, store):
+        """「选款表」按看这张卡的人给链接（2026-11-06）：工作台（刷新、巡检后、后台任务回执、/pod 入口）和已选款都把点的人交给引擎。"""
+        bridge = _FakeBridge(
+            {
+                ("ui", "dashboard"): DASHBOARD,
+                ("ui", "gallery"): {"items": [], "total": 0},
+                ("tick",): {"decision": "stop", "reason": "试运行窗口未开"},
+                ("worker",): {"detached": True, "task_id": "BG0004"},
+            }
+        )
+        host = _Host(store, bridge)
+        host._card_action_pod_dashboard(_ctx(store, {}))
+        host._card_action_pod_tick(_ctx(store, {}))
+        host._card_action_pod_worker(_ctx(store, {}))
+        host._card_action_pod_gallery(_ctx(store, {"offset": 3}))
+        host.drain()
+        viewer = ("--viewer", "feishu:ou_x")
+        assert [c for c in bridge.calls if c[:2] == ("ui", "dashboard")] == [("ui", "dashboard", *viewer)] * 3
+        (gallery,) = [c for c in bridge.calls if c[:2] == ("ui", "gallery")]
+        assert gallery[2:4] == ("--offset", "3") and gallery[-2:] == viewer
+        _run(host._pod_entry_card("chat-1", "ou_x"))
+        assert bridge.calls[-1] == ("ui", "dashboard", *viewer)
+        # 认不出的人不传（引擎照默认给），也不让奇怪的值混进命令行
+        assert pod_cards._viewer_args(None) == [] and pod_cards._viewer_args("ou_x; rm -rf /") == []
+        assert pod_cards._viewer_args("--all") == []
 
 
 def _texts(host: _Host) -> list[str]:
@@ -1298,8 +1375,8 @@ class TestPodTimelineAndGallery:
         host.drain()
         assert bridge.calls == [
             ("ui", "timeline", "--limit", "20"),
-            ("ui", "gallery", "--offset", "3", "--limit", "3", "--batch", "B001"),
-            ("ui", "gallery", "--offset", "0", "--limit", "3"),
+            ("ui", "gallery", "--offset", "3", "--limit", "3", "--batch", "B001", "--viewer", "feishu:ou_x"),
+            ("ui", "gallery", "--offset", "0", "--limit", "3", "--viewer", "feishu:ou_x"),
         ]
         assert "出图一轮结束" in _texts(host)[0] and "key-IMG00007.thumb.jpg" in _texts(host)[1]
 
@@ -1454,26 +1531,29 @@ class TestPodBitableEvents:
 
         _run(scenario())
 
-    def test_only_ticked_edits_are_forwarded_once_per_table(self, store, engine):
+    def test_only_checkbox_edits_are_forwarded_once_per_table(self, store, engine):
         bridge = _FakeBridge({("table", "control"): {"started": "BG0101", "seed_id": "S01"}})
         host = _Host(store, bridge)
-        # 新增 / 删除行（程序挪控制行）、取消勾选、文本改动都不转发
+        # 新增 / 删除行（程序挪控制行）、文本改动都不转发
         host._on_bitable_record_changed(
             _bitable_event(
                 _record_action("recAdded", "record_added"),
                 _record_action("recGone", "record_deleted"),
-                _record_action("recOff", value="false"),
                 _record_action("recText", value='[{"type":"text","text":"true"}]'),
+                _record_action("recWord", value="false positive"),
             )
         )
         assert host.scheduled == []
-        # 同一张表在防抖时间内勾上的合并成一次调用，操作人取最后一个
+        # 同一张表在防抖时间内勾上 / 取消勾的合并成一次调用，操作人取最后一个（取消店铺勾也要实时到引擎，2026-11-03）
         host._on_bitable_record_changed(_bitable_event(_record_action("recCtl")))
         host._on_bitable_record_changed(_bitable_event(_record_action("recImg", value=True), open_id="ou_y"))
+        host._on_bitable_record_changed(_bitable_event(_record_action("recOff", value="false"), open_id="ou_y"))
+        host._on_bitable_record_changed(_bitable_event(_record_action("recNo", value=False), open_id="ou_y"))
+        host._on_bitable_record_changed(_bitable_event(_record_action("recNull", value=None), open_id="ou_y"))
         host._on_bitable_record_changed(_bitable_event(_record_action("recOther"), table_id="tblOther"))
         self._settle(host)
         assert sorted(bridge.calls) == [
-            ("table", "control", "--file", "bascnAPP1", "--table", "tblCand1", "--records", "recCtl,recImg", "--by", "feishu:ou_y"),
+            ("table", "control", "--file", "bascnAPP1", "--table", "tblCand1", "--records", "recCtl,recImg,recNo,recNull,recOff", "--by", "feishu:ou_y"),
             ("table", "control", "--file", "bascnAPP1", "--table", "tblOther", "--records", "recOther", "--by", "feishu:ou_x"),
         ]
 
@@ -1490,6 +1570,24 @@ class TestPodBitableEvents:
         host._on_bitable_record_changed(_bitable_event(_record_action("recCtl")))
         assert host.scheduled == [] and bridge.calls == []
 
+    def test_program_operator_named_by_engine_is_dropped_at_entry(self, store, engine):
+        """引擎认出这批的操作人是应用机器人自己（2026-11-10）：之后它的改动在入口就丢掉，不再拉起引擎、不攒进人的那一批；人的照旧转。"""
+        bridge = _FakeBridge({("table", "control"): {"ignored": "机器人自己写的格子（程序的改动），不当成人操作", "program_operator": "ou_bot"}})
+        host = _Host(store, bridge)
+        host._on_bitable_record_changed(_bitable_event(_record_action("recCtl"), open_id="ou_bot"))
+        self._settle(host)
+        assert bridge.calls == [self._control("recCtl", "feishu:ou_bot")]
+        host._on_bitable_record_changed(_bitable_event(_record_action("recImg"), open_id="ou_bot"))
+        assert host.scheduled == []
+        host._on_bitable_record_changed(_bitable_event(_record_action("recImg")))
+        self._settle(host)
+        assert bridge.calls[-1] == self._control("recImg")
+        # 回的不是 open_id 的不记
+        bridge.responses[("table", "control")] = {"ignored": "x", "program_operator": "bad id;rm"}
+        host._on_bitable_record_changed(_bitable_event(_record_action("recOff"), open_id="ou_y"))
+        self._settle(host)
+        assert host._pod_program_operators == {"ou_bot"}
+
     def test_engine_errors_are_only_logged(self, store, engine):
         host = _Host(store, _FakeBridge({("table", "control"): PodctlError("database is locked")}))
         host._on_bitable_record_changed(_bitable_event(_record_action("recCtl")))
@@ -1502,6 +1600,128 @@ class TestPodBitableEvents:
         host._on_bitable_record_changed(_bitable_event(_record_action("recCtl")))
         self._settle(host, then=host._pod_bitable_stop)
         assert bridge.calls == [] and host._pod_bitable_tasks == {} and host._pod_bitable_pending == {}
+
+    # 2026-11-09：业务库连接数满时 table control 连不上，之前这一下点击直接丢了（11-03 起「选款完成」一次都没跑成）
+
+    @staticmethod
+    def _control(records: str, by: str = "feishu:ou_x") -> tuple[str, ...]:
+        return ("table", "control", "--file", "bascnAPP1", "--table", "tblCand1", "--records", records, "--by", by)
+
+    def test_transient_errors_are_recognised(self):
+        assert pod_cards._transient_podctl_error(PodctlError('internal：OperationalError: connection failed: connection to server at "172.17.0.1", port 5431 failed: FATAL:  too many connections for role "pod_blanket"'))
+        assert pod_cards._transient_podctl_error(PodctlError("internal：OperationalError: FATAL:  the database system is not yet accepting connections"))
+        assert pod_cards._transient_podctl_error(PodctlError("internal：OperationalError: FATAL:  the database system is in recovery mode"))
+        assert pod_cards._transient_podctl_error(PodctlError("podctl table 超时（30 秒）"))
+        assert not pod_cards._transient_podctl_error(PodctlError("database is locked"))
+        assert not pod_cards._transient_podctl_error(PodctlError("internal：FeishuError: POST …/batch_get 失败：99992402 field validation failed"))
+        assert not pod_cards._transient_podctl_error(RuntimeError("too many connections"))
+
+    def test_transient_failure_is_retried_with_records_merged(self, store, engine, monkeypatch):
+        monkeypatch.setattr(pod_cards, "POD_BITABLE_RETRY_DELAYS", (0.2, 0.2, 0.2, 0.2))
+        busy = PodctlError('internal：OperationalError: connection failed: FATAL:  too many connections for role "pod_blanket"')
+        bridge = _SequenceBridge(busy, {"started": "BG0101", "seed_id": "S01"})
+        host = _Host(store, bridge)
+        host._on_bitable_record_changed(_bitable_event(_record_action("recCtl")))
+
+        async def scenario() -> None:
+            for coroutine in host.scheduled:
+                await coroutine
+            host.scheduled.clear()
+            await asyncio.sleep(0.08)
+            # 第一次没交上、等着重交时同一张表又勾了一行：并进同一次重交，不另起
+            assert bridge.calls == [self._control("recCtl")] and ("bascnAPP1", "tblCand1") in host._pod_bitable_tasks
+            host._on_bitable_record_changed(_bitable_event(_record_action("recImg"), open_id="ou_y"))
+            for coroutine in host.scheduled:
+                await coroutine
+            await asyncio.sleep(0.4)
+
+        _run(scenario())
+        assert bridge.calls == [self._control("recCtl"), self._control("recCtl,recImg", "feishu:ou_y")]
+        assert host._pod_bitable_pending == {} and host._pod_bitable_tasks == {}
+
+    def test_tick_arriving_during_a_failed_call_joins_the_retry(self, store, engine, monkeypatch):
+        monkeypatch.setattr(pod_cards, "POD_BITABLE_RETRY_DELAYS", (0.2,))
+        host = _Host(store, None)
+
+        async def tick_meanwhile() -> None:
+            # 引擎还在跑这一批时同一张表又来了一个勾：攒进新的一批，这一批没交上时并进去一起重交
+            host._on_bitable_record_changed(_bitable_event(_record_action("recImg"), open_id="ou_y"))
+            await host.scheduled.pop()
+            raise PodctlError("internal：OperationalError: connection failed: FATAL:  too many connections for role")
+
+        bridge = _SequenceBridge(tick_meanwhile, {"started": "BG0101", "seed_id": "S01"})
+        host._pod_bridge = bridge
+        host._on_bitable_record_changed(_bitable_event(_record_action("recCtl")))
+
+        async def scenario() -> None:
+            await host.scheduled.pop()
+            await asyncio.sleep(0.4)
+
+        _run(scenario())
+        assert bridge.calls == [self._control("recCtl"), self._control("recCtl,recImg", "feishu:ou_y")]
+        assert host._pod_bitable_pending == {} and host._pod_bitable_tasks == {}
+
+    def test_other_errors_are_not_retried(self, store, engine, monkeypatch):
+        monkeypatch.setattr(pod_cards, "POD_BITABLE_RETRY_DELAYS", (0.01, 0.01))
+        bridge = _SequenceBridge(PodctlError("internal：FeishuError: 99992402 field validation failed"), {"started": "BG0101"})
+        host = _Host(store, bridge)
+        host._on_bitable_record_changed(_bitable_event(_record_action("recCtl")))
+        self._settle(host)
+        assert bridge.calls == [self._control("recCtl")]
+        assert host._pod_bitable_pending == {} and host._pod_bitable_tasks == {}
+
+    def test_retries_stop_after_the_last_delay(self, store, engine, monkeypatch):
+        monkeypatch.setattr(pod_cards, "POD_BITABLE_RETRY_DELAYS", (0.01, 0.01))
+        timeout = PodctlError("podctl table 超时（30 秒）")
+        bridge = _SequenceBridge(timeout, timeout, timeout, {"started": "BG0101"})
+        host = _Host(store, bridge)
+        host._on_bitable_record_changed(_bitable_event(_record_action("recCtl")))
+
+        async def scenario() -> None:
+            for coroutine in host.scheduled:
+                await coroutine
+            await asyncio.sleep(0.3)
+
+        _run(scenario())
+        # 第一次 + 两次重交，之后交给巡检兜底
+        assert bridge.calls == [self._control("recCtl")] * 3
+        assert host._pod_bitable_pending == {} and host._pod_bitable_tasks == {}
+
+    def test_stopping_cancels_a_waiting_retry(self, store, engine, monkeypatch):
+        monkeypatch.setattr(pod_cards, "POD_BITABLE_RETRY_DELAYS", (30.0,))
+        bridge = _SequenceBridge(PodctlError("internal：OperationalError: FATAL:  the database system is in recovery mode"))
+        host = _Host(store, bridge)
+        host._on_bitable_record_changed(_bitable_event(_record_action("recCtl")))
+
+        async def scenario() -> None:
+            for coroutine in host.scheduled:
+                await coroutine
+            await asyncio.sleep(0.05)
+            assert ("bascnAPP1", "tblCand1") in host._pod_bitable_tasks
+            await host._pod_bitable_stop()
+
+        _run(scenario())
+        assert bridge.calls == [self._control("recCtl")]
+        assert host._pod_bitable_pending == {} and host._pod_bitable_tasks == {}
+
+
+class _SequenceBridge:
+    """每次调用依次回放一个结果（异常就抛出，协程函数就等它跑完）；多调一次算错。"""
+
+    def __init__(self, *responses: object):
+        self.responses = list(responses)
+        self.calls: list[tuple[str, ...]] = []
+
+    async def run(self, *args: str) -> dict:
+        self.calls.append(args)
+        if not self.responses:
+            raise AssertionError(f"unexpected podctl call {args}")
+        response = self.responses.pop(0)
+        if callable(response):
+            return await response()
+        if isinstance(response, Exception):
+            raise response
+        return response
 
 
 class TestPodChatSwitch:
@@ -1727,3 +1947,523 @@ def test_bound_thread_creation_snapshots_the_new_persona(tmp_path):
     assert store.get_session("feishu", "chat1", "t-pod")["agent"] == POD_PERSONA
     # 绑定前留在 store 里的旧指针所指的会话不会被改成 POD 人设
     assert store.get_session("feishu", "chat1", "t-stale").get("agent") is None
+
+
+# ---------------------------------------------------------------------------
+# 快捷查询：单聊里只发一个编号 /「规格图 货号」直接回卡片（不经过人设）
+# ---------------------------------------------------------------------------
+
+_LOOKUP_CARD = {"header": {"title": {"tag": "plain_text", "content": "FLR0381｜1店 毛毯pod"}}, "elements": []}
+
+
+def _collecting(channel) -> list:
+    scheduled: list = []
+    channel._schedule = MagicMock(side_effect=lambda coroutine, **kwargs: scheduled.append(coroutine))
+    return scheduled
+
+
+_QUEUE_CARD = {"header": {"title": {"tag": "plain_text", "content": "POD 排队｜11-23 18:00"}}, "elements": []}
+
+
+class TestPodQuickLookup:
+    def test_bare_ids_and_size_requests_are_intercepted(self, tmp_path):
+        channel, store = _channel(tmp_path, _FakeBridge({}))
+        for text in ("FLR0381", "flow0484", "查 IMG00325", "查询S218", "B551", "7785140080", "规格图 FLR0381", "Deer0081的规格图案"):
+            assert channel._intercept_card_command(_message_event(text)) is True, text
+            assert channel._schedule.call_args.kwargs["name"] == "pod_quick"
+        # 一条消息要几款规格图（2026-11-19）：空格、逗号、顿号、分号、斜杠、「和」、换行隔开都算
+        for text in (
+            "规格图 FLR0381 JUHP0531",
+            "规格图 FLR0381、JUHP0531、FLow0290",
+            "规格图：FLR0381,JUHP0531",
+            "要规格图 FLR0381；JUHP0531/05MT0001",
+            "FLR0381 JUHP0531 规格图",
+            "FLR0381和JUHP0531的规格图",
+            "规格图\nFLR0381\nJUHP0531",
+        ):
+            assert channel._intercept_card_command(_message_event(text)) is True, text
+        # 普通句子、群聊、回复别的消息都交给人设
+        for text in ("FLR0381 卖得怎么样", "帮我查下 FLR0381", "S01 选款完成", "12345678", "规格图 FLR0381 卖得怎么样", "FLR0381 JUHP0531"):
+            assert channel._intercept_card_command(_message_event(text)) is False, text
+        assert channel._intercept_card_command(_message_event("FLR0381", chat_id="group-1", chat_type="group")) is False
+        reply = _message_event("FLR0381")
+        reply.event.message.parent_id = "om-0"
+        assert channel._intercept_card_command(reply) is False
+        # 单聊存的人设是别的：不拦截；切回 POD 照常
+        store.set_agent("feishu", "chat-1", "cursor-agent")
+        assert channel._intercept_card_command(_message_event("FLR0381")) is False
+        store.set_agent("feishu", "chat-1", POD_PERSONA)
+        assert channel._intercept_card_command(_message_event("FLR0381")) is True
+
+    def test_lookup_replies_with_the_engine_card(self, tmp_path):
+        bridge = _FakeBridge({("lookup",): {"found": True, "card": _LOOKUP_CARD, "lines": []}})
+        channel, _store = _channel(tmp_path, bridge)
+        scheduled = _collecting(channel)
+        channel._resolve_identity = AsyncMock(return_value=_OPEN)
+        channel._send_interactive = AsyncMock()
+        assert channel._intercept_card_command(_message_event("查 FLR0381")) is True
+        _run(scheduled[0])
+        assert bridge.calls == [("lookup", "FLR0381", "--card")]
+        card = channel._send_interactive.await_args.args[0]
+        assert card is _LOOKUP_CARD and channel._send_interactive.await_args.kwargs == {"reply_to": "om-1"}
+
+    def test_lookup_needs_binding_and_reports_engine_errors(self, tmp_path):
+        bridge = _FakeBridge({("lookup",): PodctlError("业务库连不上")})
+        channel, _store = _channel(tmp_path, bridge)
+        scheduled = _collecting(channel)
+        channel._send_interactive = AsyncMock()
+        channel._resolve_identity = AsyncMock(return_value=_BLOCKED)
+        channel._intercept_card_command(_message_event("FLR0381"))
+        _run(scheduled[0])
+        assert "绑定" in _text_card(channel._send_interactive.await_args.args[0]) and bridge.calls == []
+        channel._resolve_identity = AsyncMock(return_value=_OPEN)
+        channel._intercept_card_command(_message_event("FLR0381"))
+        _run(scheduled[1])
+        assert _text_card(channel._send_interactive.await_args.args[0]) == "FLR0381：业务库连不上"
+
+    def test_size_request_runs_in_the_background_for_the_sender_only(self, tmp_path):
+        bridge = _FakeBridge({("temu", "listed"): {"message": "FLR0381 的规格图在做，一两分钟后发给你", "detached": True}})
+        channel, _store = _channel(tmp_path, bridge)
+        scheduled = _collecting(channel)
+        channel._resolve_identity = AsyncMock(return_value=_OPEN)
+        channel._send_interactive = AsyncMock()
+        channel._intercept_card_command(_message_event("规格图 FLR0381"))
+        _run(scheduled[0])
+        assert bridge.calls == [("temu", "listed", "sizes", "FLR0381", "--deliver", "ou_x", "--by", "feishu:ou_x", "--detach")]
+        assert _text_card(channel._send_interactive.await_args.args[0]) == "FLR0381 的规格图在做，一两分钟后发给你"
+
+    def test_several_size_requests_go_out_in_one_engine_call(self, tmp_path):
+        # 一条消息要几款：一次调 podctl（货号按原顺序、写重的只给一次），回引擎那一句（一款一行）
+        message = "规格图 2 款，做好了只发给你：\n- FLR0381 的规格图在做，一两分钟后发给你\n- JUHP0531 的规格图已经有了，马上发给你"
+        bridge = _FakeBridge({("temu", "listed"): {"message": message, "detached": True, "count": 2}})
+        channel, _store = _channel(tmp_path, bridge)
+        scheduled = _collecting(channel)
+        channel._resolve_identity = AsyncMock(return_value=_OPEN)
+        channel._send_interactive = AsyncMock()
+        channel._intercept_card_command(_message_event("规格图 FLR0381、JUHP0531 FLR0381"))
+        _run(scheduled[0])
+        assert bridge.calls == [("temu", "listed", "sizes", "FLR0381", "JUHP0531", "--deliver", "ou_x", "--by", "feishu:ou_x", "--detach")]
+        assert _text_card(channel._send_interactive.await_args.args[0]) == message
+        # 引擎报错（比如一次给太多款）：回「货号：原因」
+        bridge.responses[("temu", "listed")] = PodctlError("一次最多要 20 款规格图，这次给了 21 款，分几次发")
+        channel._intercept_card_command(_message_event("FLR0381 JUHP0531 规格图"))
+        _run(scheduled[1])
+        assert bridge.calls[-1][3:5] == ("FLR0381", "JUHP0531")
+        assert _text_card(channel._send_interactive.await_args.args[0]) == "FLR0381 JUHP0531：一次最多要 20 款规格图，这次给了 21 款，分几次发"
+
+    def test_custom_requests_are_parsed_in_any_order(self):
+        # 「定制 货号 尺寸 内容」（2026-11-30）：货号和尺寸先后不限，尺寸规整成 50x60，标签和首尾标点去掉，内容大小写照写
+        cases = {
+            "定制 FLRP2384 50x60 Emma": ["FLRP2384", "50x60", "Emma"],
+            "定制FLRP2384 50X60 Emma Rose": ["FLRP2384", "50x60", "Emma Rose"],
+            "定制 50*60 flrp2384 Emma": ["flrp2384", "50x60", "Emma"],
+            "定制：FLRP2384，50×60，内容：EMMA": ["FLRP2384", "50x60", "EMMA"],
+            "定制 JUHP2109 30x40 BUDDY=Milo": ["JUHP2109", "30x40", "BUDDY=Milo"],
+            "定制 05MT0001 60 x 80 英寸 名字：Leo": ["05MT0001", "60x80", "Leo"],
+            "定制 FLRP2384 50x60英寸Emma": ["FLRP2384", "50x60", "Emma"],
+            "定制 FLRP2384 50x60": ["FLRP2384", "50x60", ""],
+        }
+        for text, expected in cases.items():
+            assert json.loads(parse_custom_request(text)) == expected, text
+        # 以「定制」开头却缺货号或尺寸：回用法；没有货号也没有尺寸的句子、不以「定制」开头的都不是
+        for text in ("定制", "定制 FLRP2384 Emma", "定制 50x60 Emma"):
+            assert parse_custom_request(text) == "", text
+        for text in ("定制款有哪些", "定制功能怎么用", "帮我定制 FLRP2384 50x60 Emma", "FLRP2384 50x60 定制"):
+            assert parse_custom_request(text) is None, text
+
+    def test_custom_request_runs_in_the_background_for_the_sender_only(self, tmp_path):
+        message = "定制 CO0001：FLRP2384 50x60 「Emma」 在做，两三分钟后把成图和效果图发给你"
+        bridge = _FakeBridge({("custom", "make"): {"order_id": "CO0001", "message": message, "detached": True}})
+        channel, store = _channel(tmp_path, bridge)
+        scheduled = _collecting(channel)
+        channel._resolve_identity = AsyncMock(return_value=_OPEN)
+        channel._send_interactive = AsyncMock()
+        assert channel._intercept_card_command(_message_event("定制 50×60 FLRP2384 -Emma-")) is True
+        assert channel._schedule.call_args.kwargs["name"] == "pod_quick"
+        _run(scheduled[0])
+        # 内容用 --text= 传（以 - 开头也不会被当成选项）
+        assert bridge.calls == [("custom", "make", "FLRP2384", "--size=50x60", "--text=-Emma-", "--deliver", "ou_x", "--by", "feishu:ou_x", "--detach")]
+        assert _text_card(channel._send_interactive.await_args.args[0]) == message
+        # 缺尺寸 / 缺内容：回用法，不调引擎
+        channel._intercept_card_command(_message_event("定制 FLRP2384 Emma"))
+        _run(scheduled[1])
+        assert _text_card(channel._send_interactive.await_args.args[0]) == CUSTOM_USAGE
+        channel._intercept_card_command(_message_event("定制 FLRP2384 50x60"))
+        _run(scheduled[2])
+        assert _text_card(channel._send_interactive.await_args.args[0]).startswith("定制 FLRP2384 50x60：还没写要印的内容。")
+        assert len(bridge.calls) == 1
+        # 引擎报错（尺寸不对、货号不认得）：回「定制 货号：原因」
+        bridge.responses[("custom", "make")] = PodctlError("尺寸「45x55」不对：只做 30x40 / 40x50 / 50x60 / 60x80（英寸）")
+        channel._intercept_card_command(_message_event("定制 FLRP2384 45x55 Emma"))
+        _run(scheduled[3])
+        assert _text_card(channel._send_interactive.await_args.args[0]) == "定制 FLRP2384：尺寸「45x55」不对：只做 30x40 / 40x50 / 50x60 / 60x80（英寸）"
+        # 没绑定给绑定提示；普通句子、群聊、回复别的消息、单聊存的人设不是 POD 都交给上游
+        channel._resolve_identity = AsyncMock(return_value=_BLOCKED)
+        channel._intercept_card_command(_message_event("定制 FLRP2384 50x60 Emma"))
+        _run(scheduled[4])
+        assert "绑定" in _text_card(channel._send_interactive.await_args.args[0]) and len(bridge.calls) == 2
+        assert channel._intercept_card_command(_message_event("定制款有哪些")) is False
+        assert channel._intercept_card_command(_message_event("定制 FLRP2384 50x60 Emma", chat_id="group-1", chat_type="group")) is False
+        reply = _message_event("定制 FLRP2384 50x60 Emma")
+        reply.event.message.parent_id = "om-0"
+        assert channel._intercept_card_command(reply) is False
+        store.set_agent("feishu", "chat-1", "cursor-agent")
+        assert channel._intercept_card_command(_message_event("定制 FLRP2384 50x60 Emma")) is False
+
+    def test_codes_may_start_with_the_store_number(self, tmp_path):
+        # 5店 / 6店精作款的货号带两位店号开头（05MT0001）：查询和规格图照样直接回；三位数字开头的不算编号
+        bridge = _FakeBridge(
+            {
+                ("lookup",): {"found": True, "card": _LOOKUP_CARD, "lines": []},
+                ("temu", "listed"): {"message": "在做", "detached": True},
+            }
+        )
+        channel, _store = _channel(tmp_path, bridge)
+        scheduled = _collecting(channel)
+        channel._resolve_identity = AsyncMock(return_value=_OPEN)
+        channel._send_interactive = AsyncMock()
+        for text in ("05MT0001", "查 06mt0012", "规格图 05MT0001", "06MT0002的规格图"):
+            assert channel._intercept_card_command(_message_event(text)) is True, text
+        for coroutine in scheduled:
+            _run(coroutine)
+        refs = [(call[0], call[1] if call[0] == "lookup" else call[3]) for call in bridge.calls]
+        assert refs == [("lookup", "05MT0001"), ("lookup", "06mt0012"), ("temu", "05MT0001"), ("temu", "06MT0002")]
+        for text in ("123MT0001", "05 MT0001", "05MT"):
+            assert channel._intercept_card_command(_message_event(text)) is False, text
+
+    def test_sales_requests_reply_with_the_engine_sales_card(self, tmp_path):
+        sales_card = {"header": {"title": {"tag": "plain_text", "content": "POD 销量"}}, "elements": []}
+        bridge = _FakeBridge({("ui", "sales"): {"title": "POD 销量", "lines": [], "card": sales_card}})
+        channel, _store = _channel(tmp_path, bridge)
+        scheduled = _collecting(channel)
+        channel._resolve_identity = AsyncMock(return_value=_OPEN)
+        channel._send_interactive = AsyncMock()
+        asks = {
+            "销量": "昨天",
+            "销量总结": "昨天",
+            "每日销量": "昨天",
+            "昨日销量": "昨日",
+            "昨天的销量": "昨天",
+            "查销量": "昨天",
+            "今日销量": "今日",
+            "看看今天销量": "今天",
+            "11-12 销量": "11-12",
+            "11月12日销量汇总": "11月12日",
+            "2026-11-12 销量总结": "2026-11-12",
+            # 2026-11-17：这些以前落到人设，人设复述了对话里早先的旧数
+            "11-16销量看看": "11-16",
+            "11-16单量": "11-16",
+            "11月16的单量": "11月16",
+            "11-16的销量呢": "11-16",
+            "11-16 销量怎么样": "11-16",
+            "11-16单量是多少？": "11-16",
+            "周一销量": "周一",
+            "上周一销量": "上周一",
+            "礼拜天的订单量": "礼拜天",
+            "昨天卖了多少": "昨天",
+            "销量怎么样了": "昨天",
+        }
+        for text in asks:
+            assert channel._intercept_card_command(_message_event(text)) is True, text
+            assert channel._schedule.call_args.kwargs["name"] == "pod_quick"
+        for coroutine in scheduled:
+            _run(coroutine)
+        assert bridge.calls == [("ui", "sales", f"--date={day}") for day in asks.values()]
+        assert channel._send_interactive.await_args.args[0] is sales_card
+        assert channel._send_interactive.await_args.kwargs == {"reply_to": "om-1"}
+        # 问某一款销量的、问排名的、明天 / 下周的、带了别的话的交给人设
+        for text in ("FLR0381 销量", "销量排名前十的款有哪些", "明天销量", "下周一销量", "销量好不好", "11-16销量和11-15比"):
+            assert channel._intercept_card_command(_message_event(text)) is False, text
+
+    def test_sales_request_reports_engine_errors(self, tmp_path):
+        bridge = _FakeBridge({("ui", "sales"): PodctlError("没有这一天：13-40")})
+        channel, _store = _channel(tmp_path, bridge)
+        scheduled = _collecting(channel)
+        channel._resolve_identity = AsyncMock(return_value=_OPEN)
+        channel._send_interactive = AsyncMock()
+        assert channel._intercept_card_command(_message_event("13-40 销量")) is True
+        _run(scheduled[0])
+        assert _text_card(channel._send_interactive.await_args.args[0]) == "13-40：没有这一天：13-40"
+
+    def test_queue_requests_reply_with_the_engine_queue_card(self, tmp_path):
+        # 2026-11-23：「排队」「我的排队」「排队 名字」回排队卡（看的人交给引擎认「我」）
+        bridge = _FakeBridge({("ui", "queue"): {"title": "POD 排队", "lines": [], "card": _QUEUE_CARD}})
+        channel, _store = _channel(tmp_path, bridge)
+        scheduled = _collecting(channel)
+        channel._resolve_identity = AsyncMock(return_value=_OPEN)
+        channel._send_interactive = AsyncMock()
+        asks = {
+            "排队": "",
+            "排队情况": "",
+            "排队进度": "",
+            "查排队": "",
+            "看看排队": "",
+            "队列": "",
+            "出图进度": "",
+            "排队呢？": "",
+            "我的排队": "我",
+            "看看我的排队": "我",
+            "排队 我": "我",
+            "排队 盘帅": "盘帅",
+            "排队：王小雪": "王小雪",
+            "盘帅的排队": "盘帅",
+            "排队 ou_abcd1234": "ou_abcd1234",
+        }
+        for text in asks:
+            assert channel._intercept_card_command(_message_event(text)) is True, text
+            assert channel._schedule.call_args.kwargs["name"] == "pod_quick"
+        for coroutine in scheduled:
+            _run(coroutine)
+        viewer = ("--viewer", "feishu:ou_x")
+        assert bridge.calls == [("ui", "queue", *viewer, *((f"--person={p}",) if p else ())) for p in asks.values()]
+        assert channel._send_interactive.await_args.args[0] is _QUEUE_CARD
+        assert channel._send_interactive.await_args.kwargs == {"reply_to": "om-1"}
+        # 句子、名字直接连在后面、带了别的话的交给人设；单聊没绑定只回绑定提示
+        for text in ("排队的图什么时候出", "盘帅排队", "排队 FLR0381 怎么样", "排队和销量"):
+            assert channel._intercept_card_command(_message_event(text)) is False, text
+        channel._resolve_identity = AsyncMock(return_value=_BLOCKED)
+        channel._intercept_card_command(_message_event("排队"))
+        _run(scheduled[-1])
+        assert "绑定" in _text_card(channel._send_interactive.await_args.args[0]) and len(bridge.calls) == len(asks)
+        # 引擎报错：回「排队：原因」
+        channel._resolve_identity = AsyncMock(return_value=_OPEN)
+        bridge.responses[("ui", "queue")] = PodctlError("业务库连不上")
+        channel._intercept_card_command(_message_event("排队"))
+        _run(scheduled[-1])
+        assert _text_card(channel._send_interactive.await_args.args[0]) == "排队：业务库连不上"
+
+    def test_push_group_mention_asks_the_engine_with_the_chat(self, tmp_path):
+        # 群里只认 @机器人「排队」：不查绑定（群里要单独绑），带 --chat 让引擎只认推送群；别的话照旧交给上游
+        bridge = _FakeBridge({("ui", "queue"): {"title": "POD 排队", "lines": [], "card": _QUEUE_CARD}})
+        channel, _store = _channel(tmp_path, bridge)
+        scheduled = _collecting(channel)
+        channel._resolve_identity = AsyncMock(return_value=_BLOCKED)
+        channel._send_interactive = AsyncMock()
+        for text in ("@_user_1 排队", "@_user_1 排队 盘帅"):
+            assert channel._intercept_card_command(_message_event(text, chat_id="oc_push", chat_type="group")) is True, text
+        for coroutine in scheduled:
+            _run(coroutine)
+        chat = ("--viewer", "feishu:ou_x", "--chat", "oc_push")
+        assert bridge.calls == [("ui", "queue", *chat), ("ui", "queue", *chat, "--person=盘帅")]
+        channel._resolve_identity.assert_not_awaited()
+        assert channel._send_interactive.await_args.args[0] is _QUEUE_CARD
+        for text in ("排队", "@_user_1 FLR0381", "@_user_1 销量", "@_user_1 排队的图什么时候出"):
+            assert channel._intercept_card_command(_message_event(text, chat_id="oc_push", chat_type="group")) is False, text
+        reply = _message_event("@_user_1 排队", chat_id="oc_push", chat_type="group")
+        reply.event.message.parent_id = "om-0"
+        assert channel._intercept_card_command(reply) is False
+
+
+# ---------------------------------------------------------------------------
+# 只发图快速登记：单聊里只发图，网关直接 seed add + seed analyze，不经过人设
+# ---------------------------------------------------------------------------
+
+_PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 32
+
+
+class _IntakeBridge:
+    """seed add 按顺序回放结果，并记下调用那一刻 inbox 里那份文件；seed analyze 默认成功。"""
+
+    def __init__(self, inbox: Path, adds: list, *, analyze_errors: dict[str, Exception] | None = None):
+        self.inbox = inbox
+        self.adds = list(adds)
+        self.analyze_errors = analyze_errors or {}
+        self.calls: list[tuple[str, ...]] = []
+        self.files: list[bytes | None] = []
+
+    async def run(self, *args: str) -> dict:
+        self.calls.append(args)
+        if args[:2] == ("seed", "add"):
+            path = self.inbox / args[3]
+            self.files.append(path.read_bytes() if path.exists() else None)
+            result = self.adds.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return result
+        if args[:2] == ("seed", "analyze"):
+            error = self.analyze_errors.get(args[2])
+            if error is not None:
+                raise error
+            return {"detached": True, "task_id": "BG1"}
+        raise AssertionError(f"unexpected podctl call {args}")
+
+
+def _images(*pairs: tuple[str, str], text: str | None = None, metadata: dict | None = None, chat_id: str = "chat-1") -> InboundMessage:
+    """一批图片入站：pairs 是 (所在消息编号, image_key)，和合并后的批次一样每个文件记着自己的消息编号。"""
+    return InboundMessage(
+        channel_name="feishu",
+        chat_id=chat_id,
+        user_id="ou_x",
+        text="\n\n".join("[image]" for _ in pairs) if text is None else text,
+        thread_ts=pairs[0][0],
+        files=[{"image_key": key, "message_id": mid} for mid, key in pairs],
+        metadata={"message_id": pairs[0][0], "user_id": "ou_x", **(metadata or {})},
+    )
+
+
+def _prepare(channel: ForkFeishuChannel, inbound: InboundMessage, reservation=None) -> None:
+    source_ids = [f.get("message_id") or inbound.thread_ts for f in inbound.files]
+    _run(channel._prepare_inbound(inbound.thread_ts, inbound, source_message_ids=source_ids, reservation=reservation))
+
+
+def _reactions(channel: ForkFeishuChannel, emoji: str) -> list[str]:
+    return sorted(call.args[0] for call in channel._add_reaction.await_args_list if call.args[1] == emoji)
+
+
+@pytest.fixture
+def intake(tmp_path, monkeypatch):
+    """已绑定、装了 pod-blanket 的渠道；下载按 image_key 给图（没写的给一张 PNG），上游 _prepare_inbound 换成记录用的假实现。"""
+    home = tmp_path / "pod"
+    monkeypatch.setenv("PODFLOW_HOME", str(home))
+    script = tmp_path / "podctl.py"
+    script.write_text("")
+    monkeypatch.setattr(pod_intake, "podctl_path", lambda: script)
+    upstream = AsyncMock()
+    monkeypatch.setattr(FeishuChannel, "_prepare_inbound", upstream)
+
+    def make(adds: list, *, images: dict[str, bytes | None] | None = None, analyze_errors: dict[str, Exception] | None = None) -> SimpleNamespace:
+        bridge = _IntakeBridge(home / "inbox", adds, analyze_errors=analyze_errors)
+        channel, store = _channel(tmp_path, bridge)
+        pictures = images or {}
+        channel._resolve_identity = AsyncMock(return_value=_OPEN)
+        channel._pod_intake_download = AsyncMock(side_effect=lambda message_id, key: pictures.get(key, _PNG))
+        channel._add_reaction = AsyncMock()
+        channel._reply_card = AsyncMock(return_value="om-reply")
+        return SimpleNamespace(channel=channel, store=store, bridge=bridge, upstream=upstream, inbox=home / "inbox")
+
+    return make
+
+
+def test_intake_runs_before_the_upstream_inbound_preparation():
+    mro = ForkFeishuChannel.__mro__
+    assert mro.index(PodImageIntakeMixin) < mro.index(FeishuInboundBatchMixin) < mro.index(FeishuChannel)
+    assert ForkFeishuChannel._prepare_inbound is PodImageIntakeMixin._prepare_inbound
+
+
+def test_compact_ids_and_reply_wording():
+    assert compact_ids(["S336", "S337", "S338", "S340"]) == "S336–S338、S340"
+    assert compact_ids(["S09", "S10", "S10"]) == "S09–S10"
+    assert compact_ids(["S5", "IMG1"]) == "S5、IMG1"
+    single = intake_reply(IntakeOutcome(total=1, created=["S336"]))
+    assert single.startswith("已登记 **S336**，后台在拆解") and "「S336 授权受限」" in single
+    assert intake_reply(IntakeOutcome(total=1, missing=[1])) == "图片没收到（下载失败或超过 20MB），请单独重发。"
+    assert intake_reply(IntakeOutcome(total=3, created=["S336", "S337"], missing=[3])).startswith("已登记 **S336–S337** 共 2 张")
+
+
+class TestPodImageIntake:
+    def test_single_image_is_registered_without_the_persona(self, intake):
+        env = intake([{"seed_id": "S336", "created": True}])
+        reservation = MagicMock()
+        _prepare(env.channel, _images(("om-1", "img-1")), reservation)
+        add, analyze = env.bridge.calls
+        assert add[:3] == ("seed", "add", "--from-inbox") and add[4:] == ("--uploader", "feishu:ou_x", "--source-ref", "飞书单聊上传")
+        assert re.fullmatch(r"feishu-\d{8}T\d{6}-om-1-1\.png", add[3])
+        assert analyze == ("seed", "analyze", "S336", "--detach", "--notify")
+        # 登记时 inbox 里是下载的那张图，登记完就删掉
+        assert env.bridge.files == [_PNG] and list(env.inbox.iterdir()) == []
+        env.channel._pod_intake_download.assert_awaited_once_with("om-1", "img-1")
+        anchor, text = env.channel._reply_card.await_args.args
+        assert anchor == "om-1" and text.startswith("已登记 **S336**，后台在拆解")
+        assert _reactions(env.channel, "OK") == ["om-1"] and _reactions(env.channel, "DONE") == ["om-1"]
+        reservation.release.assert_called_once()
+        env.upstream.assert_not_awaited()
+
+    def test_batch_downloads_each_image_from_its_own_message(self, intake):
+        env = intake([{"seed_id": f"S33{n}", "created": True} for n in (6, 7, 8)])
+        _prepare(env.channel, _images(("om-1", "img-1"), ("om-2", "img-2"), ("om-3", "img-3")))
+        assert [call.args for call in env.channel._pod_intake_download.await_args_list] == [("om-1", "img-1"), ("om-2", "img-2"), ("om-3", "img-3")]
+        assert [call[2] for call in env.bridge.calls if call[1] == "analyze"] == ["S336", "S337", "S338"]
+        assert env.channel._reply_card.await_args.args[1].startswith("已登记 **S336–S338** 共 3 张")
+        assert _reactions(env.channel, "DONE") == ["om-1", "om-2", "om-3"]
+
+    def test_partial_failures_are_written_on_the_card(self, intake):
+        env = intake(
+            [{"seed_id": "S336", "created": True}, PodctlError("业务库连不上"), {"seed_id": "S100", "created": False}],
+            images={"img-2": None},
+            analyze_errors={"S336": PodctlError("StageError：已暂停")},
+        )
+        # 第 2 张没下载下来，第 3 张登记失败，第 4 张之前登记过（不再拆解）
+        _prepare(env.channel, _images(("om-1", "img-1"), ("om-2", "img-2"), ("om-3", "img-3"), ("om-4", "img-4")))
+        assert [call for call in env.bridge.calls if call[1] == "analyze"] == [("seed", "analyze", "S336", "--detach", "--notify")]
+        text = env.channel._reply_card.await_args.args[1]
+        for part in ("已登记 **S336**", "S100 之前登记过", "第 2 张图片没收到", "第 3 张图片登记失败（业务库连不上）", "S336 已登记，但拆解没开始（StageError：已暂停）"):
+            assert part in text, part
+        assert _reactions(env.channel, "DONE") == ["om-1", "om-4"] and list(env.inbox.iterdir()) == []
+        env.upstream.assert_not_awaited()
+
+    def test_already_registered_image_is_answered_here(self, intake):
+        env = intake([{"seed_id": "S100", "created": False, "note": "同一文件已登记过（按 sha256 判定）"}])
+        _prepare(env.channel, _images(("om-1", "img-1")))
+        assert [call[:2] for call in env.bridge.calls] == [("seed", "add")]
+        assert env.channel._reply_card.await_args.args[1] == "S100 之前登记过同一张图，没有重复登记。"
+        env.upstream.assert_not_awaited()
+
+    def test_engine_failing_on_every_image_hands_the_message_to_the_persona(self, intake):
+        env = intake([PodctlError("too many connections for role"), PodctlError("too many connections for role")])
+        reservation = MagicMock()
+        inbound = _images(("om-1", "img-1"), ("om-2", "img-2"))
+        _prepare(env.channel, inbound, reservation)
+        msg_id, handed = env.upstream.await_args.args
+        assert msg_id == "om-1" and handed is inbound
+        assert env.upstream.await_args.kwargs == {"source_message_ids": ["om-1", "om-2"], "reservation": reservation}
+        reservation.release.assert_not_called()
+        assert env.channel._reply_card.await_count == 0 and list(env.inbox.iterdir()) == []
+
+    def test_unexpected_error_hands_the_message_to_the_persona(self, intake):
+        env = intake([])
+        env.channel._pod_intake_download = AsyncMock(side_effect=RuntimeError("boom"))
+        _prepare(env.channel, _images(("om-1", "img-1")))
+        env.upstream.assert_awaited_once()
+
+    def test_messages_that_are_not_bare_images_in_a_pod_chat_go_to_the_persona(self, intake, monkeypatch):
+        env = intake([])
+        cases = [
+            _images(("om-1", "img-1"), text="[image]\n\n这张授权受限"),
+            _images(("om-1", "img-1"), chat_id="group-1"),
+            _images(("om-1", "img-1"), metadata={"parent_id": "om-0"}),
+            _images(("om-1", "img-1"), metadata={RESOLVED_FROM_PENDING_CLARIFICATION_METADATA_KEY: True}),
+            InboundMessage(channel_name="feishu", chat_id="chat-1", user_id="ou_x", text="[file]", thread_ts="om-1", files=[{"file_key": "f-1", "message_id": "om-1"}]),
+            InboundMessage(channel_name="feishu", chat_id="chat-1", user_id="ou_x", text="FLR0381", thread_ts="om-1"),
+        ]
+        for inbound in cases:
+            _prepare(env.channel, inbound)
+        # 这个单聊切到了别的人设
+        env.store.set_agent("feishu", "chat-1", "cursor-agent")
+        _prepare(env.channel, _images(("om-1", "img-1")))
+        # 没绑定账号：交回去，由原流程回绑定提示
+        env.store.set_agent("feishu", "chat-1", POD_PERSONA)
+        env.channel._resolve_identity = AsyncMock(return_value=_BLOCKED)
+        _prepare(env.channel, _images(("om-1", "img-1")))
+        env.channel._resolve_identity = AsyncMock(return_value=_OPEN)
+        monkeypatch.setattr(pod_intake, "POD_IMAGE_INTAKE", False)
+        _prepare(env.channel, _images(("om-1", "img-1")))
+        assert env.upstream.await_count == len(cases) + 3
+        assert env.bridge.calls == [] and env.channel._reply_card.await_count == 0
+        env.channel._pod_intake_download.assert_not_awaited()
+        env.channel._add_reaction.assert_not_awaited()
+
+    def test_skipped_when_pod_blanket_is_not_installed(self, intake, monkeypatch, tmp_path):
+        env = intake([])
+        monkeypatch.setattr(pod_intake, "podctl_path", lambda: tmp_path / "missing" / "podctl.py")
+        _prepare(env.channel, _images(("om-1", "img-1")))
+        env.upstream.assert_awaited_once()
+        assert env.bridge.calls == []
+
+    def test_download_reads_the_message_resource_with_a_size_cap(self, tmp_path):
+        from lark_oapi.api.im.v1 import GetMessageResourceRequest
+
+        channel, _store = _channel(tmp_path, _FakeBridge({}))
+        channel._GetMessageResourceRequest = GetMessageResourceRequest
+        channel._api_client = MagicMock()
+        stream = MagicMock()
+        stream.read.return_value = _PNG
+        resource = channel._api_client.im.v1.message_resource.get
+        resource.return_value = MagicMock(success=lambda: True, file=stream)
+        assert _run(channel._pod_intake_download("om-2", "img-2")) == _PNG
+        request = resource.call_args.args[0]
+        assert (request.message_id, request.file_key, request.type) == ("om-2", "img-2", "image")
+        stream.read.assert_called_once_with(FEISHU_MAX_INBOUND_FILE_BYTES + 1)
+        stream.read.return_value = b"x" * (FEISHU_MAX_INBOUND_FILE_BYTES + 1)
+        assert _run(channel._pod_intake_download("om-2", "img-2")) is None
+        resource.return_value = MagicMock(success=lambda: False, code=234003, msg="File not in msg.")
+        assert _run(channel._pod_intake_download("om-2", "img-2")) is None

@@ -13,8 +13,9 @@
 #   --reset-venv  删除旧的 gateway-venv 卷，让新镜像重新填充依赖（依赖版本有变化时必须加）
 #
 # 可覆盖的环境变量：UV_IMAGE（默认 local-uv:0.11.1）、APT_MIRROR、NPM_REGISTRY、PYPI_MIRROR、
-# DEER_FLOW_CURSOR_AGENT=0（不叠加 cursor-agent）、DEER_FLOW_FRONTEND=1（连前端一起构建、启动；
-# 缺省不带：前端在叠加文件里归 web profile，平时不跑）。BIND_HOST / PORT 写在 docker/.env 或先 export。
+# DEER_FLOW_CURSOR_AGENT=0（不叠加 cursor-agent）、DEER_FLOW_FRONTEND=1（连前端镜像一起重建，再用
+# scripts/fork/build-frontend.sh 构建生产版并启动；同步上游、前端依赖变了时用。缺省不动前端：它常驻 next start，
+# 只改了 frontend/ 源码时单独跑 build-frontend.sh）。BIND_HOST / PORT 写在 docker/.env 或先 export。
 
 set -euo pipefail
 
@@ -36,7 +37,6 @@ fi
 SERVICES=(redis gateway nginx)
 BUILD_SERVICES=(gateway)
 if [ "${DEER_FLOW_FRONTEND:-0}" = "1" ]; then
-    COMPOSE+=(--profile web)
     SERVICES+=(frontend)
     BUILD_SERVICES+=(frontend)
 fi
@@ -81,6 +81,11 @@ if [ "${1:-}" = "--reset-venv" ]; then
     echo "==> 删除旧的 gateway-venv 卷"
     (cd docker && "${COMPOSE[@]}" rm -sf gateway)
     docker volume rm deer-flow-dev_gateway-venv >/dev/null 2>&1 || true
+fi
+
+if [ "${DEER_FLOW_FRONTEND:-0}" = "1" ]; then
+    echo "==> 用新的前端镜像构建生产版（frontend/.next）"
+    bash scripts/fork/build-frontend.sh --no-restart
 fi
 
 echo "==> 启动 dev 栈（不再构建）"
