@@ -51,6 +51,7 @@
    - [ ] 机器人菜单各项（需飞书后台 event_key）
    - [ ] 角色流水线：卡片显示 todos / 子任务；`/status` 有子任务累计 token
    - [ ] Web 端能看到迁移后的旧线程；旧 software-team 会话继续对话人设不变
+   - [ ] 电脑版一次发 5–6 张图：日志只有一次 `flushing inbound file batch ... files=6`、没有 234003，agent 只回一次、登记 6 个 S 编号（2026-11-03 fork 补丁 `inbound_batch.py`）
 
 ## 阻塞项 / 风险
 
