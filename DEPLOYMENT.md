@@ -82,6 +82,22 @@ gateway 额外装上游的 `postgres` extra（asyncpg / psycopg：DeerFlow 主�
 
 ## 环境变量
 
+**值从哪来（2026-12-16 起）**：以 Infisical 为准，用的是 mooya-infra 管理的自建实例，项目 `deer-flow`。
+
+| 文件 | 现在是什么 | Infisical 位置 |
+| --- | --- | --- |
+| 根目录 `.env` | 软链，指向 `/etc/infra-secrets/deerflow-gateway.env`（600、root） | `prod` / `/gateway` |
+| `docker/.env` | 软链，指向 `/etc/infra-secrets/deerflow-docker.env` | `prod` / `/docker` |
+| `backend/.deer-flow/pod-blanket/secrets.env` | 原地渲染的实体文件（容器要读） | `prod` / `/pod-blanket` |
+| `backend/.deer-flow/secrets/postgres-test.env` | 原地渲染的实体文件 | `prod` / `/test` |
+
+- **改值不要直接改文件**，下次渲染会被覆盖。在服务器上按这个顺序做：
+  1. 用 mooya-infra 仓库的 `ops/secrets/set.sh` 写进 Infisical，值不经过聊天，也不进命令行参数。
+  2. 用 `ops/secrets/render.sh --target <名>` 渲染。目标名见 mooya-infra 的 `ops/secrets/targets.conf`：`deerflow-gateway`、`deerflow-docker`、`pod-blanket`、`deerflow-pgtest`。
+  3. 按下面各变量的说明重建 gateway（`.env`），或等下一条 podctl 自动生效（`secrets.env`）。
+- 下表和后文里写的「换值」「替换这里的值」，现在都按上面的流程做。
+- 容器里的 `/app/project/.env`、`/app/project/docker/.env` 是断链，这是预期的：gateway 的环境变量来自 compose 的 `env_file`，compose 在宿主机上读文件。
+
 ### `.env`（容器环境，经 `env_file` 注入 gateway）
 
 | 变量 | 说明 |
@@ -519,10 +535,10 @@ cd docker && DEER_FLOW_ROOT=$(cd .. && pwd) docker compose -p deer-flow-dev -f d
 - **`agents_api.enabled: true`（2026-12-07）**：网页里选 pod-blanket 人设对话要它。上游说明是「只在可信的已鉴权边界后打开」：这里都要登录、自助注册关着；成员在网页「改」人设只会在本人目录生成一份覆盖（他的飞书对话也跟着用这份，之后重装的人设他收不到——请他们别在网页改人设），删除碰不到全局人设。关掉改回 `false`（网页对话就选不了人设）。
 - **网页对话认人（2026-12-07，`app/channels/fork/web_identity.py`）**：浏览器会话发起的运行，服务端按登录人的飞书绑定写 `context.channel_user_id`（沙箱命令里的 `DEERFLOW_CHANNEL_USER_ID`），客户端自己带的照旧被上游清掉；渠道、PAT、免登录发起的运行不动。
 - **2026 端口已在阿里云安全组对公网开放（2026-10-09）**：安全组的授权对象应只填自己的出口 IP（`x.x.x.x/32`），不要 `0.0.0.0/0`：`/setup` 完成前谁先到谁建管理员，且入口是明文 HTTP。更稳妥的方式是 Cursor Remote-SSH 的端口转发（Ports → Forward 2026 → `http://localhost:2026`），不需要公网规则。
-- `/prod_data` 以读写方式挂进 gateway，agent 可以修改其中的文件（包括其他项目）。
+- `/prod_data` 以读写方式挂进 gateway，agent 可以修改其中的文件（包括其他项目）。2026-12-16 起，mooya 在那里的密钥文件（`.env`、`backend/.env`、`.env.dev`、`litellm-multi-provider-proxy/.env`）都是指向宿主机 `/etc/infra-secrets` 的软链，容器里只看到断链，agent 读不到明文。
 - 网关看门狗（2026-11-30）：宿主机 root 的 cron 每分钟 `docker exec` 探活，网关连续不应答时先原样重写仓库里的 `backend/app/channels/fork/__init__.py`（内容不变，只为触发热重载重拉 worker；以 root 写工作区文件），不行再自动 `docker restart deer-flow-gateway`（中断容器里的 podctl 后台），都会往 POD 推送群发一句；6 小时内最多重启 3 次。内存实占连续 3 分钟 ≥ 85% 时在推送群报一次，附占内存最多的进程命令行（截到 90 字符，podctl 命令行里没有密钥）。脚本只认 `GATEWAY_CONTAINER` 这一个容器，改它、关它（删 `/etc/cron.d/deer-flow-gateway-watchdog`）都要有 root。
 - 飞书已启用 `channel_connections` 且 `require_bound_identity`：未绑定用户的消息、卡片和菜单只收到绑定提示。连接码由 `onboard_member.py` 发（2026-10-31 起；以前是 Web 设置里连接飞书），把 `/connect` 连接码发到单聊后才可用。
-- 密钥只放 `.env`；`deploy/fork/config.yaml`、memory-bank、feature-plans、本文件都进 git，禁止写入真实密钥（CI 的 `memory-bank-guard` 会跑 gitleaks）。例外：pod-blanket 的 `backend/.deer-flow/pod-blanket/secrets.env`（gitignored、600），原因见「环境变量」。
+- 密钥以 Infisical 为准（2026-12-16 起，见「环境变量」开头）：`.env`、`docker/.env` 是软链，`secrets.env` 和 `postgres-test.env` 原地渲染。`deploy/fork/config.yaml`、memory-bank、feature-plans、本文件都进 git，禁止写入真实密钥（CI 的 `memory-bank-guard` 会跑 gitleaks）。
 - pod-blanket 当前 **`budget.enforce: false`**（用户决定）：不设上限、不计费用，付费调用只受批次大小、worker 时限、试运行窗口与审核积压上限约束。开 24 小时试运行前重新评估，恢复时改回 `true` 并填 `prices` / `budget`。
 - pod-blanket 不发 `X-Billing-Context`（会写进 mooya 生产库的租户账本）；不下单（`publish.auto_listing` 只能为 false）。2026-10-28 起的 Temu 半托上架（`temu.enabled`）默认每一款都要人在「选中的款」勾「确认上架」（`temu.operators` 可限定谁能勾），`temu.publish: box` 时连发布也由人在妙手里点。2026-10-30 起开了 `temu.auto` 的店（用户决定，先 3店）**人在候选表勾店铺就是同意上架**：程序替人确认、自动发布，标题只经程序复核（词表与格式，看不出图上的品牌 / IP）；兜底是 5 分钟犹豫期（撤销窗口）、取消「确认上架」即暂停、出错红卡与「上架要你看」，全程写 `trace_events`。能勾候选表的人就能让款上架，候选表协作者要控制在运营人员内。
 - Temu 官方 Partner 接口凭据（`TEMU_APP_KEY` / `TEMU_APP_SECRET`、每家店的 access_token）只放 `secrets.env`（600）：拿到 token 的人能改这家店已上架商品的标题等信息（改动进 Temu 审核）。`temu_open.enabled` 缺省关；`podctl temu open probe` 只读。token 到期前 7 天 doctor 提醒，到期去卖家中心重新授权。
@@ -533,7 +549,7 @@ cd docker && DEER_FLOW_ROOT=$(cd .. && pwd) docker compose -p deer-flow-dev -f d
   - **测试库另用角色**（2026-10-30）：`pod_blanket_test` 库和它的 public schema 归角色 `pod_blanket_test`（`CONNECTION LIMIT 10`，随机密码）；`pod_blanket` 收回了测试库的 CONNECT，测试角色也连不上业务库。10-29 傍晚 Postgres 单测和线上共用 `pod_blanket` 的 30 个连接，把正在跑的策划挤成「too many connections for role」，S32/S34/S35/S37 少了一大半方向，所以分开；引擎另加了连接重试和策划失败组串行重试一次。
   - **连接用法**（2026-11-17）：每个线程一条连接；所有进程在等模型回答、出图、Pattern DNA 编译时先放下本线程的连接（事务外才放），用库时再连。之前只有出图 worker 这么做：一次进几十张图时，几十个拆解进程等模型期间一直占着连接，策划阶段一个进程占 5 条，60 条常被占满（11-17 18:18 对话框「规格图」因此报错）。连不上时前台命令按 1/2/4/8 秒重试（网关调用限时 30 秒），后台任务（`bg.spawn` 拉起的）按 1/2/4/8/15/30/30/30 秒、约 2 分钟。还是连不上时命令输出 `db_busy`（说明里带 `too many connections`，网关照样当临时错误重交，拆解 / 策划由巡检自动重跑）。再出现时查 `pg_stat_activity` 里 `pod_blanket` 的连接是哪些 `podctl` 进程占着（宿主机 `nsenter -t <网关 pid> -n ss -tnp 'dport = :5431'` 对到进程），不要先调 `CONNECTION LIMIT`。
   - **端口暴露**：mooya 的 5431 端口绑定在 `0.0.0.0`，阿里云安全组不能对公网开放它。
-- DeerFlow 主库角色（2026-10-29）：`deerflow` 只是 `deerflow` 库的 owner（`CONNECTION LIMIT 30`），`deerflow_test` 只是 `deerflow_test` 库的 owner（`CONNECTION LIMIT 10`），两库都 `REVOKE CONNECT FROM PUBLIC`，测试角色连不上正式库；密码都是 24 字节随机值，以 SCRAM 预哈希经 stdin 建角色。`DATABASE_URL` 在上游沙箱的环境变量过滤名单里，不会进 agent 的 bash。`.env`（含这个密码与各家 API key）现在是 644，多用户宿主机上应改成 600。
+- DeerFlow 主库角色（2026-10-29）：`deerflow` 只是 `deerflow` 库的 owner（`CONNECTION LIMIT 30`），`deerflow_test` 只是 `deerflow_test` 库的 owner（`CONNECTION LIMIT 10`），两库都 `REVOKE CONNECT FROM PUBLIC`，测试角色连不上正式库；密码都是 24 字节随机值，以 SCRAM 预哈希经 stdin 建角色。`DATABASE_URL` 在上游沙箱的环境变量过滤名单里，不会进 agent 的 bash。`.env`（含这个密码与各家 API key）2026-12-16 起是软链，指向的渲染文件是 600、root。
 - pod-blanket 认上传人（2026-11-03）：引擎只读渠道会话表 `channels/store.json`（不连 DeerFlow 主库；沙箱子进程本来就剔掉了 `DATABASE_URL`），飞书应用多开一项应用身份的 `contact:user.base:readonly`（获取用户基本信息，引擎只用来取姓名；通讯录权限范围只放 POD 成员即可；只开 `contact:contact.base:readonly` 取不到姓名）。业务库 `seed_uploaders` / `uploaders` 记 open_id 和姓名，不记手机号、邮箱。
 - pod-blanket 的 OSS 凭证与 mooya 共用同一套 AK/SK（泄露的影响范围相同）；只用 `pod-blanket/` 前缀，主桶没有生命周期规则（2026-10-13 确认）。加固建议：换成只授权 `pod-blanket/*` 的 RAM 子账号。
 - pod-blanket 调 mooya 机器调用接口的令牌只放 `secrets.env`（600），mooya 侧只存 sha256；这个令牌只能建 / 查 / 取消自己建的图案管线任务、读这些任务的原图（租户 `platform_internal`），没有别的 mooya 权限。mooya 没配 `SERVICE_API_CLIENTS` 时接口一律 503（fail-closed）。
