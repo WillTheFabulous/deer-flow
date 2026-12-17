@@ -1,8 +1,13 @@
 # POD 全自动上架与留痕 · 进度
 
-[Last Updated: 2026-11-30 · 150 单套图早已出完却被本机图位核对挡住、从没交给 mooya（2D 标签 77 款一款没上过）：派生场景图按标题补方案 id、mooya 模式交单前本机不查图位，04:46 上线后第一轮交出 133 款；「上架没交出去」提醒发推送群；mooya 侧失败单 95 单全部上架 · 2026-11-27 · `temu retry` 不再被在跑的 sync 刷回 +「建箱卡住」提醒发推送群（19:08；mooya 19:00 上了建箱重试与样板缺属性整店等待），68 个多图包已清、6 单重试已上架 · 2026-11-26 · 11-24 晚起六店上架全失败：Temu 毛毯类目新增必填「内衬材质」，mooya 样板补上后在 mooya 侧重试 1096 单、1089 单已上架；`temu retry`（mooya 模式）会被在跑的 sync 刷回 · 2026-11-21 · 套图同时 6 → 12 套，每小时约 38 套 · 2026-11-20 · 殷慧敏昨天 4店 / 6店 260 款卡在套图队列（前面约 567 套），flare 额度已恢复 · 2026-11-13 · 5店 / 6店接入（WMT / LMT 全自动，精作款 05MT / 06MT，查款认带店号开头的货号）· 2026-11-10 · 「已选中」「N店已选」勾上立刻出现（视图版本 11）· 认出机器人自己的改动 · 换店不撤回 · 选中时刻记勾的那一刻 · `review restore`]
+[Last Updated: 2026-12-10 · 1店礼品折叠主图：勾了 1店的款交折叠预设、本机图位校验不算折叠图、缺折叠图按缺图自愈（worktree，未上线）· 2026-11-30 · 150 单套图早已出完却被本机图位核对挡住、从没交给 mooya（2D 标签 77 款一款没上过）：派生场景图按标题补方案 id、mooya 模式交单前本机不查图位，04:46 上线后第一轮交出 133 款；「上架没交出去」提醒发推送群；mooya 侧失败单 95 单全部上架 · 2026-11-27 · `temu retry` 不再被在跑的 sync 刷回 +「建箱卡住」提醒发推送群（19:08；mooya 19:00 上了建箱重试与样板缺属性整店等待），68 个多图包已清、6 单重试已上架 · 2026-11-26 · 11-24 晚起六店上架全失败：Temu 毛毯类目新增必填「内衬材质」，mooya 样板补上后在 mooya 侧重试 1096 单、1089 单已上架；`temu retry`（mooya 模式）会被在跑的 sync 刷回 · 2026-11-21 · 套图同时 6 → 12 套，每小时约 38 套 · 2026-11-20 · 殷慧敏昨天 4店 / 6店 260 款卡在套图队列（前面约 567 套），flare 额度已恢复 · 2026-11-13 · 5店 / 6店接入（WMT / LMT 全自动，精作款 05MT / 06MT，查款认带店号开头的货号）· 2026-11-10 · 「已选中」「N店已选」勾上立刻出现（视图版本 11）· 认出机器人自己的改动 · 换店不撤回 · 选中时刻记勾的那一刻 · `review restore`]
 
 ## 当前阶段
+
+**2026-12-10 1店礼品折叠主图（用户定；worktree `/work/deerflow/deer-flow-foldlead`，分支 `fork/pod-fold-lead`，未上线）**：mooya 侧见 `feature-plans/blanket-fold-lead`。
+- 改：新 `podflow/gift_fold.py`；`scenes.enqueue` 勾了 `mooya.fold_stores` 里的店（入队那一刻的 `store_listings`）就交 `pod_blanket_fold` / `pod_blanket_2d_fold`，trace / 返回值带 `gift_fold`；`scenes.status` 带 `preset_fold` / `preset_2d_fold` / `fold_stores`，每套 `gift_fold`，2D 折叠预设也算 `label_2d`；`temu_assets.slot_problems` 不算礼品折叠图、本机引擎 `prepare` 不上它；`_heal_plan` 折叠预设的 partial 套图缺折叠图按缺图补（`temu_assets.fold_missing`）。
+- 测试：新 `tests/test_gift_fold.py` 6 个过；4 项变异（不选折叠预设 / 图位算上折叠图 / 自愈不看折叠图 / 2D 折叠不算 2D）各自变红；改前基线 test_temu / test_label_2d / test_auto_listing / test_scenes 96 过；ruff check 干净。
+- 上线顺序：mooya 5175 有两个预设 + 店铺规则（1店 lead、其余店 drop）之后，以线上为底三方合并拷入，再在 `podflow.yaml` 配 `mooya.fold_stores: [s1]`（样例同步加三项）。回退：去掉 `fold_stores`。
 
 **2026-11-30 上架积压放行**（用户：感觉很多款没上去；副本 `.pod-slotcheck-wip` → 三方合并 `.pod-slotcheck-merge`，04:46:49 上线，见 `.pod-temu-NOTE.md` 同日一节）：
 - 查清：mooya 引擎正常。11-29 20:44 网关被 OOM 杀掉（规格图任务恢复与防复发，不在这里）。150 单 queued 套图早已出完、货号也有，却从没交给 mooya（最早 10-31），全卡在本机图位核对：2D 标签 77 款（11-11 起一款没上过：加标的派生副本在本机没有方案 id）、11-22–11-27 重复入图的 28 款（本机清单停在 18 / 19 / 28 张，mooya 早删到 10 张），其余是缺图 / 顺序不对 / 旧租户 / 套图没出成。本机拦截只记在本轮 waiting、不提醒。另 8 款（11-13 JUHP0741–0749 / FLRP0541）是人在「选中的款」取消了「确认上架」。

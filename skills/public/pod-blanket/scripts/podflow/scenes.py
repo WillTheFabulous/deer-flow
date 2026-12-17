@@ -4,7 +4,8 @@
 - 入队 `enqueue`：「选款完成」时自动给这个任务里选中、已入库、还没出过套图的款入队（`after_accept`）；
   也可以手动 `podctl scenes start --seed S01 | --asset IMG…`（`--force` 连已出过的也重出）。
   选中时在候选表勾了「2D 标签」的款（label2d.py）用 `mooya.preset_2d`（缺省 pod_blanket_2d，mooya 入包时给场景图加
-  「2D flat printing」），其余 `mooya.preset`；预设记在 scene_sets.preset，自愈 / 手动重出沿用记下的选择。
+  「2D flat printing」），其余 `mooya.preset`；勾了 `mooya.fold_stores` 里的店（1店）的款换成对应的折叠预设，多出一张
+  礼品折叠图（gift_fold.py，2026-12-10）。预设记在 scene_sets.preset，自愈 / 手动重出沿用记下的选择。
 - 推进 `sync`（后台 `podctl scenes sync`，租约 scenes_syncer，同一时刻只有一个进程）：同时最多
   `scenes.max_in_flight` 款在 mooya 上出图（停着等人工 / 已暂停的不算，刚停下时按任务发「套图等人工」卡片）；
   排着的按 `scenes.queue_order` 交（缺省 day_person：先交更早那天上传的、同一天按人轮流，见 fair_order）；
@@ -44,6 +45,7 @@ from . import (
     fair_order,
     feishu,
     feishu_table,
+    gift_fold,
     images,
     label2d,
     labels,
@@ -277,7 +279,8 @@ def enqueue(
     retry_failed: bool = True,
 ) -> dict[str, Any]:
     """给选中的款入队出套图。正在出的不重复入队；出完过的要 force；没出成 / 停掉的看 retry_failed。
-    选中时勾了「2D 标签」的款（label2d.wanted）用 mooya.preset_2d，其余用 mooya.preset；预设记在这一套上，交的时候照它交。"""
+    选中时勾了「2D 标签」的款（label2d.wanted）用 mooya.preset_2d，其余用 mooya.preset；勾了 mooya.fold_stores 里的店的款
+    （gift_fold.wanted）换成对应的折叠预设。预设记在这一套上，交的时候照它交。"""
     if not enabled(ctx):
         raise StageError("scenes.enabled 为 false：套图没有打开")
     if not seed_id and not asset_ids:
@@ -303,6 +306,7 @@ def enqueue(
         queue.append(asset)
     preset_plain = str(ctx.setting("mooya.preset") or "pod_blanket")
     labelled = label2d.wanted(ctx, [a["asset_id"] for a in queue])
+    folded = gift_fold.wanted(ctx, [a["asset_id"] for a in queue])
     queued = []
     now = now_iso()
     with ctx.db.tx() as conn:
@@ -320,7 +324,11 @@ def enqueue(
                 continue
             set_id = next_id(conn, "scene")
             with_label = asset["asset_id"] in labelled
-            preset = label2d.preset(ctx) if with_label else preset_plain
+            with_fold = asset["asset_id"] in folded
+            if with_fold:
+                preset = gift_fold.preset(ctx, label_2d=with_label)
+            else:
+                preset = label2d.preset(ctx) if with_label else preset_plain
             conn.execute(
                 "INSERT INTO scene_sets(set_id, asset_id, seed_id, status, preset, requested_by, created_at, updated_at)"
                 " VALUES(?, ?, ?, 'queued', ?, ?, ?, ?)",
@@ -350,6 +358,7 @@ def enqueue(
                     "force": force,
                     "previous": current["set_id"] if current else None,
                     "label_2d": with_label,
+                    "gift_fold": with_fold,
                 },
             )
             queued.append(
@@ -358,6 +367,7 @@ def enqueue(
                     "asset_id": asset["asset_id"],
                     "seed_id": asset["seed_id"],
                     "label_2d": with_label,
+                    "gift_fold": with_fold,
                 }
             )
     return {"queued": queued, "skipped": skipped}
@@ -1252,7 +1262,8 @@ def _heal_plan(ctx: Ctx, row: dict[str, Any]) -> str | None:
     retry_limit = int(ctx.setting("scenes.auto_retry_failed", 1) or 0)
     can_resubmit = _heal_resubmits(ctx, row["asset_id"]) < retry_limit
     if row["status"] == "partial":
-        if not temu_assets.slot_check(ctx, row["set_id"]):
+        # 折叠预设的套图缺礼品折叠图也算缺：图位校验不看这张，补缺图要补上它（1店第 1 张用它）
+        if not temu_assets.slot_check(ctx, row["set_id"]) and not temu_assets.fold_missing(ctx, row):
             return None
         if (
             int(heal.get(mooya.ACTION_REGENERATE_MISSING) or 0) < HEAL_MISSING_MAX
@@ -1931,6 +1942,9 @@ def status(ctx: Ctx, seed_id: str | None = None) -> dict[str, Any]:
         "base_url": ctx.setting("mooya.base_url"),
         "preset": ctx.setting("mooya.preset"),
         "preset_2d": label2d.preset(ctx),
+        "preset_fold": gift_fold.preset(ctx, label_2d=False),
+        "preset_2d_fold": gift_fold.preset(ctx, label_2d=True),
+        "fold_stores": sorted(gift_fold.stores(ctx)),
         "counts": dict(Counter(r["status"] for r in items)),
         "seeds": {k: v for k, v in per_seed.items() if not seed_id or k == seed_id},
         "sets": [
@@ -1942,7 +1956,8 @@ def status(ctx: Ctx, seed_id: str | None = None) -> dict[str, Any]:
                 "task": names[r["asset_id"]]["task"],
                 "status": r["status"],
                 "status_label": STATUS_LABELS[r["status"]],
-                "label_2d": r.get("preset") == label2d.preset(ctx),
+                "label_2d": r.get("preset") in (label2d.preset(ctx), gift_fold.preset(ctx, label_2d=True)),
+                "gift_fold": gift_fold.is_fold_set(ctx, r),
                 "step": r["step_label"],
                 "mooya_job_id": r["mooya_job_id"],
                 "progress": f"{r['actual'] or 0}/{r['expected'] or 0}"

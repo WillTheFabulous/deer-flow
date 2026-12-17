@@ -401,6 +401,10 @@ mooya:
   preset: pod_blanket                          # mooya 侧的预设名（毯子、图案管线默认参数）
   preset_2d: pod_blanket_2d                    # 候选表勾了「2D 标签」的款用这个预设：出图同上，mooya 入包时给 7 张场景图
                                                # 加左下角「2D flat printing」（07 机洗 / 08 适用场景和尺码图不加），见 label2d.py
+  fold_stores: []                              # 勾了这几家店（key，如 [s1]）的款交折叠预设，多一张礼品折叠图：mooya 上 1店时它排第一、
+                                               # 去掉 02，其他店不上（gift_fold.py，2026-12-10）；空 = 不出
+  preset_fold: pod_blanket_fold                # 折叠预设：出图同 preset，多一张礼品折叠绳结
+  preset_2d_fold: pod_blanket_2d_fold          # 同时勾了「2D 标签」的款用这个
   timeout_seconds: 60                          # 单次请求超时（建任务要上传一张原图）
   # 另加的客户端（每个绑 mooya 的一个租户，令牌各写在 secrets.env）。每套套图记着交它的客户端，查进度、取图都用它；
   # 老客户端 legacy（上面的 token_name，platform_internal）留着查以前交的套图

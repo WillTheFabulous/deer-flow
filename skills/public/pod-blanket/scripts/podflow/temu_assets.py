@@ -6,6 +6,8 @@
   其余照清单先后，所以上架顺序 = 1–2 那一对、3 尺码图、4–8 其余点缀、9 适用场景、10 机洗。
   校验（`temu.images.check_slots`，缺省开）：正好 10 张，清单最后一张是尺码图（role insert），1–2 是 04 / 05，8 / 9 是 08 / 07；
   对不上不自动上，原因写明哪一位不对。顺序只认 mooya 一处，不在这里重排别的位置。
+  勾了 1店的款多一张礼品折叠图（gift_fold.py，2026-12-10）：校验不算它，mooya 上 1店时把它放第 1 张、其他店不上；
+  本机引擎（temu.engine: local）不上它。
 - 字标：用交这套套图的那个 mooya 客户端按导出口径取（variant=export）：字标租户（ai_temu_deerflow）贴 MIANDUDU，
   和交付工作台导出 ZIP 同一个函数。2026-10-28 前在 platform_internal 交的旧套图取不到带字标的图，不自动上。
 - 转换：原 wechat_flr.py 的 write_member_as_jpg 原样照搬（RGBA 用 alpha 贴到白底、其余模式转 RGB、JPEG 质量 95、不缩放），
@@ -25,7 +27,7 @@ from typing import Any
 
 from PIL import Image
 
-from . import mooya, scenes, store, trace
+from . import gift_fold, mooya, scenes, store, trace
 from .context import Ctx
 from .db import log_event
 from .stages.common import StageError
@@ -112,7 +114,8 @@ def _plans_by_title(ctx: Ctx, set_id: str) -> dict[str, str]:
 
 
 def slot_problems(files: list[dict[str, Any]]) -> list[str]:
-    """交付清单对不对得上标准 10 张图位；空 = 对得上。"""
+    """交付清单对不对得上标准 10 张图位；空 = 对得上。礼品折叠图不算在这 10 张里。"""
+    files = gift_fold.without_fold(files)
     if len(files) != SLOTS:
         return [f"交付清单是 {len(files)} 张，点缀版应当正好 {SLOTS} 张"]
     problems = []
@@ -196,6 +199,13 @@ def slot_check(ctx: Ctx, set_id: str) -> list[str]:
     return slot_problems(_delivery(ctx, set_id))
 
 
+def fold_missing(ctx: Ctx, row: dict[str, Any]) -> bool:
+    """按折叠预设交的这一套（scene_sets 行），交付清单里却没有礼品折叠图。"""
+    if not gift_fold.is_fold_set(ctx, row):
+        return False
+    return not any(gift_fold.is_fold_file(f) for f in _delivery(ctx, row["set_id"]))
+
+
 def _link_days(ctx: Ctx) -> int:
     return int(ctx.setting("temu.images.link_days", 30))
 
@@ -211,7 +221,7 @@ def prepare(ctx: Ctx, asset_id: str, *, force: bool = False) -> dict[str, Any]:
     if existing and existing.get("prepared_at") and not force:
         # 链接快到期只重签（不重取图：字标落点每次随机，重取会换一套图）
         return _resign_files(ctx, existing) if _expiring(ctx, existing) else existing
-    files = listing_order(_delivery(ctx, row["set_id"]))
+    files = listing_order(gift_fold.without_fold(_delivery(ctx, row["set_id"])))
     oss = store.client(ctx)
     days = _link_days(ctx)
     out_files: list[dict[str, Any]] = []
