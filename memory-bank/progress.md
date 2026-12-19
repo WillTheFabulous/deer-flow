@@ -1,7 +1,15 @@
 # Progress
-[Last Updated: 2026-12-15]
+[Last Updated: 2026-12-19]
 
 ## 已完成里程碑
+
+### 2026-12-19 POD 地毯上线：毛毯 / 地毯分表选款 + 扩图、地毯套图、全自动上架（mooya 22:15 上 5175；deer-flow 22:30 代码 / 22:42 开关；`feature-plans/pod-rug`）
+
+- 做了什么：每个任务两张候选表（毛毯 / 地毯，同一批图各选各的），两张表的「N店已选」带另一品类已选的店；勾地毯店 5 分钟后交 mooya `/outpaint` 扩成 2:3 → 另建地毯款（`assets.status='rug'`）→ `pod_rug` 套图 → 全自动上架（mooya 地毯样板，2–6 店借 1 店样板）；「选中的款」「已上架的款」加品类；地毯规格图 / 定制本期不做。
+- 关键文件：`rug.py` / `rug_tables.py` / `rug_canvas.py`、网关 `pod_cards.py`（`pod_rug_add`）；新表 5 张（只加不改）。
+- 验证：SQLite 全量 1220、Postgres 相关 168、网关 162、人设 2 全过；线上 `doctor` 地毯 9 项 ok（含 mooya 店铺行两边一致）。
+- 部署要点：线上就是 `main`，合 PR #3 后 pull；先上代码再改配置（旧代码不认 `category`）；`podflow.yaml` 加 6 家地毯店（DTA…DTF）进 `temu.auto.stores`、`preset_rug`、`day_blocks: 220`；人设重装。回退 `rug.enabled: false`，细节见 `.pod-temu-NOTE.md` 12-19。
+- 经验：三路并行实现时，合并后按合并后的代码重核共享函数的口径（`approved_assets` 带不带地毯款）；外部接口的 502 分清网关层（不记次数）和端点自己判的失败（记次数）。
 
 ### 2026-12-15 开通金丹虹、杨笛
 
