@@ -306,6 +306,7 @@
 - 地毯契约（`podflow/rug.py` / `rug_tables.py` / `rug_canvas.py`，2026-12-18，`feature-plans/pod-rug`，开关 `rug.enabled`）：
   - **地毯款 = 独立素材 R**：`assets.status='rug'`、`slot_id='rug@<原图 S>'`、`job_id` / `variant_id` 同 S、不设 `parent_asset_id`；在用 `human_decision='approved'`、撤掉 `rejected`（没有 reviews）。裂变侧 / 毛毯侧查询按状态白名单天然不含 R，其余带 `rug.NOT_RUG`；按选中的款走的下游（「选中的款」、套图、上架、交付包、查款、已上架的款）包含 R：`scenes.approved_assets` / `seed_counts` 缺省带 R，`rug_assets=False` 只要毛毯。给人看的称呼用 `labels.asset`（带「（地毯）」），`stages/plan.asset_label_of` 不带。
   - **地毯结论只在 `rug_items`（按 S）**：decision 空 / approved / rejected，毛毯的 reviews 与 S 的 `human_decision` 一律不动；`rug_tables`（按任务）/ `rug_rows` / `rug_codes` / `category_mirrors`（两张表程序写的「地毯已选」「毛毯已选」）。清理（`purge_old`）先删飞书上的地毯表行，再删库里的 rug_* 与 R。
+  - **建地毯表的时机**：要地毯表（`rug_tables` 有行）、毛毯表已建、任务归到某一天（`seed_places.day`）才建。`candidates._sync_locked` 在 `_add_rows` 之后做一遍 `rug_tables.sync`；预留行那一步（`_sync_slot_rows`，新任务的毛毯表多在这里建）建了毛毯表、`rug_tables.creates_due` 为真时同一轮再做一遍，并再跑一次 `_sync_names`（毛毯表后缀「毛毯候选」）。
   - **店铺品类**：`Store.category`（blanket 缺省 / rug），列名只在同一品类内唯一，`stores.column_stores(ctx)` 缺省只给毛毯店；`store_tick_pending` 按表，`candidate_stores.forget_pending(..., table_id=)` 必传。「N店已选」按隐藏公式列「店铺键」（`CONCATENATE(IF(AND(NOT(ISBLANK(选款结果)),N店列),"N店 ",""),…,镜像列)`）筛 `contains`（v3 读回 `intersects`，比较时当同一个）。
   - **扩图后台** `rug_canvas.sync`（租约 `rug_canvases`，bg kind `rug`）：mooya `/outpaint` 401 / 403 全局退避 30 分钟；连不上 / 5xx / 429 / 超时不记次数、隔 10 分钟；其余 4xx、端点 502 + JSON `error`、回图不对记次数，满 `max_attempts` failed 进「POD 待办」；建 R 前再查 decision。`apply_stores(R)` = 定店 → 领号 → `pod_rug` 套图 → 自动确认（不跑毛毯图位校验）。人改地毯标题走 `title_sync.save_human_title`（不跑本机毛毯规则，原样交 mooya 复核）；本机上架引擎挡 R。
 
@@ -459,6 +460,7 @@
 - 上游（mooya）已有同口径预检时，本机别再拦一遍：本机数据是某一刻拉的快照，上游改过包（删重复图、换派生图）就旧了。2D 款与重复入图的款因此被本机图位核对挡了半个月（2026-11-30）。本机只等本机才知道的（货号、套图出完）。
 - 「在等」的状态必须有人看得见：只记在本轮 `out.waiting`、不写备注不提醒的拦截，150 单堆了一个月没人发现。要么写进上架备注，要么超时提醒（`listing_alerts` 没交出去一类）。
 - 几路并行改同一个引擎时，各路在隔离副本里核对的「谁包含谁」看不到别路对共享函数缺省值的改动：合并后按合并后的代码重核，别照搬单路结论（2026-12-18 地毯：下游那一路以为地毯款不进交付包，其实 `approved_assets` 已改成缺省带上）。
+- 测试配置和线上缺省不一致时，整条线上路径可能没人测到：`tests/conftest.py` 缺省关着 `table.reserve_rows`，线上没写、缺省开着，地毯三路的测试都只走了「有图才建表」，漏了「预留行先建毛毯表」，地毯表晚了一整轮（2026-12-21）。新功能的端到端用例按线上的开关来配。
 - 外部接口的 502 要分清是网关回的（不是 JSON，暂时性，不记次数）还是端点自己判的失败（JSON `error`，记次数）；都当暂时性的话，一张永远失败的输入会一直重试、一直花钱（2026-12-18 地毯扩图）。
 
 ### 运维

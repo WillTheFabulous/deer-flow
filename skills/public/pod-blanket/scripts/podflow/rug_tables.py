@@ -789,6 +789,11 @@ def _creates_pending(ctx: Ctx) -> list[str]:
     ]
 
 
+def creates_due(ctx: Ctx) -> bool:
+    """开着地毯、有现在就能建的地毯表（条件同 _creates_pending）：表格同步在预留行那一步建完毛毯表后，据此同一轮再做一遍。"""
+    return enabled(ctx) and bool(_creates_pending(ctx))
+
+
 def _ensure_table(ctx: Ctx, api: feishu.Client, info: dict[str, Any], seed_id: str) -> dict[str, Any]:
     """建这个任务的地毯候选表：从那本周表格的「地毯候选表模板」复制到毛毯表那个家（同一天、同一上传人文件夹），那本写满了
     就标满、进续本（同 candidates._ensure_table）；复制件的列、视图 id 和模板一样，公式里的表 id 改成这张表的。"""

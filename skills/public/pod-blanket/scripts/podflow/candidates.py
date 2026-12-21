@@ -2127,7 +2127,8 @@ def _sync_locked(
     → 同步已定的状态 → 补 / 续链接 → 表名跟上任务名字和选款状态 → 预留行（建、没出成、删）
     → 表顶的按钮行、交付包行和套图行 → 候选行的交付包链接 → 各行的「排序」→ 归档 / 调出的任务挪表。
     最前面先备好模板表（新表从它复制）。补完新行后做地毯候选表（rug_tables.sync：建表、行、表顶、选款结果、镜像列、
-    挪表），要在改表名之前（有地毯表的任务毛毯表后缀是「毛毯候选」）。"""
+    挪表），要在改表名之前（有地毯表的任务毛毯表后缀是「毛毯候选」）。新任务的毛毯表多半是预留行那一步才建的：这一步
+    建了毛毯表、又有能建的地毯表时，同一轮再做一遍地毯表、再改一次表名，地毯表不晚一整轮。"""
     from . import rug_tables, table_template  # 都依赖本模块，放到用时再导入
 
     template = table_template.ensure(ctx, api, info, errors)
@@ -2154,7 +2155,12 @@ def _sync_locked(
     if store_cells:
         out["store_cells"] = store_cells
     slots = _sync_slot_rows(ctx, api, info, errors)
-    out["tables_created"] += slots.pop("tables_created")
+    slot_tables = slots.pop("tables_created")
+    out["tables_created"] += slot_tables
+    if slot_tables and rug_tables.creates_due(ctx):
+        for key, value in rug_tables.sync(ctx, api, info, errors).items():
+            rug_out[key] = rug_out.get(key, 0) + value
+        out["renamed"] += _sync_names(ctx, api, info, errors)
     plan = _top_plan(ctx)
     out["top"] = _sync_top(ctx, api, info, errors, plan)
     out["packages"] = _sync_packages(ctx, api, info, errors)

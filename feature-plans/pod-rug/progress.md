@@ -1,11 +1,10 @@
 # 进度：POD 地毯（pod-rug）
 
-[Last Updated: 2026-12-18]
+[Last Updated: 2026-12-21]
 
 ## 当前阶段
 
-- 三路落码已合并、全量测试过（worktree `/work/deerflow/deer-flow-rug`，分支 `feat/pod-rug-category-willthefabulous-20261218`）；待推分支开 PR，等 mooya 先上 5175 后再上线。
-- 线上主目录就在 `main` 的 `eac6d1d3`（= 本分支基线，pod-blanket 和 fork 目录没有未提交改动）：上线 = 合 PR 后主目录 `git pull --ff-only`，代码不用三方合并；线上 `podflow.yaml` 仍要手工合并，记进 `.pod-temu-NOTE.md`。
+- **已上线**（12-19，用户确认后按顺序做）：mooya PR #17 合并、22:15 上 5175、写 `ai_temu_deerflow` 地毯店铺行 → deer-flow PR #3 合并（`05606f33`）、22:30 主目录 pull → 22:42 打开 `rug.enabled`（`rug.since` = 22:46:20）。等第一款地毯选中，按「待手测」逐项核对。
 
 ## 已完成
 
@@ -20,18 +19,27 @@
   - Postgres 模式（`pod_blanket_test`；网关镜像一次性容器，代码只读挂载、借网关网络、`flock` 防并发、连接串不是测试库就不跑）：3 个地毯测试文件 + `test_maintenance_purge` / `test_job_redo` / `test_tasks` / `test_shelf` / `test_dashboard` / `test_feishu_table` / `test_store_boards` / `test_scenes`，**168 passed**（42 分 47 秒）。
   - 网关 `backend/tests/test_channels_fork_pod.py`：**162 passed**（新加 `test_rug_add_*` 与两段链接断言；宿主机 venv 的 langgraph 太旧，用网关镜像起一次性容器、网关 venv 只读挂载、断网跑）。
   - ruff：全部改过的 Python 文件 `All checks passed!`；`pod_cards.py` 与网关测试 `ruff format --check` 干净。
+- 2026-12-19 上线（用户选「现在按顺序全上」、跳过 5174 冒烟）：
+  - mooya：PR #17 squash 合并 `675a5eb`；22:15–22:27 `deploy.sh internal hot` 11 个文件，冒烟过；生产库 `ai_temu_deerflow` 新建 `s1rug`–`s6rug`（box）。见 mooya `memory-bank/domains/service-api/deploy-log.md`。
+  - **顺序改了一处**：原计划先改线上配置再合 PR，实施时发现旧代码不认识店铺的 `category`，会把地毯店当毛毯店往所有毛毯候选表里加列，所以先合 PR #3（`05606f33`）、22:30 主目录 `git pull --ff-only`，再改配置。
+  - 22:31 网关热重载正常；22:3x 第一条 podctl 建好新表；`podflow.yaml` 加 6 家地毯店、`preset_rug`，22:42 打开 `rug.enabled`、6 家进 `temu.auto.stores`、`day_blocks: 220`；人设 22:58 整份重装（`test_fork_personas.py` 2 过）。
+  - 读回：`doctor` 90 项 0 错误（9 个 warn 是老的），地毯 9 项全 ok（含 mooya 店铺行两边一致）；`rug status` enabled / ready；`table status` 的 `candidates.rug` 没有错误。备份与回退见 `.pod-temu-NOTE.md` 12-19 一节。
+- 2026-12-21 用户报「12-21 上传的图没有地毯表」：
+  - 现场：11:43–11:49 传的 38 个任务都记成了要地毯表，但只有 4 个建出了表；12 个毛毯表已有、地毯表没建，22 个毛毯表本身还没出来。11:44 那一轮在 12:37 建了 4 张；13:02 那一轮在 14:40 补上了其余已有毛毯表的。
+  - 根因：表格同步（一轮 50–80 分钟）里地毯那一步只做一遍，排在 `_add_rows` 之后；新任务的毛毯表多在后面的预留行那一步（`_sync_slot_rows`）才建，地毯表就要等下一轮。三路的测试都没走到这条路：测试配置缺省关着 `table.reserve_rows`，线上没写、缺省开着。
+  - 修：`candidates._sync_locked` 在预留行那一步建了毛毯表、又有能建的地毯表（`rug_tables.creates_due`）时，同一轮再做一遍 `rug_tables.sync` 和 `_sync_names`；回归测试 `test_task_with_only_reserved_rows_gets_its_rug_table_in_the_same_sync`（打开 `table.reserve_rows`，改之前失败）。
+  - 另起 `feature-plans/pod-table-sync-perf/` 排查一轮为什么要 50–80 分钟。
 
 ## 下一步
 
-1. 推分支、按模板开 PR（不合并）。
-2. mooya PR #17 合并后上 5175（`deploy.sh internal hot`）；`ai_temu_deerflow` 写地毯店铺行 `s1rug`…`s6rug`（生产库，等用户确认）。
-3. 线上 `podflow.yaml`：`temu.stores` 加 6 家地毯店、`mooya.preset_rug`、`table.book_limits.day_blocks: 220`，先不开 `rug.enabled`；合 PR、主目录 pull；`podctl doctor` 看「POD 地毯」几项。
-4. 打开 `rug.enabled`；每家地毯店先 `publish=box` 上一款、在妙手核对，再改全自动。
+0. 12-21 的修复（地毯表同一轮建出）合并上线后，看下一轮新任务的毛毯表、地毯表建表时间在同一轮。
+1. 等第一款地毯：新任务（22:46 之后上传）两张表；或老任务点「加地毯表」。勾地毯店后看扩图、地毯款、地毯套图、box 进采集箱。
+2. 每家地毯店各核对一款后，mooya 那边把这家店改 `publish=auto`（生产库，先问人）。
+3. 看 22:43 起那次表格同步跑完的结果（「选中的款」视图版本 3、仪表盘列版本 6、品类列）。
 
 ## 阻塞项
 
-- 用户：确认 mooya 生产库店铺行与 5175 部署时间；确认 deer-flow 上线时间（`skills/` 改动对线上立刻生效）。
-- mooya：PR #17 合并、上 5175。
+- 无；等用户勾第一款地毯。
 
 ## 待手测
 

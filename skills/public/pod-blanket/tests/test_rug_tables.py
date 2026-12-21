@@ -309,6 +309,36 @@ def test_new_task_gets_a_rug_table_from_its_template(home, fake, seed_image, mon
     assert ui.dashboard(ctx, viewer="feishu:ou_uploader")["rug_table_url"] == link["rug_url"]
 
 
+def test_task_with_only_reserved_rows_gets_its_rug_table_in_the_same_sync(home, fake, seed_image, monkeypatch) -> None:
+    """方向确认了、还没出图的新任务：毛毯表在预留行那一步才建（_sync_slot_rows 排在地毯那一步后面），地毯表要在同一次
+    同步里跟着建，不等下一轮（2026-12-21 线上一轮要跑 50–80 分钟，地毯表晚了一整轮）。"""
+    _home(home, fake)
+    # 线上没写这一项、缺省开着；测试的配置缺省关着，所以别的用例走的都是「有图才建表」那条路
+    set_config(home, "table.reserve_rows", True)
+    ctx = reopen(home)
+    bootstrap(ctx, seed_image, limit=1)
+    with ctx.db.tx() as conn:
+        conn.execute("UPDATE seeds SET created_at = ?", (TUESDAY,))
+    set_seed_name(ctx, "S01", "森林伙伴")
+    _fake_canvas(monkeypatch)
+    _template_with_fit(ctx, fake)
+    feishu_table.sync(ctx)
+    out = candidates.sync(ctx)
+    # 还没有图：候选行一张没有，毛毯表是预留行那一步建的
+    assert not ctx.db.scalar("SELECT COUNT(*) FROM candidate_rows WHERE record_id IS NOT NULL")
+    assert ctx.db.scalar("SELECT COUNT(*) FROM candidate_slots WHERE record_id IS NOT NULL")
+    blanket_id = _blanket_table(ctx)
+    row = rug_tables.table_of(ctx, "S01")
+    assert row["wanted_by"] == "system:rug" and row["table_id"]
+    assert out["rug"]["tables_created"] == 1
+    assert fake.bitable_parents[row["table_id"]] == fake.bitable_parents[blanket_id]
+    # 两张表的名字也是同一次改好的：毛毯表后缀「毛毯候选」，地毯表「地毯候选」
+    name = candidates.seed_name(ctx, "S01")
+    assert fake.bitable_tables[blanket_id]["name"].endswith(f"S01 {name} 毛毯候选")
+    assert fake.bitable_tables[row["table_id"]]["name"].endswith(f"S01 {name} 地毯候选")
+    assert not rug_tables.has_work(ctx)
+
+
 def test_rug_table_goes_to_the_overflow_book_when_the_day_book_is_full(home, fake, seed_image, monkeypatch) -> None:
     ctx, calls = _setup(home, fake, seed_image, monkeypatch, rug_on=False)
     main = books.book(ctx, "2026-W44")

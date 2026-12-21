@@ -1,11 +1,11 @@
 # Active Context
-[Last Updated: 2026-12-18]
+[Last Updated: 2026-12-19]
 
 ## 当前焦点
 
 1. **POD 网页端（`feature-plans/pod-web-console/`，12-07 23:08 上线，待成员试用）**：前端常驻生产模式（`next start`，约 0.1G，上限 1G；`scripts/fork/build-frontend.sh` 限内存构建）；网关插件 `pod_web` 给侧栏「POD 推送 / 工作台 / 快捷」——推送按引擎 `push_log` 原样回放（22:55 上线，23:36 第一批真推送已入表），工作台和快捷复用飞书 `pod_cards` 的卡片与按钮；网页对话按飞书绑定写 `channel_user_id`；开 `agents_api`。7 个账号都能网页登录（4 人的初始密码在 `backend/.deer-flow/member_web_credentials.txt`）。**下一步**：把初始密码发给 4 位成员；明早 10:00 动销报告、销量进网页「推送群」核对；成员试工作台写操作、规格图 / 定制 / 传图；网页 pod-blanket 对话试 `--to-me`。
 2. **订单停单提醒与补发（`feature-plans/pod-orders-watch/`，11-27 18:51 上线，待单回来验证）**：11-22 06:58 起妙手没从 Temu 拉到单（mooya 拉妙手照常成功，11-24 重授后也没回来），推送群一连几天「六店 0 件」被当成没卖。现在一单都没进来的那天销量卡是红卡「（订单没进来）」；`notify.orders_watch` 在停单（妙手 20 小时没进新单 / mooya 3 小时没拉单）和恢复时各发一张，补单入完账（mooya 60 分钟没再收进新单）后补发停单那几天的「（更正）」和一张新动销汇总，停单期间首单不逐款推。18:52:51 已认出停单、「POD 订单停了」已发到群里；11-30 03:xx 复查仍停着（新动销、自动出规格图都因此没触发）。**下一步**：等人在妙手 ERP 点「同步订单」或重授；单回来后看恢复卡、11-22～11-26 五张更正卡、汇总卡，以及 `/work/tmp/ordwatch-backfill-watch.log` 里对 SQL 的核对。
-3. **POD 地毯（`feature-plans/pod-rug/`，12-18 三路落码合并、全量测试过，未上线）**：同一张裂变图既能上毛毯也能上地毯：每个任务两张候选表（「… 毛毯候选」「… 地毯候选」，同一批图各选各的），两张表的「N店已选」带另一品类已选的店；勾地毯店 5 分钟后交 mooya `/outpaint` 扩成 2:3（摆法 fit），另建地毯款（`assets.status='rug'`），领 DTA…DTF 货号、出 `pod_rug` 套图、mooya 按地毯样板上架（2–6 店借 1 店样板，`shop_entry_from`）。只给开地毯后新上传的任务建表，老任务「加地毯表」。分支 `feat/pod-rug-category-willthefabulous-20261218`（worktree `/work/deerflow/deer-flow-rug`），mooya PR #17。**下一步**：推分支开 PR；mooya 先上 5175、写 `ai_temu_deerflow` 地毯店铺行（生产库，等用户确认）；线上 `podflow.yaml` 加地毯店、`preset_rug`、`day_blocks: 220`，合 PR 后主目录 pull（线上就是 `main`）；开 `rug.enabled`，每家地毯店先 box 一款核对（见 `feature-plans/pod-rug/progress.md`）。
+3. **POD 地毯（`feature-plans/pod-rug/`，12-19 22:42 上线，等第一款）**：同一张裂变图既能上毛毯也能上地毯：每个任务两张候选表（「… 毛毯候选」「… 地毯候选」，同一批图各选各的），两张表的「N店已选」带另一品类已选的店；勾地毯店 5 分钟后交 mooya `/outpaint` 扩成 2:3（摆法 fit），另建地毯款（`assets.status='rug'`），领 DTA…DTF 货号、出 `pod_rug` 套图、mooya 按地毯样板上架（2–6 店借 1 店样板，`shop_entry_from`；mooya 那边先 box）。只给 `rug.since`（12-19 22:46）之后上传的任务自动建表，老任务「加地毯表」。12-19：mooya 22:15 上 5175、写地毯店铺行；deer-flow PR #3 合并、22:30 主目录 pull、22:42 开开关、人设重装；`doctor` 地毯 9 项 ok。**下一步**：第一款地毯选中后看扩图、地毯款、地毯套图、box 进采集箱；每家店核对一款后 mooya 改 `publish=auto`（问人）；看 22:43 起那次表格同步（「选中的款」视图版本 3、仪表盘列版本 6、品类列）的结果（见 `feature-plans/pod-rug/progress.md`）。
 
 ## 最近完成
 
