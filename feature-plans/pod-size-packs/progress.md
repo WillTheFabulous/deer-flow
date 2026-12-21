@@ -1,6 +1,19 @@
 # 动销规格图案包 · 进度
 
-[Last Updated: 2026-12-15]
+[Last Updated: 2026-12-21]
+
+## 2026-12-21 JUHP3220 规格图四张空白：mooya 加原图丢失校验后重出（deer-flow 不改代码）
+
+- **现象**：12-21 12:48 对话框里一次要了 18 款（`sizes-chat-JUHP3692+17`）。JUHP3220 在 13:49 做好、发给了要图的同事，四张都是空白米色画布，右下角有个像签名的涂痕。
+- **原因在 mooya**：扩图母图（mooya 历史 #399015）本身是空白的。上游 Sunburst 主线路耗时 275 s，返回成功。`check_spec` 只核几何（四张、文件名、尺寸与读数、比例、出血），所以收下了。
+- **修法**（mooya #21，15:53 上 5175，见 mooya `feature-plans/blanket-spec-outpaint/` 12-21）：
+  - 母图里原图那块对不上原图（缩到 8×10 后平均差 > 40）就回 502，不写缓存；缓存命中也复核。
+  - 这边不用改：收到 502 照旧隔 3 分钟重试，第 3 次按拉伸 + 镜像出血兜底。
+  - `X-Spec-Pack.outpaint` 多了个 `originalDrift`，`check_spec` 不读它。
+- **重出**：
+  - 16:07 `podctl temu listed sizes JUHP3220 --force`：mooya 认出缓存里那张是空白母图，重新出图，drift 2.9。
+  - 看过四张图再用 `--deliver <要图的同事>` 单发，`sent: true, receivers: 1`。包 50.4 MB，卡片里只有下载链接。
+- **复查**：12-15 以来 125 张母图只有这一张是空白的。
 
 ## 2026-12-15 19:44 规格图改用 mooya 5:6 扩图出血（`.pod-specpack-wip`，`engine: spec_pack`）
 
