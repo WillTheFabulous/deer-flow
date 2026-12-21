@@ -1,6 +1,6 @@
 # 表格同步提速：排查与方案（pod-table-sync-perf）
 
-[Last Updated: 2026-12-21 · 排查完成，待用户定改法]
+[Last Updated: 2026-12-22 · A0 + A + B 已改完待合并；C / D / D2 / E 待定]
 
 ## 背景
 
@@ -73,7 +73,7 @@
 | 候选表：店铺勾与货号比对 | 30 分钟以上 | 第 1 条：每行整份解析 583 KB 元数据 |
 | 候选表：表顶几行 | 5 分钟以上 | 第 3 条：逐表查库、逐表续租约 |
 
-## 改法（交用户定；这次不实施）
+## 改法（12-22 用户定先做 A0 + A + B，已实现，见下一节）
 
 | 改法 | 做什么 | 预期 | 风险 / 工作量 |
 | --- | --- | --- | --- |
@@ -87,6 +87,18 @@
 
 建议先做 A0 + A + B（都是小改动，三处加起来是每轮一个多小时），上线后看每轮耗时；再做 D / D2；C、E 看那时的数据再定。A0 的手动版 12-21 17:23 已做（用户确认）：那 263 个表名已从 6 本周表格的待授权列表里去掉；代码里的 A0 还要做，不然以后表改名留下的旧名字会再攒起来。
 
+## A0 + A + B 怎么改的（12-22）
+
+行为不变，只是把循环里反复读的东西挪到循环外。测试 `tests/test_sync_read_once.py` 数读了几次、写了几次，改前 6 条全红（写 4 次 / 2 次，读 3、12、2 / 5、6 次），改后全绿。
+
+| 改法 | 改了哪里 | 现在的契约 |
+| --- | --- | --- |
+| A0 | `books.retry_editor_grants`（`prepare` 每本周表格调一次，替掉逐个名字调 `grant_editor_edit`） | 每本读一次表名（`_tables`）和编辑者规则：已经不存在的表名、已经可编辑的直接从 `editor_grants` 划掉，剩下的合成一次写、读回来核对。写失败：还在的表名留着，记 `editor_grant_error` / `editor_grant_failed_at`，一小时后再试；不存在的照样划掉。存之前重新读这本，只划掉这次处理掉的名字（同一轮改名补授权可能刚记上新名字）。`prepare` 的输出多一项 `editor_grants: {book_id: {granted, dropped[, error]}}`。改名当场补授权仍走 `grant_editor_edit`（单个名字，刚改完的名字一定在） |
+| A | `candidate_stores._changes` / `_cells`，`stores.codes_text_of` | 元数据 `candidates.stores` 循环外读一次，每张表的店铺列、有没有「货号」按表记一次；货号用 `by_asset` 已经查好的那一组拼（`codes_text` 也改成调 `codes_text_of`，同一份写法）。`has_work` 走同一个函数，一起变快 |
+| B | `candidate_stores`：`_open_tables`（`present_by_table`）、`layouts_pending`（`_views_pending` 用）、`picks(columns=)` / `checked(names=)` / `check_columns`，`_pending_picks`、`apply_ticks`、`_unticks`、`poll` 的逐行循环；`candidates._read_picks`、`_read_records`；`rug_tables`：`present_by_table`、`_picks(cols=)`、`_cell_changes`（元数据一次、地毯素材店铺记录一次）、`_columns_pending`、`_repairs_pending`、`_top_tables`、`poll_ticks`，`_handle`、`_unticks`、`settle_pending`、`accept` 的逐行循环 | 逐表判断用一次读完的那份；逐行回读时这张表的列在循环外取一次 |
+
+没动的同类写法（都在网络调用旁边，或一张表只有一两行，循环外先取省不了多少）：`candidates` 补预留行、写选款结果时的 `cleared`（每行 / 每张表跟着一次飞书写），按钮行的 `_row_checked`（一张表一两行），`candidate_stores.poll` 每张表重扫一遍货号缓存（`_mirrored`、`_unticks` 里读 `candidate_codes`，巡检每 30 分钟一次，不在表格同步里）。
+
 ## 怎么核对效果
 
 - 每轮耗时：`logs/table-all-*.log` 的开始时间到写完时间（第 1 节的算法）。
@@ -94,4 +106,5 @@
 
 ## 不做（这次）
 
-- 用户 12-21 定：这次只排查、出方案，不改同步逻辑。
+- 用户 12-21 定：那一次只排查、出方案，不改同步逻辑。
+- 12-22 用户定 A0、A、B 三项「全部都要改」；C、D、D2、E 不在这次，上线后看每轮耗时再定。
