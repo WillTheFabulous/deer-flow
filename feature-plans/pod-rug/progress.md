@@ -29,10 +29,11 @@
   - 根因：表格同步（一轮 50–80 分钟）里地毯那一步只做一遍，排在 `_add_rows` 之后；新任务的毛毯表多在后面的预留行那一步（`_sync_slot_rows`）才建，地毯表就要等下一轮。三路的测试都没走到这条路：测试配置缺省关着 `table.reserve_rows`，线上没写、缺省开着。
   - 修：`candidates._sync_locked` 在预留行那一步建了毛毯表、又有能建的地毯表（`rug_tables.creates_due`）时，同一轮再做一遍 `rug_tables.sync` 和 `_sync_names`；回归测试 `test_task_with_only_reserved_rows_gets_its_rug_table_in_the_same_sync`（打开 `table.reserve_rows`，改之前失败）。
   - 另起 `feature-plans/pod-table-sync-perf/` 排查一轮为什么要 50–80 分钟。
+  - 17:22 上线（用户确认）：PR #5 合并 `dabb9f97`（连带 #4），主目录 `git pull --ff-only`；只改 `skills/`，网关不重载。备份与回退见 `.pod-temu-NOTE.md` 12-21 一节。
 
 ## 下一步
 
-0. 12-21 的修复（地毯表同一轮建出）合并上线后，看下一轮新任务的毛毯表、地毯表建表时间在同一轮。
+0. 12-21 的修复（地毯表同一轮建出）已上线：看下一轮新任务的毛毯表、地毯表建表时间在同一轮。
 1. 等第一款地毯：新任务（22:46 之后上传）两张表；或老任务点「加地毯表」。勾地毯店后看扩图、地毯款、地毯套图、box 进采集箱。
 2. 每家地毯店各核对一款后，mooya 那边把这家店改 `publish=auto`（生产库，先问人）。
 3. 看 22:43 起那次表格同步跑完的结果（「选中的款」视图版本 3、仪表盘列版本 6、品类列）。
