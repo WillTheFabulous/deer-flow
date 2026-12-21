@@ -507,10 +507,12 @@ def code_failures(ctx: Ctx) -> list[dict[str, Any]]:
 
 def codes_text(ctx: Ctx, asset_id: str) -> str:
     """「FLow0006」或「FLow0006 / Deer0006」（还没领到的写店铺 + 领号中）。"""
-    parts = []
-    for row in rows(ctx, asset_ids=[asset_id]):
-        parts.append(row["code"] or f"{get(ctx, row['store_key']).label}领号中")
-    return " / ".join(parts)
+    return codes_text_of(ctx, rows(ctx, asset_ids=[asset_id]))
+
+
+def codes_text_of(ctx: Ctx, listings: list[dict[str, Any]]) -> str:
+    """同 codes_text，用已经查好的这一款的店铺记录（rows / by_asset 的一组，照店铺配置先后）：逐行比对时一次查完。"""
+    return " / ".join(row["code"] or f"{get(ctx, row['store_key']).label}领号中" for row in listings)
 
 
 def purge_blockers(ctx: Ctx, asset_ids: list[str]) -> list[str]:

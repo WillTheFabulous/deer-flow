@@ -281,9 +281,19 @@ def _mark_columns(ctx: Ctx, table_id: str, names: list[str]) -> None:
 
 
 def present(ctx: Ctx, table_id: str) -> list[str]:
-    """这张地毯表里已经有的地毯店列（按店铺配置的先后）。"""
+    """这张地毯表里已经有的地毯店列（按店铺配置的先后）。每次都整份读元数据：逐表、逐行的循环在循环外用
+    present_by_table 或先取好这张表的。"""
     have = _have(ctx, table_id)
     return [c for c in columns(ctx) if c in have]
+
+
+def present_by_table(ctx: Ctx) -> dict[str, list[str]]:
+    """各张地毯表已经有的地毯店列：{table_id: [列名…]}（同 present，一次读完给逐表判断用）。"""
+    names = list(columns(ctx))
+    return {
+        table_id: candidate_stores._present(names, have)
+        for table_id, have in (_meta(ctx).get("columns") or {}).items()
+    }
 
 
 def view_ids(ctx: Ctx, table_id: str) -> dict[str, str]:
@@ -337,10 +347,11 @@ def layout(ctx: Ctx, table_id: str) -> views.Layout:
     )
 
 
-def _picks(ctx: Ctx, table_id: str, values: dict[str, Any]) -> set[str]:
-    """一行勾了哪几家地毯店（店铺 key）。"""
+def _picks(ctx: Ctx, table_id: str, values: dict[str, Any], *, cols: list[str] | None = None) -> set[str]:
+    """一行勾了哪几家地毯店（店铺 key）。cols：逐行回读时在循环外用 present 取好的这张表的地毯店列。"""
     by_column = columns(ctx)
-    return {by_column[c].key for c in present(ctx, table_id) if _ticked(values.get(c))}
+    names = present(ctx, table_id) if cols is None else cols
+    return {by_column[c].key for c in names if _ticked(values.get(c))}
 
 
 def _row_checked(ctx: Ctx, table_id: str, values: dict[str, Any]) -> bool:
@@ -718,7 +729,9 @@ def _repair(ctx: Ctx, api: feishu.Client, info: dict[str, Any], table_id: str) -
 
 
 def _repairs_pending(ctx: Ctx) -> list[str]:
-    return [t for t in _meta(ctx).get("repair") or [] if _tries(ctx, TABLES_META_KEY, t) < _MAX]
+    meta = _meta(ctx)
+    attempts = meta.get("attempts") or {}
+    return [t for t in meta.get("repair") or [] if int(attempts.get(t, 0)) < _MAX]
 
 
 def _sync_repairs(ctx: Ctx, api: feishu.Client, info: dict[str, Any], errors: list[dict[str, str]]) -> int:
@@ -743,10 +756,13 @@ def _columns_pending(ctx: Ctx) -> list[dict[str, str]]:
     wanted = {s["field_name"] for s in specs(ctx)}
     if not wanted:
         return []
+    meta = _meta(ctx)
+    have = meta.get("columns") or {}
+    attempts = meta.get("attempts") or {}
     return [
         {"seed_id": r["seed_id"], "table_id": r["table_id"]}
         for r in ctx.db.q("SELECT seed_id, table_id FROM rug_tables WHERE table_id IS NOT NULL ORDER BY seed_id")
-        if not wanted <= _have(ctx, r["table_id"]) and _tries(ctx, TABLES_META_KEY, r["table_id"]) < _MAX
+        if not wanted <= set(have.get(r["table_id"]) or []) and int(attempts.get(r["table_id"], 0)) < _MAX
     ]
 
 
@@ -1002,10 +1018,11 @@ def _top_changes(ctx: Ctx, seed_id: str, table_id: str) -> dict[str, list[dict[s
 
 
 def _top_tables(ctx: Ctx) -> list[tuple[str, str]]:
+    attempts = _meta(ctx, TOP_META_KEY).get("attempts") or {}
     return [
         (r["seed_id"], r["table_id"])
         for r in ctx.db.q("SELECT seed_id, table_id FROM rug_tables WHERE table_id IS NOT NULL ORDER BY seed_id")
-        if _tries(ctx, TOP_META_KEY, r["table_id"]) < _MAX
+        if int(attempts.get(r["table_id"], 0)) < _MAX
     ]
 
 
@@ -1148,10 +1165,14 @@ def _sync_states(ctx: Ctx, api: feishu.Client, info: dict[str, Any], errors: lis
     return written
 
 
-def _current_keys(ctx: Ctx, found: dict[str, dict[str, Any]]) -> dict[str, set[str]]:
-    """每张原图现在定了的地毯店：扩出地毯素材后看它的店铺记录（没取消的），之前看 rug_items 里勾着的。"""
+def _current_keys(
+    ctx: Ctx, found: dict[str, dict[str, Any]], listings: dict[str, list[dict[str, Any]]] | None = None
+) -> dict[str, set[str]]:
+    """每张原图现在定了的地毯店：扩出地毯素材后看它的店铺记录（没取消的），之前看 rug_items 里勾着的。
+    listings：调用方已经查好的地毯素材店铺记录（stores.by_asset）。"""
     rugs = {item["rug_asset_id"]: src for src, item in found.items() if item.get("rug_asset_id")}
-    listings = stores.by_asset(ctx, list(rugs)) if rugs else {}
+    if listings is None:
+        listings = stores.by_asset(ctx, list(rugs)) if rugs else {}
     out: dict[str, set[str]] = {}
     for src, item in found.items():
         rug_id = item.get("rug_asset_id")
@@ -1164,7 +1185,7 @@ def _current_keys(ctx: Ctx, found: dict[str, dict[str, Any]]) -> dict[str, set[s
 
 def _cell_changes(ctx: Ctx) -> dict[str, list[dict[str, Any]]]:
     """地毯选中的行里，地毯店的勾 / 货号和该有的不一样的：{table_id: [{asset_id, record_id, cells, value}]}。
-    没定店铺、也没写过的行不碰（可能是人刚勾的）。"""
+    没定店铺、也没写过的行不碰（可能是人刚勾的）。元数据和店铺记录都在循环外读一次（同 candidate_stores._changes）。"""
     rows = [
         dict(r)
         for r in ctx.db.q(
@@ -1177,12 +1198,20 @@ def _cell_changes(ctx: Ctx) -> dict[str, list[dict[str, Any]]]:
     if not rows:
         return {}
     found = rug.items(ctx, [r["asset_id"] for r in rows])
-    keys = _current_keys(ctx, found)
+    rugs = [item["rug_asset_id"] for item in found.values() if item.get("rug_asset_id")]
+    listings = stores.by_asset(ctx, rugs) if rugs else {}
+    keys = _current_keys(ctx, found, listings)
     by_column = columns(ctx)
+    have_by_table = _meta(ctx).get("columns") or {}
+    tables: dict[str, tuple[list[str], bool]] = {}
     cache = {r["asset_id"]: dict(r) for r in ctx.db.q("SELECT * FROM rug_codes")}
     out: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
-        cols = present(ctx, row["table_id"])
+        table_id = row["table_id"]
+        if table_id not in tables:
+            have = have_by_table.get(table_id)
+            tables[table_id] = (candidate_stores._present(by_column, have), CODE_FIELD in set(have or []))
+        cols, code_column = tables[table_id]
         if not cols:
             continue
         mine = keys.get(row["asset_id"]) or set()
@@ -1191,9 +1220,9 @@ def _cell_changes(ctx: Ctx) -> dict[str, list[dict[str, Any]]]:
         if not mine and not same:
             continue
         cells_: dict[str, Any] = {c: by_column[c].key in mine for c in cols}
-        if CODE_FIELD in _have(ctx, row["table_id"]):
+        if code_column:
             rug_id = found[row["asset_id"]].get("rug_asset_id")
-            cells_[CODE_FIELD] = stores.codes_text(ctx, rug_id) if rug_id and mine else ""
+            cells_[CODE_FIELD] = stores.codes_text_of(ctx, listings.get(rug_id) or []) if rug_id and mine else ""
         value = dumps(cells_)
         if same and old.get("value") == value:
             continue
@@ -1564,12 +1593,13 @@ def _handle(
     pending: dict[str, dict[str, Any]] = {}
     picked: dict[str, dict[str, Any]] = {}
     approved_rows: list[dict[str, Any]] = []
+    cols = present(ctx, table_id)
     for row in rows:
         got = seen.get(row["record_id"])
         if not got:
             continue
         values = got.get("fields") or {}
-        keys = _picks(ctx, table_id, values)
+        keys = _picks(ctx, table_id, values, cols=cols)
         check = _ticked(values.get(CHECK_FIELD))
         decision = (found.get(row["asset_id"]) or {}).get("decision")
         who = got.get("by") or by
@@ -1682,13 +1712,14 @@ def _unticks(
     by_asset: dict[str, str] = {}
     unticked: dict[str, set[str]] = {}
     heal: set[str] = set()
+    store_cols = present(ctx, table_id)
     for row in rows:
         got = seen.get(row["record_id"])
         mine = cached.get(row["record_id"])
         if not got or not mine:
             continue
         values = got.get("fields") or {}
-        ticked = _picks(ctx, table_id, values)
+        ticked = _picks(ctx, table_id, values, cols=store_cols)
         source_id = row["asset_id"]
         rug_id = rug_ids.get(source_id)
         for column, value in mine["cells"].items():
@@ -1779,6 +1810,7 @@ def settle_pending(
     for r in items:
         groups[r["asset_id"]].append(r)
     on = enabled(ctx)
+    cols = present(ctx, table_id)
     for source_id, group in groups.items():
         if not on:
             out["withdrawn"].append(source_id)
@@ -1787,7 +1819,7 @@ def settle_pending(
         check = False
         for r in group:
             values = (seen.get(r["record_id"]) or {}).get("fields") or {}
-            keys |= _picks(ctx, table_id, values)
+            keys |= _picks(ctx, table_id, values, cols=cols)
             check = check or _ticked(values.get(CHECK_FIELD))
         decision = (found.get(source_id) or {}).get("decision")
         if decision in (None, rug.DECISION_APPROVED) and (keys or check):
@@ -1819,10 +1851,11 @@ def poll_ticks(ctx: Ctx, api: feishu.Client, info: dict[str, Any], out: dict[str
     if not enabled(ctx):
         return
     archived = shelf.archived_seeds(ctx)
+    have = present_by_table(ctx)
     found: dict[str, Any] = {}
     for table in ctx.db.q("SELECT seed_id, table_id FROM rug_tables WHERE table_id IS NOT NULL ORDER BY seed_id"):
         table_id = table["table_id"]
-        if table["seed_id"] in archived or not present(ctx, table_id):
+        if table["seed_id"] in archived or not have.get(table_id):
             continue
         try:
             records = cells.read_table(api, info, table_id)
@@ -1903,6 +1936,7 @@ def accept(
         "not_in_table": [],
         "errors": [],
     }
+    cols = present(ctx, table_id)
     for row in rows:
         got = seen.get(row["record_id"])
         source_id = row["asset_id"]
@@ -1910,7 +1944,7 @@ def accept(
             out["not_in_table"].append(source_id)
             continue
         values = got.get("fields") or {}
-        keys = _picks(ctx, table_id, values)
+        keys = _picks(ctx, table_id, values, cols=cols)
         check = _ticked(values.get(CHECK_FIELD))
         item = found.get(source_id) or {}
         decision = item.get("decision")

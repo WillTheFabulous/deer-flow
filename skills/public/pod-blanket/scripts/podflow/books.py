@@ -944,6 +944,59 @@ def grant_editor_edit(ctx: Ctx, api: feishu.Client, app: str, name: str) -> None
     save_book(ctx, found)
 
 
+def retry_editor_grants(ctx: Ctx, api: feishu.Client, info: dict[str, Any]) -> dict[str, Any]:
+    """补这本周表格上记下的「可编辑」（editor_grants）：读一次这本里的表和编辑者规则，表已经没有的（改名、删了：规则键是
+    表名）和已经可编辑的直接划掉，剩下的合成一次写、读回来核对。没开高级权限时先不动。写失败把还没补上的留着、记下原因，
+    一小时后再试。别逐个名字重试：每个名字要六次飞书调用、失败也不停，一本攒了两百多个过时的名字时一轮多花两个多小时
+    （2026-12-21）。返回 {granted, dropped}（补上的、划掉的表名），出错再带 error；没事做为 {}。"""
+    app = info["app_token"]
+    template_names = {*TEMPLATE_NAMES.values(), RUG_TEMPLATE}
+    wanted = list(info.get("editor_grants") or [])
+    done = {name for name in wanted if not name or name in template_names}
+    dropped: list[str] = []
+    todo: list[str] = []
+    error: str | None = None
+    try:
+        if not _advanced(api, app):
+            return {}
+        existing = set(_tables(api, app))
+        role = _editor(api, app)
+        rules = role.get("table_rule_map") or {}
+        dropped = [name for name in wanted if name not in done and name not in existing]
+        done.update(dropped)
+        done.update(name for name in wanted if (rules.get(name) or {}).get("perm") in ("edit", "manage"))
+        todo = [name for name in wanted if name not in done]
+        if todo:
+            _put_editor_rules(api, app, role, {name: dict(EDIT_RULE) for name in todo})
+            rules = _editor(api, app).get("table_rule_map") or {}
+            loose = [name for name in todo if (rules.get(name) or {}).get("perm") not in ("edit", "manage")]
+            if loose:
+                raise KeyError(f"编辑者对这几张表还不是可编辑：{'、'.join(loose)}")
+            done.update(todo)
+    except _FAILURES as exc:
+        error = _reason(exc)
+    # 重新读一遍再存：同一轮里改名补授权（grant_editor_edit）可能刚记上新的表名
+    found = book_of(ctx, app)
+    if found is None:
+        return {}
+    left = [name for name in found.get("editor_grants") or [] if name not in done]
+    if left:
+        found["editor_grants"] = left
+    else:
+        found.pop("editor_grants", None)
+    if error is not None:
+        found["editor_grant_error"] = error
+        found["editor_grant_failed_at"] = now_iso()
+    else:
+        found.pop("editor_grant_error", None)
+        found.pop("editor_grant_failed_at", None)
+    save_book(ctx, found)
+    out: dict[str, Any] = {"granted": [] if error else todo, "dropped": dropped}
+    if error is not None:
+        out["error"] = error
+    return out
+
+
 # ---------------------------------------------------------------- 周表格
 
 
@@ -2223,11 +2276,15 @@ def prepare(ctx: Ctx, api: feishu.Client, errors: list[dict[str, str]]) -> dict[
             errors.append({"book_id": info["book_id"], "error": result.get("error") or ""})
     if locked:
         out["book_template_locks"] = locked
+    grants: dict[str, Any] = {}
     for info in books(ctx):
         if not info.get("editor_grants") or failed_recently(info, "editor_grant_failed_at"):
             continue
-        for name in list(info["editor_grants"]):
-            grant_editor_edit(ctx, api, info["app_token"], name)
+        result = retry_editor_grants(ctx, api, info)
+        if result:
+            grants[info["book_id"]] = result
+    if grants:
+        out["editor_grants"] = grants
     # 配置里要可编辑、但这本还没加上的人（含复制之前就有的周表格）：下一次同步补
     editors = share_edit_ids(ctx)
     for info in books(ctx):

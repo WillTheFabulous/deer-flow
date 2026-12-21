@@ -34,6 +34,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from collections.abc import Iterable
 from typing import Any
 
 import httpx
@@ -120,10 +121,16 @@ def mark_done(ctx: Ctx, table_id: str, names: list[str]) -> None:
     _save_meta(ctx, meta)
 
 
+def _present(columns: Iterable[str], have: Iterable[str] | None) -> list[str]:
+    """columns 里这张表已经有的（照 columns 的先后）。"""
+    got = set(have or [])
+    return [c for c in columns if c in got]
+
+
 def present(ctx: Ctx, table_id: str) -> list[str]:
-    """这张表里已经有的店铺列（按店铺配置的先后）；关着时为空。"""
-    have = set((_meta(ctx).get("done") or {}).get(table_id) or [])
-    return [c for c in column_map(ctx) if c in have]
+    """这张表里已经有的店铺列（按店铺配置的先后）；关着时为空。每次都整份读元数据（上千张表一份 JSON）：
+    逐表、逐行的循环在循环外用 present_by_table 或先取好这张表的。"""
+    return _present(column_map(ctx), (_meta(ctx).get("done") or {}).get(table_id))
 
 
 def present_by_table(ctx: Ctx) -> dict[str, list[str]]:
@@ -131,10 +138,7 @@ def present_by_table(ctx: Ctx) -> dict[str, list[str]]:
     columns = list(column_map(ctx))
     if not columns:
         return {}
-    return {
-        table_id: [c for c in columns if c in set(have or [])]
-        for table_id, have in (_meta(ctx).get("done") or {}).items()
-    }
+    return {table_id: _present(columns, have) for table_id, have in (_meta(ctx).get("done") or {}).items()}
 
 
 def has_code_column(ctx: Ctx, table_id: str) -> bool:
@@ -240,8 +244,23 @@ def layout(
 
 def layout_pending(ctx: Ctx, table_id: str) -> bool:
     """有店铺列、默认视图还没按店铺列摆过（或店铺变了）。"""
-    cols = present(ctx, table_id)
-    return bool(cols) and (_meta(ctx).get("layout") or {}).get(table_id) != cols
+    return table_id in layouts_pending(ctx, [table_id])
+
+
+def layouts_pending(ctx: Ctx, table_ids: Iterable[str] | None = None) -> set[str]:
+    """同 layout_pending，一次读完元数据给逐表判断用：table_ids 里（缺省为记下有列的全部表）要重摆的表。"""
+    columns = list(column_map(ctx))
+    if not columns:
+        return set()
+    meta = _meta(ctx)
+    done = meta.get("done") or {}
+    laid = meta.get("layout") or {}
+    out: set[str] = set()
+    for table_id in done if table_ids is None else table_ids:
+        cols = _present(columns, done.get(table_id))
+        if cols and laid.get(table_id) != cols:
+            out.add(table_id)
+    return out
 
 
 def layout_done(ctx: Ctx, table_id: str) -> None:
@@ -257,29 +276,39 @@ def control_text(ctx: Ctx, text: str) -> str:
     return text.replace("「选中」", ANY_CHECK)
 
 
-def checked(ctx: Ctx, table_id: str, values: dict[str, Any], check_field: str) -> bool:
+def check_columns(ctx: Ctx, table_id: str, check_field: str) -> tuple[str, ...]:
+    """按钮行 / 交付包行上算「点了按钮」的勾选框：「选中」、这张表的店铺列和「2D 标签」（表里有这一列时）。"""
+    return (check_field, *present(ctx, table_id), *label2d.columns(ctx, table_id))
+
+
+def checked(
+    ctx: Ctx,
+    table_id: str,
+    values: dict[str, Any],
+    check_field: str,
+    *,
+    names: tuple[str, ...] | None = None,
+) -> bool:
     """按钮行 / 交付包行勾没勾：「选中」、任意一个店铺列或「2D 标签」勾着（「任意一个勾选框」都算点了按钮）。
-    原图行算不算选中看 picks（不含「2D 标签」）。"""
+    原图行算不算选中看 picks（不含「2D 标签」）。names：逐行回读时在循环外用 check_columns 取好。"""
     from .downloads import _ticked
 
-    names = (check_field, *present(ctx, table_id), *label2d.columns(ctx, table_id))
+    names = check_columns(ctx, table_id, check_field) if names is None else names
     return any(_ticked(values.get(name)) for name in names)
 
 
 def cleared(ctx: Ctx, table_id: str, check_field: str) -> dict[str, bool]:
     """把「选中」、这张表的店铺列和「2D 标签」（表里有这一列时）都取消的格子。"""
-    return {
-        name: False
-        for name in (check_field, *present(ctx, table_id), *label2d.columns(ctx, table_id))
-    }
+    return {name: False for name in check_columns(ctx, table_id, check_field)}
 
 
-def picks(ctx: Ctx, table_id: str, values: dict[str, Any]) -> list[str]:
-    """一行勾了哪几家店（店铺 key，按配置先后）。"""
+def picks(ctx: Ctx, table_id: str, values: dict[str, Any], *, columns: list[str] | None = None) -> list[str]:
+    """一行勾了哪几家店（店铺 key，按配置先后）。columns：逐行回读时在循环外用 present 取好的这张表的店铺列。"""
     from .downloads import _ticked
 
     by_column = column_map(ctx)
-    return [by_column[name].key for name in present(ctx, table_id) if _ticked(values.get(name))]
+    names = present(ctx, table_id) if columns is None else columns
+    return [by_column[name].key for name in names if _ticked(values.get(name))]
 
 
 # ---------------------------------------------------------------- 选店铺、领货号
@@ -312,11 +341,18 @@ def apply(ctx: Ctx, seed_id: str, picked: dict[str, list[str]], *, by: str) -> d
 # ---------------------------------------------------------------- 选中行的店铺列与货号
 
 
-def _cells(ctx: Ctx, table_id: str, asset_id: str, keys: set[str]) -> dict[str, Any]:
-    by_column = column_map(ctx)
-    cells: dict[str, Any] = {name: by_column[name].key in keys for name in present(ctx, table_id)}
-    if has_code_column(ctx, table_id):
-        cells[CODE_FIELD] = stores.codes_text(ctx, asset_id) if keys else ""
+def _cells(
+    ctx: Ctx,
+    by_column: dict[str, stores.Store],
+    columns: list[str],
+    code_column: bool,
+    listings: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """一行该有的店铺列和「货号」：columns / code_column 是这张表有的列，listings 是这一款的店铺记录（by_asset 的一组）。"""
+    keys = {r["store_key"] for r in listings}
+    cells: dict[str, Any] = {name: by_column[name].key in keys for name in columns}
+    if code_column:
+        cells[CODE_FIELD] = stores.codes_text_of(ctx, listings) if keys else ""
     return cells
 
 
@@ -326,9 +362,13 @@ _MIRRORS = (("candidate_rows", "candidate_codes"), ("candidate_scene_rows", "can
 
 def _changes(ctx: Ctx) -> dict[str, list[dict[str, Any]]]:
     """选中的款的原图行和套图行里，店铺列 / 货号和该有的不一样的：
-    {table_id: [{asset_id, seed_id, record_id, cells, value, cache}]}（cache 是记上次写的那张表）。"""
+    {table_id: [{asset_id, seed_id, record_id, cells, value, cache}]}（cache 是记上次写的那张表）。
+    has_work 也调它：元数据和店铺记录都在循环外读一次（线上三万多行，逐行读一轮要半个多小时，2026-12-21）。"""
     if not enabled(ctx):
         return {}
+    by_column = column_map(ctx)
+    done = _meta(ctx).get("done") or {}
+    tables: dict[str, tuple[list[str], bool]] = {}
     out: dict[str, list[dict[str, Any]]] = {}
     for source, cache_table in _MIRRORS:
         rows = ctx.db.q(
@@ -340,15 +380,21 @@ def _changes(ctx: Ctx) -> dict[str, list[dict[str, Any]]]:
         groups = stores.by_asset(ctx, [r["asset_id"] for r in rows])
         cache = {r["asset_id"]: dict(r) for r in ctx.db.q(f"SELECT * FROM {cache_table}")}
         for row in rows:
-            if not present(ctx, row["table_id"]):
+            table_id = row["table_id"]
+            if table_id not in tables:
+                have = done.get(table_id)
+                tables[table_id] = (_present(by_column, have), CODE_FIELD in set(have or []))
+            columns, code_column = tables[table_id]
+            if not columns:
                 continue
-            keys = {r["store_key"] for r in groups.get(row["asset_id"]) or []}
+            listings = groups.get(row["asset_id"]) or []
+            keys = {r["store_key"] for r in listings}
             old = cache.get(row["asset_id"]) or {}
             same = old.get("record_id") == row["record_id"]
             if not keys and not same:
                 # 没定店铺、也没写过：不碰（可能是人刚勾的，事件或下次点按钮时读）
                 continue
-            cells = _cells(ctx, row["table_id"], row["asset_id"], keys)
+            cells = _cells(ctx, by_column, columns, code_column, listings)
             value = dumps(cells)
             if same and old.get("value") == value:
                 continue
@@ -689,12 +735,13 @@ def _pending_picks(
     from . import temu  # 上架模块依赖本模块，用时再导入
 
     auto_keys = temu.auto_stores(ctx)
+    columns = present(ctx, table_id)
     out: dict[str, dict[str, Any]] = {}
     for target in targets:
         if target["row"] != "pending":
             continue
         got = seen.get(target["record_id"]) or {}
-        ticked = set(picks(ctx, table_id, got.get("fields") or {}))
+        ticked = set(picks(ctx, table_id, got.get("fields") or {}, columns=columns))
         if not ticked & auto_keys:
             continue
         item = out.setdefault(target["asset_id"], {"keys": set(), "records": [], "by": got.get("by") or by})
@@ -748,13 +795,14 @@ def apply_ticks(
         for a, items in stores.by_asset(ctx, [t["asset_id"] for t in targets]).items()
     }
     mirrored = _mirrored(ctx)
+    columns = present(ctx, table_id)
     picked: dict[str, dict[str, Any]] = {}
     for target in targets:
         if target["row"] == "pending":
             continue
         got = seen.get(target["record_id"]) or {}
         keys = (
-            set(picks(ctx, table_id, got.get("fields") or {}))
+            set(picks(ctx, table_id, got.get("fields") or {}, columns=columns))
             - have.get(target["asset_id"], set())
             - mirrored.get(target["record_id"], set())
         )
@@ -980,10 +1028,11 @@ def _open_tables(ctx: Ctx) -> list[dict[str, str]]:
     archived = {
         r["seed_id"] for r in ctx.db.q("SELECT seed_id FROM seed_shelf WHERE state = 'archived'")
     }
+    columns = present_by_table(ctx)
     return [
         {"seed_id": r["seed_id"], "table_id": r["table_id"]}
         for r in ctx.db.q("SELECT seed_id, table_id FROM candidate_tables ORDER BY seed_id")
-        if r["seed_id"] not in archived and present(ctx, r["table_id"])
+        if r["seed_id"] not in archived and columns.get(r["table_id"])
     ]
 
 
@@ -1095,12 +1144,13 @@ def _unticks(
     by_asset: dict[str, str] = {}
     unticked: dict[str, set[str]] = {}
     heal: set[str] = set()
+    store_columns = present(ctx, table_id)
     for row in rows:
         got = seen.get(row["record_id"])
         mine = cached.get(row["record_id"])
         if not got or not mine:
             continue
-        ticked = set(picks(ctx, table_id, got.get("fields") or {}))
+        ticked = set(picks(ctx, table_id, got.get("fields") or {}, columns=store_columns))
         for column, value in mine["cells"].items():
             store_ = by_column.get(column)
             if store_ is None or value is not True or store_.key in ticked:
@@ -1505,11 +1555,12 @@ def poll(ctx: Ctx) -> dict[str, Any] | None:
                 for a, items in stores.by_asset(ctx, [r["asset_id"] for r in approved]).items()
             }
             mirrored = _mirrored(ctx)
+            columns = present(ctx, table_id)
             picked: dict[str, dict[str, Any]] = {}
             for row in approved:
                 got = records.get(row["record_id"]) or {}
                 keys = (
-                    set(picks(ctx, table_id, got.get("fields") or {}))
+                    set(picks(ctx, table_id, got.get("fields") or {}, columns=columns))
                     - have.get(row["asset_id"], set())
                     - mirrored.get(row["record_id"], set())
                 )
