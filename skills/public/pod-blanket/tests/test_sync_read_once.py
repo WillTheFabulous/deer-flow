@@ -215,7 +215,7 @@ def test_rug_cell_changes_read_the_meta_once(home, fake, seed_image, monkeypatch
     ctx, _calls = _rug_setup(home, fake, seed_image, monkeypatch, grace=0)
     a, b, c = _pending_assets(ctx)[:3]
     for asset in (a, b, c):
-        assert _rug_tick(ctx, fake, _rug_record(ctx, asset), RUG_COL)["stores"]["selected"]
+        assert _rug_tick(ctx, fake, _rug_record(ctx, asset), RUG_COL)["rug"]["stores"]["selected"]
     rug_b = _make_rug(ctx, b, {"s3rug": "chosen"}, rug_id="IMG99001")
     rug_c = _make_rug(ctx, c, {"s3rug": "in_box"}, rug_id="IMG99002")
     texts = {b: stores.codes_text(ctx, rug_b), c: stores.codes_text(ctx, rug_c)}
@@ -226,5 +226,5 @@ def test_rug_cell_changes_read_the_meta_once(home, fake, seed_image, monkeypatch
     changes = rug_tables._cell_changes(ctx)
     assert len(reads) == 1 and len(listings) == 1
     items = {item["asset_id"]: item["cells"] for group in changes.values() for item in group}
-    assert {asset: items[asset]["货号"] for asset in (b, c)} == texts
+    assert {asset: items[asset][rug_tables.CODE_FIELD] for asset in (b, c)} == texts
     assert items[b][RUG_COL] is True and items[c][RUG_COL] is True

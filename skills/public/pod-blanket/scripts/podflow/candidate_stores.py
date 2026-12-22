@@ -26,9 +26,10 @@
 - 「2D 标签」（label2d.py，2026-11-10）：定为选中、给已选中的款新勾店铺时，_apply 在交套图之前回读原图行那一格记下
   （_label_choices → label2d.remember）；套图行上的勾不算。它不算店铺勾：只勾它不选中，但按钮行上勾它算点了按钮，
   cleared 也一起清掉。
-- 地毯候选表（2026-12-18，rug_tables.py）：这里只放毛毯店的列；地毯表的勾也记在 store_tick_pending（table_id 是地毯表），
-  到点时 process_pending 交给 rug_tables.settle_pending，forget_pending 按表删；取消勾去店的规则（release_store）两边共用；
-  巡检 poll 顺带回读地毯表（rug_tables.poll_ticks）。
+- 地毯（2026-12-18 建，12-22 并进候选表，rug_tables.py）：这里只管毛毯店的列；同一张表上地毯店的列、「地毯结果」等归
+  rug_tables。地毯的犹豫期另记在 rug_tick_pending，到点时 process_pending 接着毛毯的做（rug_tables.process_pending）；
+  按钮行上勾任意一个勾选框都算，含地毯店的列（action_columns）；取消勾去店的规则（release_store）两边共用；巡检 poll 读回
+  一张表后顺带交给地毯（rug_tables.poll_table）。12-19 起单独建的旧地毯表上的勾不处理（_NOT_LEGACY），等迁移搬走。
 """
 
 from __future__ import annotations
@@ -207,18 +208,20 @@ def layout(
     beside: tuple[str, ...] = (),
     columns: list[str] | None = None,
     code_column: bool | None = None,
+    code_field: str = CODE_FIELD,
 ) -> Any:
     """这张表默认视图的列先后：有店铺列时店铺列和「货号」排在缩略图后面，「选中」藏起来；三个画册的卡片放店铺列
     （画册「全部画册」「已选中」再放「货号」）；每家店一个画册「N店已选」（stores，卡片是这家店的勾和 beside）；公式列
     「算已选」也看店铺列的勾（picks）。beside 是紧跟店铺列的列（「2D 标签」：和店铺一起勾），每个画册的卡片上都放，
-    不进 picks。columns / code_column：地毯候选表（rug_tables）给自己的店铺列和有没有「货号」，缺省看这张毛毯表。"""
+    不进 picks。columns / code_column / code_field：地毯那套画册（rug_tables）给地毯店的列、有没有货号列和它的列名
+    （「地毯货号」），缺省看这张表的毛毯店。"""
     from . import views  # 同上
 
     cols = present(ctx, table_id) if columns is None else list(columns)
     if not cols:
         return base
     has_code = has_code_column(ctx, table_id) if code_column is None else code_column
-    code = (CODE_FIELD,) if has_code else ()
+    code = (code_field,) if has_code else ()
     front = tuple(n for n in base.front if n != check_field and n not in beside)
 
     def cards(names: tuple[str, ...] | None) -> tuple[str, ...]:
@@ -229,7 +232,7 @@ def layout(
     gallery, picked, whole = cards(base.gallery), cards(base.picked), cards(base.whole)
     return views.Layout(
         front=(*front[:2], *cols, *beside, *code, *front[2:]),
-        known=frozenset({*base.known, *cols, CODE_FIELD}),
+        known=frozenset({*base.known, *cols, code_field}),
         hidden=(*base.hidden, check_field),
         gallery=(*gallery[:1], *cols, *beside, *gallery[1:]),
         cover=base.cover,
@@ -277,8 +280,16 @@ def control_text(ctx: Ctx, text: str) -> str:
 
 
 def check_columns(ctx: Ctx, table_id: str, check_field: str) -> tuple[str, ...]:
-    """按钮行 / 交付包行上算「点了按钮」的勾选框：「选中」、这张表的店铺列和「2D 标签」（表里有这一列时）。"""
+    """「选中」、这张表的毛毯店列和「2D 标签」（表里有这一列时）：毛毯的勾选框（没选中时一起取消）。"""
     return (check_field, *present(ctx, table_id), *label2d.columns(ctx, table_id))
+
+
+def action_columns(ctx: Ctx, table_id: str, check_field: str) -> tuple[str, ...]:
+    """按钮行 / 交付包行上算「点了按钮」的勾选框：毛毯的（check_columns），表上有地毯这一层时再加地毯店的列（「全部」里
+    地毯的列藏着，但人也可能在别处勾到）。取消按钮行的勾也按这一份。"""
+    from . import rug_tables  # 地毯这一层依赖本模块，用时再导入
+
+    return (*check_columns(ctx, table_id, check_field), *rug_tables.present(ctx, table_id))
 
 
 def checked(
@@ -673,8 +684,8 @@ def _apply(
     if lease.take(ctx, feishu_table.LEASE_KEY, feishu_table.LEASE_SECONDS):
         try:
             out["cells"] = sync_cells(ctx, api, info, errors)
-            # 有地毯表的任务：地毯表的「毛毯已选」跟着刷新（没有地毯表时什么都不写）
-            from . import rug_tables  # 地毯表依赖本模块，用时再导入
+            # 有地毯列的候选表：「毛毯已选」标签跟着刷新（没有地毯列时什么都不写）
+            from . import rug_tables  # 地毯这一层依赖本模块，用时再导入
 
             rug_tables.sync_mirrors(ctx, api, info, errors)
         finally:
@@ -877,13 +888,25 @@ def _remember_pending(ctx: Ctx, table_id: str, pending: dict[str, dict[str, Any]
     return sorted(pending)
 
 
+# 还没迁过来的旧地毯表（12-19 起单独建的）上的勾：等 rug_tables.merge_legacy 搬走，这里不处理
+_NOT_LEGACY = (
+    " AND table_id NOT IN (SELECT t.table_id FROM rug_tables t LEFT JOIN candidate_tables b ON b.seed_id = t.seed_id"
+    " WHERE t.table_id IS NOT NULL AND (b.table_id IS NULL OR b.table_id <> t.table_id))"
+)
+
+
 def has_pending(ctx: Ctx) -> bool:
-    return bool(ctx.db.scalar("SELECT COUNT(*) FROM store_tick_pending"))
+    """有撤销窗口里的勾（毛毯的 store_tick_pending，地毯的 rug_tick_pending）。"""
+    from . import rug_tables  # 地毯这一层依赖本模块，用时再导入
+
+    return bool(ctx.db.scalar("SELECT COUNT(*) FROM store_tick_pending WHERE 1 = 1" + _NOT_LEGACY)) or (
+        rug_tables.has_pending(ctx)
+    )
 
 
 def forget_pending(ctx: Ctx, asset_ids: list[str], *, table_id: str) -> int:
-    """这几款在这张表上已经定了（犹豫期里点了「选款完成」）：这张表撤销窗口里的记录删掉，到点不再处理；另一张表
-    （同一张原图的毛毯 / 地毯候选表）的犹豫期勾不动。返回删了几条。"""
+    """这几款的毛毯在这张表上已经定了（犹豫期里点了「选款完成」）：毛毯撤销窗口里的记录删掉，到点不再处理；地毯的犹豫期勾
+    （rug_tick_pending）不动。返回删了几条。"""
     ids = sorted(set(asset_ids))
     if not ids:
         return 0
@@ -900,7 +923,11 @@ def forget_pending(ctx: Ctx, asset_ids: list[str], *, table_id: str) -> int:
 
 
 def pending_due(ctx: Ctx) -> bool:
-    return bool(ctx.db.scalar("SELECT COUNT(*) FROM store_tick_pending WHERE due_at <= ?", (now_iso(),)))
+    from . import rug_tables  # 地毯这一层依赖本模块，用时再导入
+
+    return bool(
+        ctx.db.scalar("SELECT COUNT(*) FROM store_tick_pending WHERE due_at <= ?" + _NOT_LEGACY, (now_iso(),))
+    ) or rug_tables.pending_due(ctx)
 
 
 def kick_ticks(ctx: Ctx) -> dict[str, Any] | None:
@@ -911,11 +938,24 @@ def kick_ticks(ctx: Ctx) -> dict[str, Any] | None:
 
 
 def process_pending(ctx: Ctx) -> dict[str, Any]:
-    """到点的勾：回读仍勾着（还勾着开着全自动的店）就定为选中、处理；取消了的丢掉（记一条轨迹）。地毯候选表上的勾
-    交给 rug_tables.settle_pending（仍勾着的交扩图）。"""
-    from . import rug_tables  # 地毯表依赖本模块，用时再导入
+    """到点的勾：回读仍勾着（还勾着开着全自动的店）就定为选中、处理；取消了的丢掉（记一条轨迹）。接着做地毯的
+    （rug_tables.process_pending，仍勾着地毯店的交扩图，结果在 rug 里）。"""
+    from . import rug_tables  # 地毯这一层依赖本模块，用时再导入
 
-    rows = [dict(r) for r in ctx.db.q("SELECT * FROM store_tick_pending WHERE due_at <= ? ORDER BY due_at", (now_iso(),))]
+    out = _process_blanket(ctx)
+    rug_out = rug_tables.process_pending(ctx)
+    if rug_out["due"]:
+        out["rug"] = rug_out
+    return out
+
+
+def _process_blanket(ctx: Ctx) -> dict[str, Any]:
+    rows = [
+        dict(r)
+        for r in ctx.db.q(
+            "SELECT * FROM store_tick_pending WHERE due_at <= ?" + _NOT_LEGACY + " ORDER BY due_at", (now_iso(),)
+        )
+    ]
     out: dict[str, Any] = {"due": len(rows), "selected": [], "withdrawn": [], "errors": []}
     if not rows:
         return out
@@ -932,11 +972,6 @@ def process_pending(ctx: Ctx) -> dict[str, Any]:
             except _FAILURES as exc:
                 out["errors"].append({"table_id": table_id, "error": f"{type(exc).__name__}: {exc}"[:300]})
                 _bump_pending(ctx, items, str(exc))
-                continue
-            if rug_tables.is_table(ctx, table_id):
-                part = rug_tables.settle_pending(ctx, api, info, table_id, items, seen)
-                for key in ("selected", "withdrawn", "errors"):
-                    out[key] += part[key]
                 continue
             targets = [{"asset_id": r["asset_id"], "record_id": r["record_id"], "row": "pending"} for r in items]
             by = {r["asset_id"]: r.get("ticked_by") or "feishu:选款表" for r in items}
@@ -995,10 +1030,23 @@ def watch_pending(ctx: Ctx, *, max_minutes: float = TICKS_WATCH_MINUTES) -> dict
         total["rounds"] += 1
         for key in ("selected", "withdrawn", "errors"):
             total[key] += part.get(key) or []
+        for key in ("selected", "withdrawn", "errors"):
+            if (part.get("rug") or {}).get(key):
+                total.setdefault("rug", {}).setdefault(key, []).extend(part["rug"][key])
         if not has_pending(ctx):
             break
         bg.step(ctx, "等撤销窗口到点")
-        nxt = parse_iso(ctx.db.scalar("SELECT MIN(due_at) FROM store_tick_pending"))
+        nxt = min(
+            (
+                when
+                for when in (
+                    parse_iso(ctx.db.scalar("SELECT MIN(due_at) FROM store_tick_pending WHERE 1 = 1" + _NOT_LEGACY)),
+                    parse_iso(ctx.db.scalar("SELECT MIN(due_at) FROM rug_tick_pending")),
+                )
+                if when is not None
+            ),
+            default=None,
+        )
         wait = 5.0 if nxt is None else max(1.0, min(30.0, (nxt - utcnow()).total_seconds() + 1))
         _sleep(wait)
     return total
@@ -1528,8 +1576,10 @@ def poll(ctx: Ctx) -> dict[str, Any] | None:
         ctx.db.set_meta(conn, TICKS_META, dumps({"polled_at": now_iso()}))
     if not info:
         return out
+    from . import rug_tables  # 地毯这一层依赖本模块，用时再导入
+
     auto = auto_on(ctx)
-    ignore = _candidate_ignore()
+    ignore = _candidate_ignore() | rug_tables.program_fields(ctx)
     with feishu.Client(ctx) as api:
         for table in _open_tables(ctx):
             table_id = table["table_id"]
@@ -1616,10 +1666,11 @@ def poll(ctx: Ctx) -> dict[str, Any] | None:
             )
             if edits:
                 out["edits"] = out.get("edits", 0) + len(edits)
-        # 地毯候选表（rug_tables）：漏掉的勾、取消的勾照样补上（没有地毯表时什么都不读）
-        from . import rug_tables  # 地毯表依赖本模块，用时再导入
-
-        rug_tables.poll_ticks(ctx, api, info, out)
+            # 有地毯列的表：读回来的同一份记录里，地毯店漏掉的勾、取消的勾照样补上
+            if rug_tables.is_table(ctx, table_id):
+                rug_part = rug_tables.poll_table(ctx, api, info, table["seed_id"], table_id, records)
+                if rug_part:
+                    out.setdefault("rug", {})[table["seed_id"]] = rug_part
     if out.get("unticked"):
         _after_unticks(ctx, out["unticked"])
     return out

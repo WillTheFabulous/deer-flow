@@ -410,8 +410,7 @@ def table_info(ctx: Ctx, seed_id: str) -> dict[str, Any] | None:
 def table_name(
     seed_id: str, name: str | None, mark: str = "", suffix: str = TABLE_SUFFIX
 ) -> str:
-    """候选表的表名：S01 森林三伙伴水彩 1020 候选；还没起名时 S01 候选；mark 是前面的选款状态（【选款完成】…）。
-    suffix：有地毯表的任务两张表分别是「… 毛毯候选」「… 地毯候选」（rug_tables）。"""
+    """候选表的表名：S01 森林三伙伴水彩 1020 候选；还没起名时 S01 候选；mark 是前面的选款状态（【选款完成】…）。"""
     core = f"{seed_id} {name}{suffix}" if name else f"{seed_id}{suffix}"
     return f"{mark}{core}"
 
@@ -468,11 +467,8 @@ def name_marks(ctx: Ctx) -> dict[str, str]:
 
 def _renames(ctx: Ctx) -> list[dict[str, str]]:
     """有了名字（或选款状态变了）、候选表表名还没跟上的（改名失败满上限的不再试）：[{seed_id, table_id, name}]。
-    有地毯表的任务表名后缀是「毛毯候选」（rug_tables）。"""
-    from . import rug_tables  # 地毯表依赖本模块，放到用时再导入
-
+    要地毯的任务也是这一张表、这个名字（12-19 起两张表时的「毛毯候选」后缀，改回来）。"""
     marks = name_marks(ctx)
-    with_rug = rug_tables.seeds_with_table(ctx)
     out = []
     for r in ctx.db.q(
         "SELECT n.seed_id, n.name, n.table_name, t.table_id FROM seed_names n"
@@ -480,8 +476,7 @@ def _renames(ctx: Ctx) -> list[dict[str, str]]:
         " ORDER BY n.seed_id",
         (feishu_table.MAX_ATTEMPTS,),
     ):
-        suffix = rug_tables.BLANKET_SUFFIX if r["seed_id"] in with_rug else TABLE_SUFFIX
-        want = table_name(r["seed_id"], r["name"], marks.get(r["seed_id"], ""), suffix)
+        want = table_name(r["seed_id"], r["name"], marks.get(r["seed_id"], ""))
         if r["table_name"] != want:
             out.append(
                 {"seed_id": r["seed_id"], "table_id": r["table_id"], "name": want}
@@ -671,9 +666,9 @@ def table_fields(ctx: Ctx) -> list[dict[str, Any]]:
 
 
 def _layout_for(ctx: Ctx, table_id: str) -> views.Layout:
-    """这张候选表默认视图的列先后（有店铺列时店铺列在前、「2D 标签」紧跟店铺列、「选中」藏起来）。有地毯表的任务的
-    毛毯表（rug_tables.mirrored）再带上「地毯已选」和「店铺键」，「N店已选」按店铺键筛。"""
-    from . import rug_tables  # 地毯表依赖本模块，放到用时再导入
+    """这张候选表毛毯那套视图的列先后（有店铺列时店铺列在前、「2D 标签」紧跟店铺列、「选中」藏起来）。有地毯列的表
+    （rug_tables.mirrored）再带上「地毯已选」和「店铺键」、藏起地毯的列，「N店已选」按店铺键筛。"""
+    from . import rug_tables  # 地毯这一层依赖本模块，放到用时再导入
 
     layout = candidate_stores.layout(
         ctx, table_id, LAYOUT, check_field=CHECK_FIELD, beside=(label2d.FIELD,)
@@ -2127,9 +2122,9 @@ def _sync_locked(
     """持有租约时做一遍同步：旧表补列 / 改列、补「套图交付包」列、默认视图 → 补新行（有预留行的原地补图）
     → 同步已定的状态 → 补 / 续链接 → 表名跟上任务名字和选款状态 → 预留行（建、没出成、删）
     → 表顶的按钮行、交付包行和套图行 → 候选行的交付包链接 → 各行的「排序」→ 归档 / 调出的任务挪表。
-    最前面先备好模板表（新表从它复制）。补完新行后做地毯候选表（rug_tables.sync：建表、行、表顶、选款结果、镜像列、
-    挪表），要在改表名之前（有地毯表的任务毛毯表后缀是「毛毯候选」）。新任务的毛毯表多半是预留行那一步才建的：这一步
-    建了毛毯表、又有能建的地毯表时，同一轮再做一遍地毯表、再改一次表名，地毯表不晚一整轮。"""
+    最前面先备好模板表（新表从它复制）。补完新行后做候选表上的地毯这一层（rug_tables.sync：加地毯列和视图、记行、
+    「▶ 地毯选款完成」、地毯结果、店铺勾与货号、标签）。新任务的候选表多半是预留行那一步才建的：这一步建了表、又有能加
+    地毯列的表时，同一轮再做一遍，地毯列不晚一整轮。"""
     from . import rug_tables, table_template  # 都依赖本模块，放到用时再导入
 
     template = table_template.ensure(ctx, api, info, errors)
@@ -2158,10 +2153,9 @@ def _sync_locked(
     slots = _sync_slot_rows(ctx, api, info, errors)
     slot_tables = slots.pop("tables_created")
     out["tables_created"] += slot_tables
-    if slot_tables and rug_tables.creates_due(ctx):
+    if slot_tables and rug_tables.overlays_due(ctx):
         for key, value in rug_tables.sync(ctx, api, info, errors).items():
             rug_out[key] = rug_out.get(key, 0) + value
-        out["renamed"] += _sync_names(ctx, api, info, errors)
     plan = _top_plan(ctx)
     out["top"] = _sync_top(ctx, api, info, errors, plan)
     out["packages"] = _sync_packages(ctx, api, info, errors)
@@ -2870,6 +2864,12 @@ def _top_specs(
                 k: candidate_stores.control_text(ctx, v) if isinstance(v, str) else v
                 for k, v in spec["fields"].items()
             }
+    from . import rug_tables  # 地毯这一层依赖本模块，放到用时再导入
+
+    if rug_tables.is_table(ctx, table_id):
+        # 有地毯列的表顶两行「选款完成」：这一行是毛毯的（下面紧跟「▶ 地毯选款完成」）
+        accept = specs[0]["fields"]
+        accept["素材"] = str(accept["素材"]).replace("▶ 选款完成", "▶ 毛毯选款完成", 1)
     for spec in specs:
         # 原图案换了（重新提取）也要重写这一行：缩略图按存储路径算进去
         spec["key"] = dumps(
@@ -3091,7 +3091,7 @@ def _read_records(
             "automatic_fields": True,
         },
     )
-    names = candidate_stores.check_columns(ctx, table_id, CHECK_FIELD)
+    names = candidate_stores.action_columns(ctx, table_id, CHECK_FIELD)
     out: dict[str, dict[str, Any]] = {}
     for item in data.get("records") or []:
         modifier = (item.get("last_modified_by") or {}).get("id")
@@ -3412,17 +3412,13 @@ def _write_action(
     action: dict[str, Any],
     note: str,
 ) -> None:
-    """按钮行 / 交付包行取消勾选（「选中」和店铺列）、备注写成 note（库里也记下）。"""
+    """按钮行 / 交付包行取消勾选（这一行上算「点了」的全部勾选框，含地毯店的列）、备注写成 note（库里也记下）。"""
+    names = candidate_stores.action_columns(ctx, action["table_id"], CHECK_FIELD)
     api.call(
         "PUT",
         f"{_records_path(info, action['table_id'])}/{action['record_id']}",
         params={"user_id_type": "open_id"},
-        json={
-            "fields": {
-                **candidate_stores.cleared(ctx, action["table_id"], CHECK_FIELD),
-                NOTE_FIELD: note,
-            }
-        },
+        json={"fields": {**dict.fromkeys(names, False), NOTE_FIELD: note}},
     )
     _save_action(
         ctx,
@@ -3588,6 +3584,8 @@ def control_event(
     不是选款表、不认识的表、改的不是这几行，都直接返回，不调飞书；我们自己取消勾选也会发事件，回读是没勾。
     操作人是应用机器人自己的（程序写格子发的事件）整批不处理，结果里带 program_operator 给网关记下。
     每周选款表：「选中的款」是旧表格的那一张或某一天的那一张，候选表在旧表格或某本周表格里（按 table_id 认）。
+    有地毯列的候选表：毛毯那一份（_blanket_event）做完，地毯店的勾和「▶ 地毯选款完成」交给 rug_tables.control_event，
+    结果在 rug 里；12-19 起单独建的旧地毯表等迁移，先不处理。
     """
     from . import books  # 每周选款表依赖本模块，放到用时再导入
 
@@ -3618,13 +3616,31 @@ def control_event(
         return result
     if not info or file_token != table_registry.app_for(info, table_id):
         return {"ignored": "不是选款表"}
-    from . import rug_tables  # 地毯表依赖本模块，放到用时再导入
+    from . import rug_tables  # 地毯这一层依赖本模块，放到用时再导入
 
-    if rug_tables.is_table(ctx, table_id):
-        # 地毯候选表：勾地毯店、「▶ 选款完成」都交给 rug_tables，毛毯这边不碰
-        return rug_tables.control_event(
-            ctx, info=info, table_id=table_id, record_ids=record_ids, by=by, program=program_event
-        )
+    if rug_tables.is_legacy_table(ctx, table_id):
+        return {"ignored": "12-19 起单独建的旧地毯候选表：等迁移（podctl table rug-merge），迁移时照表里的勾搬过来"}
+    out = _blanket_event(ctx, info, table_id, record_ids, by, program_event)
+    if out.get("program_operator") or not rug_tables.is_table(ctx, table_id):
+        return out
+    # 有地毯列的表：同一批记录里地毯店的勾、「▶ 地毯选款完成」交给 rug_tables（毛毯那一份上面做完了）
+    rug_out = rug_tables.control_event(
+        ctx, info=info, table_id=table_id, record_ids=record_ids, by=by, program=program_event
+    )
+    if "ignored" in rug_out:
+        return out
+    return {"rug": rug_out} if "ignored" in out else {**out, "rug": rug_out}
+
+
+def _blanket_event(
+    ctx: Ctx,
+    info: dict[str, Any],
+    table_id: str,
+    record_ids: list[str],
+    by: str,
+    program_event: Any,
+) -> dict[str, Any]:
+    """control_event 里毛毯那一份：已经选中的款和（全自动时）待选的行勾毛毯店，按钮行 / 交付包行勾上就按种类处理。"""
     # 已经选中的款在原图行 / 「套图」行勾店铺列：当场记店铺、领货号、准备上架（不看按钮行开关）
     ticks = candidate_stores.tick_targets(ctx, table_id, record_ids)
     stores_out: dict[str, Any] | None = None
@@ -3644,7 +3660,7 @@ def control_event(
         dict(r)
         for r in ctx.db.q(
             "SELECT * FROM candidate_actions WHERE table_id = ? AND record_id IS NOT NULL"
-            " AND kind <> ? ORDER BY kind, batch_id",
+            " AND kind <> ?" + _NOT_RUG_KINDS + " ORDER BY kind, batch_id",
             (table_id, KIND_ORIGINAL),
         )
         if r["record_id"] in wanted

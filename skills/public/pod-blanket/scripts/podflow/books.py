@@ -37,10 +37,9 @@
 - 每日仪表盘（dashboard.py）：每天的文件夹里还放一个「MM-DD 仪表盘」（飞书原生仪表盘），这本周表格根目录多一个
   「仪表盘数据」文件夹放它要读的「看板数据」「看板构成」；都由 dashboard.py 建，这里只提供 ensure_day / book / _folder。
   建好后 grant_dashboards_read 给编辑者和阅读者「仅可阅读」（高级权限下不写的话只有可管理的人看得到）。
-- 地毯候选表（2026-12-18，rug_tables.py）：模板表格和周表格里第一次要用时补一张「地毯候选表模板」（RUG_TEMPLATE，从同一本的
-  「候选表模板」复制再改列，记在 meta 的 tables.rug / 周表格的 templates.rug），编辑者对它只读（同三张模板表）；地毯表照
-  候选表从它复制到毛毯表的那个家（copy_candidate kind=rug）。地毯开着时「候选表模板」带上镜像列和店铺键（prepare 里
-  rug_tables.mirror_templates）。
+- 地毯（2026-12-18 建，12-22 并进候选表，rug_tables.py）：地毯开着时「候选表模板」带上地毯那一层（地毯店的列、地毯结果、
+  标签、公式和地毯那套画册，prepare 里 rug_tables.mirror_templates），之后复制出来的候选表直接带着。12-18 起补的
+  「地毯候选表模板」（RUG_TEMPLATE）不再用，留着的那几张照旧只读。
 """
 
 from __future__ import annotations

@@ -21,9 +21,9 @@
 - 选款表（飞书多维表格，引擎同步）建好后，工作台固定按钮里多一个「选款表」、已选款卡（``podctl ui gallery``）底部多一个
   「打开选款表」，都是带 ``url`` 的链接按钮（不走回调，``_table_link`` 只认 https）。链接按看这张卡的人给（2026-11-06：
   这周他最近一次上传那天的候选表），所以生成这两张卡时把点的人交给引擎（``--viewer feishu:<open_id>``）。那个任务有地毯
-  候选表时引擎多给 ``rug_table_url``，画成「毛毯选款表」「地毯选款表」两个按钮（2026-12-18，pod-rug）。
-- 地毯候选表（2026-12-18，pod-rug）：任务列表 / 任务明细卡上没有地毯候选表的任务有「加地毯表」（``pod_rug_add`` →
-  ``table rug-add``，带 ``family`` 时回任务明细卡），按钮和「毛毯候选表」「地毯候选表」两条链接都由引擎给。
+  列时引擎多给 ``rug_table_url``（同一张候选表的「地毯待选」），画成「毛毯选款表」「地毯选款表」两个按钮（2026-12-18，pod-rug）。
+- 地毯（2026-12-18，pod-rug；12-22 并进候选表）：任务列表 / 任务明细卡上还没要地毯的任务有「加地毯列」（``pod_rug_add`` →
+  ``table rug-add``，带 ``family`` 时回任务明细卡），按钮和「候选表（毛毯）」「候选表（地毯）」两条链接都由引擎给。
 - 待审项可以带意见表单（选款的「修改」）：表单容器提交时回调带 form_value，意见原样交给 ``review decide --note``；
   也可以带跳转按钮（links，如裂变方向的「去挑选」），参数原样回传。
 - 工作台「销量」（``pod_sales`` → ``podctl ui sales --date=昨天``，2026-11-13）：昨天各店件数、总销量、动销款、销量排名，
@@ -252,7 +252,7 @@ def _table_link(url: Any, label: str, *, kind: str = "default") -> dict[str, Any
 
 
 def _selection_links(view: dict[str, Any], *, prefix: str = "", kind: str = "default") -> list[dict[str, Any] | None]:
-    """「选款表」链接按钮：引擎给了地毯候选表的链接（rug_table_url）时是「毛毯选款表」「地毯选款表」两个，否则照旧一个
+    """「选款表」链接按钮：引擎给了地毯视图的链接（rug_table_url）时是「毛毯选款表」「地毯选款表」两个，否则照旧一个
     「选款表」；prefix 加在前面（已选款卡是「打开…」）。"""
     rug = _table_link(view.get("rug_table_url"), f"{prefix}地毯选款表", kind=kind)
     if rug is None:
@@ -1425,7 +1425,7 @@ class PodCardsMixin:
         return self._pod_async(ctx, f"正在调出 {seed}", render)
 
     def _card_action_pod_rug_add(self, ctx) -> dict[str, Any]:
-        """「加地毯表」：引擎记下这个任务要地毯候选表、拉起表格同步去建（毛毯候选表那个家）；带 family 时（任务明细卡上点的）
+        """「加地毯列」：引擎记下这个任务要地毯、拉起表格同步去给候选表加地毯列和地毯那套视图；带 family 时（任务明细卡上点的）
         回任务明细卡，其余回任务列表。"""
         seed = _seed_id(ctx.value.get("seed"))
         if seed is None:
@@ -1438,20 +1438,20 @@ class PodCardsMixin:
             try:
                 result = await self._pod().run(*args)
                 if result.get("table_id"):
-                    notice = f"**{seed}** 已经有地毯候选表"
+                    notice = f"**{seed}** 的候选表已经有地毯列"
                 else:
-                    notice = f"已给 **{seed}** 加地毯候选表：表格同步马上建好，建在毛毯候选表旁边"
+                    notice = f"已给 **{seed}** 加地毯列：表格同步马上在候选表上加好地毯店的列和「地毯待选」等视图"
                     if result.get("waiting"):
                         notice += f"（{result['waiting']}）"
             except PodctlError as exc:
-                notice = f"**{seed} 没有加上地毯表**：{exc}"
+                notice = f"**{seed} 没有加上地毯列**：{exc}"
             if family:
                 card = await self._pod_history_card(family)
                 card["elements"].insert(0, _markdown(notice))
                 return card
             return await self._pod_tasks_card(notice=notice)
 
-        return self._pod_async(ctx, f"正在给 {seed} 加地毯表", render)
+        return self._pod_async(ctx, f"正在给 {seed} 加地毯列", render)
 
     def _card_action_pod_worker(self, ctx) -> dict[str, Any]:
         return self._pod_background(ctx, "正在提交出图", "worker", "--detach", "--source", "feishu", "--notify")
