@@ -2,6 +2,9 @@
 
 [2026-12-18 · 先读 `README.md`（口径与关键决策），再读本文件]
 
+> 2026-12-22 起地毯并进毛毯候选表（一张表、两套视图），以 `README.md` 为准；本文件是 12-18 三路并行实现时的分工，
+> 下面关于「地毯候选表」另建一张表的说法都已过时。
+
 代码根：`skills/public/pod-blanket/scripts/podflow/`（下称 podflow）。已经落好的核心（不要改它们的对外签名）：
 
 - `db.py`：新表 `rug_tables` / `rug_rows` / `rug_items` / `rug_codes` / `category_mirrors`（见 DDL 注释）。
@@ -21,7 +24,8 @@
 3. R 的 `human_decision`：在用 = `approved`，撤掉 = `rejected`（没有 reviews 记录，直接改）。
 4. 裂变侧与毛毯侧的查询不能把 R 当裂变图：按状态筛的（`qc_pass` / `preview_ready` / `archived` …）天然不含；其余要带 `rug.NOT_RUG`
    或按 `status <> 'rug'` 排除。下游「按选中的款」的查询（「选中的款」、套图、上架、交付包、查款、已上架的款）**要**包含 R。
-5. 地毯店只出现在地毯候选表；毛毯候选表的店铺列只有毛毯店（`stores.column_stores(ctx)` 缺省就是毛毯）。
+5. 毛毯那一套（`candidate_stores`：店铺列、选中行的勾与货号、取消勾）只认毛毯店（`stores.column_stores(ctx)` 缺省就是毛毯）；
+   地毯店的列（12-22 起和毛毯店的列在同一张候选表上）只由 `rug_tables` 读写。
 6. 不碰线上：只改 worktree `/work/deerflow/deer-flow-rug`；不跑 `podctl` 连线上库 / 飞书 / mooya；测试全走假服务。
 
 ## 文件归属（并行时只改自己那一路的文件；要改别人的，写进交回说明里由主线合）
