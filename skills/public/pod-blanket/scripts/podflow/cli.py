@@ -1171,9 +1171,20 @@ def cmd_table(ctx: Ctx, args: argparse.Namespace) -> dict[str, Any]:
         return {**reasons.summary(ctx, args.seed), **refreshed}
     if args.table_cmd == "rug-add":
         _check_seed(args.seed, required=True)
-        from . import rug_tables  # 地毯候选表依赖候选表模块，用时再导入
+        from . import rug_tables  # 地毯这一层依赖候选表模块，用时再导入
 
         return rug_tables.add_table(ctx, args.seed, by=args.by or RUG_ADD_BY)
+    if args.table_cmd == "rug-merge":
+        for seed in args.seed or []:
+            _check_seed(seed, required=True)
+        from . import rug_tables  # 同上
+
+        return rug_tables.merge_legacy(
+            ctx,
+            apply=args.apply,
+            seeds=list(args.seed or []) or None,
+            backup=Path(args.backup) if args.backup else None,
+        )
     raise StageError(f"未知子命令 {args.table_cmd}")
 
 
@@ -2939,10 +2950,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     tbra = tbs.add_parser(
         "rug-add",
-        help="给这个任务加一张地毯候选表（rug.enabled 打开以前上传的老任务按需加；新任务自动建），同一批裂变图，下一次表格同步建好",
+        help="给这个任务的候选表加地毯列和地毯那套视图（rug.enabled 打开以前上传的老任务按需加；新任务自动加），下一次表格同步加好",
     )
     tbra.add_argument("--seed", required=True, help="任务（参考图）编号，如 S01")
     tbra.add_argument("--by", help="谁要的（飞书 feishu:ou_…）；不写记 chat")
+    tbrm = tbs.add_parser(
+        "rug-merge",
+        help="把 12-19 起单独建的「… 地毯候选」迁到候选表上：缺省只读、报要改几张候选表、搬几个勾、删几张旧表；"
+        "--apply 才做（候选表加地毯列、勾按款搬过去、旧表备份成 JSON 后删掉）",
+    )
+    tbrm.add_argument("--apply", action="store_true", help="真的迁（缺省只看）")
+    tbrm.add_argument("--seed", action="append", help="只迁这几个任务（可写几次）；不写是全部")
+    tbrm.add_argument("--backup", help="旧表记录备份到哪个文件夹（缺省数据目录下 backups/rug-merge-时间/）")
     dbp = sub.add_parser(
         "dashboard",
         help="每日仪表盘（dashboard.enabled）：周表格里每天的文件夹放一个「11-04 仪表盘」统计图，整体 / 店铺 / 上传人",

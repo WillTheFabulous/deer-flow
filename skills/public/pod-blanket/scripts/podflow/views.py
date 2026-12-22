@@ -32,12 +32,14 @@
 - 候选表视图版本 12（2026-11-11 用户定）：「N店已选」的卡片在这家店的勾后面再放「2D 标签」（Layout.beside，和店铺一起勾的列），
   其余不变；表里没有这一列的老表照旧只有主键和这家店的勾。版本 11 起的表重摆时不再重写已有画册的筛选（人手改过的不改回，
   2026-11-11 用户定；candidates._FILTERS_SINCE、ensure_store_boards(refilter=)）。
-- 毛毯 / 地毯分表（2026-12-18，feature-plans/pod-rug，rug_tables.py）：有地毯表的任务的两张候选表各多一列程序写的镜像列
-  （毛毯表「地毯已选」、地毯表「毛毯已选」，值如「1店 3店」）和隐藏的公式列「店铺键」（Layout.key_field，key_formula：
-  `CONCATENATE(IF(AND(NOT(ISBLANK(选款结果)),N店列),"N店 ",""),…,镜像列)`，套图行、表顶几行是空的），「N店已选」改成
-  按它筛 `[店铺键, "contains", "N店"]`（key_conditions；v3 读回来写成 intersects，set_filter 比较时当同一个）：本表这家店
-  勾着、或另一品类已选这家店的款都在里面；卡片在这家店的勾（和 beside）后面再放镜像列（Layout.mirror）。没有 key_field 的
-  Layout（没地毯表的任务）照旧按勾选框筛。
+- 毛毯 / 地毯同一张候选表（2026-12-18 建，12-22 并成一张表，feature-plans/pod-rug，rug_tables.py）：要地毯的任务的候选表
+  多两列程序写的标签（「地毯已选」给毛毯画册、「毛毯已选」给地毯画册，值如「1店 3店」）和两列隐藏的公式「店铺键」「地毯店铺键」
+  （Layout.key_field，key_formula：`CONCATENATE(IF(AND(NOT(ISBLANK(状态列)),N店列),"N店 ",""),…,标签列)`，毛毯的按「选款结果」
+  和毛毯店的列、地毯的按「地毯结果」和地毯店的列，套图行、表顶几行是空的），「N店已选」/「N店地毯已选」按各自的店铺键筛
+  `[店铺键, "contains", "N店"]`（key_conditions；v3 读回来写成 intersects，set_filter 比较时当同一个）：这一品类这家店勾着、
+  或另一品类已选这家店的款都在里面；卡片在这家店的勾（和 beside）后面再放标签（Layout.mirror）。地毯那一套画册（「地毯待选」
+  「地毯已选中」「N店地毯已选」）由 ensure_galleries 按名字建，毛毯这边按先后分名字时跳过「地毯…」。没有 key_field 的 Layout
+  （没要地毯的任务）照旧按勾选框筛。
 - 选中的款（视图版本 2，2026-10-30 用户定）：从左到右是表格「全部」（第一个，不筛选，「不上了」的款只在这里）、画册
   「看图」、表格「待上架」（上架状态是待上架、上架失败或为空）、「上架中」「已上架」；「看图」和「待上架」一样筛。新建的表
   建表时就这样建；之前那一套（第一个表格「待上架」+ 画册「看图」+ 表格「已上架」「全部」）在表格同步时就地改：先删掉后面的
@@ -97,6 +99,8 @@ NO_FILTER: dict[str, Any] = {"conjunction": "and", "conditions": []}
 # 候选表每家店一个画册（视图版本 7）：画册名是店铺列名的第一段（店铺的 label）加这个后缀，id 的键是前缀加列名
 STORE_BOARD_SUFFIX = "已选"
 STORE_KEY_PREFIX = "store:"
+# 候选表上地毯那一套画册（rug_tables：「地毯待选」「地毯已选中」）的名字开头；毛毯这边按先后分名字时不碰它们
+RUG_BOARD_PREFIX = "地毯"
 # 公式列（视图版本 9）算出来的「算已选」
 PICK_YES = "是"
 # Base v3 筛选「不为空」：写两项 [列, "non_empty"]，读回来是三项（第三项 null）；写 isNotEmpty 也认，notEmpty、!= "" 报错
@@ -731,12 +735,13 @@ def _gallery(views: list[dict[str, Any]]) -> str | None:
 
 def _candidate_boards(views: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """候选表里程序管的画册（按表里的先后）：叫「看图」「全部画册」「已选中」「待选」的；一个都没有时用第一个画册
-    （关着默认视图时建的「看图」被人改过名），店铺画册「N店已选」不算。"""
+    （关着默认视图时建的「看图」被人改过名），店铺画册「N店已选」和地毯那一套（「地毯…」，rug_tables）不算。"""
     boards = [
         v
         for v in views
         if v.get("view_type") == "gallery"
         and not str(v.get("view_name") or "").endswith(STORE_BOARD_SUFFIX)
+        and not str(v.get("view_name") or "").startswith(RUG_BOARD_PREFIX)
     ]
     named = [v for v in boards if v.get("view_name") in _BOARD_NAMES]
     return named or boards[:1]
@@ -813,6 +818,34 @@ def ensure_store_boards(
         if order_field and (resort or created):
             set_sort(api, info, table_id, view_id, order_field)
         out[store_key(column)] = view_id
+    return out
+
+
+def ensure_galleries(
+    api: feishu.Client,
+    info: dict[str, Any],
+    table_id: str,
+    wanted: list[tuple[str, str, dict[str, Any] | None, list[list[Any]] | None]],
+    *,
+    order_field: str | None = None,
+) -> dict[str, str]:
+    """按名字认这几个画册，没有就在最后建：wanted = [(id 的键, 画册名, v1 筛选 filter_info 或 None, v3 筛选条件或 None)]。
+    新建的写上筛选、按 order_field 升序排；已有的不重写筛选（人手改过的不改回，同店铺画册 refilter=False）。卡片和封面
+    不在这里摆（交给 apply_layout）。返回 {键: view_id}。"""
+    existing = list_views(api, info, table_id)
+    out: dict[str, str] = {}
+    for key, name, filter_info, conditions in wanted:
+        view_id = _named(existing, "gallery", name)
+        if view_id is None:
+            view_id = _create(api, info, table_id, name, "gallery")
+            existing.append({"view_id": view_id, "view_name": name, "view_type": "gallery"})
+            if filter_info is not None:
+                _patch(api, info, table_id, view_id, filter_info=filter_info)
+            if conditions is not None:
+                set_filter(api, info, table_id, view_id, conditions)
+            if order_field:
+                set_sort(api, info, table_id, view_id, order_field)
+        out[key] = view_id
     return out
 
 

@@ -17,8 +17,8 @@
 - 候选表在飞书里的位置由表格同步按 folder_state 挪（candidates._sync_shelf）：归档 → 「已归档」文件夹（每周表格里是上传人
   文件夹旁边他自己的「张三 10-26 已归档」，认不出人的进那一天的「10-26 已归档」），调出 → 根目录（每周表格里是他的文件夹）；
   只在状态变化的那一刻挪一次，人手动拖过的不再拖回去。
-- 地毯（2026-12-18，feature-plans/pod-rug）：地毯候选表跟着任务一起挪（rug_tables._sync_shelf，挪表状态记在
-  rug_tables.folder_*）；地毯表里还在犹豫期的勾、还在扩图的地毯（任务视图的 rug_ticks / rug_canvas_active）挡归档，
+- 地毯（2026-12-18，feature-plans/pod-rug；12-22 起地毯并进候选表，一张表跟着任务一起挪）：候选表上还在犹豫期的地毯勾、
+  还在扩图的地毯（任务视图的 rug_ticks / rug_canvas_active）挡归档，
   扩图在途的已归档任务自动调出；地毯素材是「选中的款」，照样要上架完（_listing_facts 按素材算，本来就带着它），
   只选了地毯的任务也算选中过（rug_approved）。
 """
@@ -265,10 +265,10 @@ def _running_for(
 
 
 def _rug_text(counts: dict[str, Any]) -> str | None:
-    """地毯候选表里还在做的事（挡归档）：犹豫期里的勾、还在扩图的地毯；没有为 None。"""
+    """地毯还在做的事（挡归档）：候选表上犹豫期里的地毯勾、还在扩图的地毯；没有为 None。"""
     parts = []
     if counts.get("rug_ticks"):
-        parts.append(f"地毯候选表里还有 {counts['rug_ticks']} 张图的勾在犹豫期里")
+        parts.append(f"候选表上还有 {counts['rug_ticks']} 张图的地毯勾在犹豫期里")
     if counts.get("rug_canvas_active"):
         parts.append(f"还有 {counts['rug_canvas_active']} 张地毯在扩图")
     return "；".join(parts) or None
@@ -757,7 +757,7 @@ def reset_folder_attempts(ctx: Ctx) -> None:
         conn.execute(
             "UPDATE seed_shelf SET folder_attempts = 0 WHERE folder_attempts > 0"
         )
-        # 地毯候选表挪表失败的次数记在 rug_tables 上
+        # 12-19 起单独建的地毯表挪表失败的次数记在 rug_tables 上（合表后不再挪）
         conn.execute(
             "UPDATE rug_tables SET folder_attempts = 0 WHERE folder_attempts > 0"
         )

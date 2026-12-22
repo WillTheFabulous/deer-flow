@@ -391,8 +391,8 @@ def _tables(api: feishu.Client, info: dict[str, Any]) -> dict[str, str]:
 def galleries(ctx: Ctx, api: feishu.Client) -> dict[str, Any]:
     """所有画册的直达链接（封面效果只能在飞书里改，改的时候一个个点开）：候选表模板和各任务候选表的「全部画册」「已选中」
     「待选」「N店已选」（还没升级的少几个，每项带 view），「选中的款」「已上架的款」的「看图」；每周选款表另有模板表格的三张模板表
-    （周表格都从它复制）、每天的「选中的款」。库里有、飞书里已经没有的候选表列在 missing。地毯候选表模板（模板表格和各本周表格
-    补上的那张，rug_tables）和各任务的地毯候选表也列（kind 带 rug），画册同候选表。"""
+    （周表格都从它复制）、每天的「选中的款」。库里有、飞书里已经没有的候选表列在 missing。有地毯列的候选表（和带地毯那套的
+    候选表模板）再列地毯那一套画册（kind 带 rug，rug_tables.boards）。"""
     from . import books, listed_table, rug_tables  # 都依赖表格模块，放到用时再导入
 
     info = feishu_table.base(ctx)
@@ -423,12 +423,13 @@ def galleries(ctx: Ctx, api: feishu.Client) -> dict[str, Any]:
     if tpl.get("app_token"):
         names = tables_of(tpl["app_token"])
         for kind, meta in sorted((tpl.get("tables") or {}).items()):
-            if meta.get("table_id") not in names:
+            # 「地毯候选表模板」12-22 起不用了（地毯并进候选表），不再列
+            if kind == "rug" or meta.get("table_id") not in names:
                 continue
             ids = meta.get("views") or {}
             boards = (
-                candidate_boards(ids)
-                if kind in ("candidate", "rug")
+                candidate_boards(ids) + rug_tables.boards(meta.get("rug_views") or {})
+                if kind == "candidate"
                 else [(views.GALLERY_VIEW, ids.get("gallery"))]
             )
             for view, view_id in boards:
@@ -442,14 +443,16 @@ def galleries(ctx: Ctx, api: feishu.Client) -> dict[str, Any]:
                         ),
                     }
                 )
-    # 各本周表格里的「候选表模板」（这一周的新候选表从它复制）和补上的「地毯候选表模板」
+    # 各本周表格里的「候选表模板」（这一周的新候选表从它复制；地毯开着时带地毯那套画册）
     for found_book in books.books(ctx):
         names = tables_of(found_book["app_token"])
-        for kind in ("candidate", "rug"):
+        for kind in ("candidate",):
             meta = (found_book.get("templates") or {}).get(kind) or {}
             if meta.get("table_id") not in names:
                 continue
-            for view, view_id in candidate_boards(meta.get("views") or {}):
+            for view, view_id in candidate_boards(meta.get("views") or {}) + rug_tables.boards(
+                meta.get("rug_views") or {}
+            ):
                 items.append(
                     {
                         "kind": f"week_template:{kind}",
@@ -501,15 +504,16 @@ def galleries(ctx: Ctx, api: feishu.Client) -> dict[str, Any]:
                     ),
                 }
             )
+    # 候选表上地毯那一套画册（合过表的任务；表本身在上面按候选表列过）
     for row in ctx.db.q(
-        "SELECT seed_id, table_id FROM rug_tables WHERE table_id IS NOT NULL ORDER BY seed_id"
+        "SELECT t.seed_id, t.table_id FROM rug_tables t"
+        " JOIN candidate_tables b ON b.seed_id = t.seed_id AND b.table_id = t.table_id ORDER BY t.seed_id"
     ):
         day = books.table_day(ctx, row["table_id"])
         names = tables_of(day["app_token"]) if day else {}
         if row["table_id"] not in names:
-            missing.append({"seed_id": row["seed_id"], "table_id": row["table_id"], "kind": "rug"})
             continue
-        for view, view_id in candidate_boards(rug_tables.view_ids(ctx, row["table_id"])):
+        for view, view_id in rug_tables.boards(rug_tables.view_ids(ctx, row["table_id"])):
             items.append(
                 {
                     "kind": "rug",

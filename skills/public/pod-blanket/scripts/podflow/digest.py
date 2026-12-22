@@ -16,7 +16,7 @@
 - 不再发：每小时待办、人发起的事做完的一行、改图一行、失败红卡（出图 / 套图 / 上架）、异常提醒。
   `report todo` 仍可手动看待办和上架要你看的。
 - 地毯（2026-12-18，feature-plans/pod-rug）：地毯货号的新动销卡片照发，规格图那一行写「地毯规格图暂不支持」（size_packs 记
-  skipped，不等包、不发压缩包）；`report todo` 的待挑选只算毛毯候选表，地毯候选表的待选另起一段（有才写）。
+  skipped，不等包、不发压缩包）；`report todo` 的待挑选只算毛毯的待选，地毯的待选另起一段（有才写，链接打开候选表的「地毯待选」）。
 - 调度（`run_schedule`）：网关定时器每分钟的 `tick --auto` 调；先试着把没发完的新动销补发，再到点发报告。
   报告时刻记在 meta（先记再发，发失败不重试）。第一次打开时只记下最近一个时刻、不补发。最后调每日销量
   （`daily_sales.run_schedule`，2026-11-13；11-17 起等昨天的单在妙手里到齐再推「昨日销量」，最晚 10:00）
@@ -321,10 +321,15 @@ def _table_link(ctx: Ctx, seed_id: str) -> str | None:
 
 
 def _rug_table_link(ctx: Ctx, seed_id: str) -> str | None:
-    """这个任务的地毯候选表（rug_tables 记下的链接；还没建为 None）。"""
+    """这个任务候选表的地毯链接（打开「地毯待选」；还没加地毯列为 None）。"""
     if not feishu_table.enabled(ctx):
         return None
-    return ctx.db.scalar("SELECT url FROM rug_tables WHERE seed_id = ?", (seed_id,)) or None
+    from . import rug_tables  # 地毯这一层依赖候选表模块，用时再导入
+
+    try:
+        return rug_tables.table_link(ctx, seed_id)
+    except Exception:  # noqa: BLE001 - 链接拿不到就不放，不挡提醒
+        return None
 
 
 def _parked(ctx: Ctx) -> list[dict[str, Any]]:
@@ -369,7 +374,7 @@ def todo_items(
     task_list: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """现在的待办：{pick: [...], rug_pick: [...], download: [...], parked: [...], count, signature}。task_list 可传已查好的
-    任务列表。pick 是毛毯候选表的待选（裂变图，计数不含地毯款）；rug_pick 是地毯候选表的待选（任务计数 rug_pending）。"""
+    任务列表。pick 是毛毯的待选（裂变图，计数不含地毯款）；rug_pick 是地毯的待选（任务计数 rug_pending）。"""
     items = task_list if task_list is not None else tasks.summaries(ctx)
     pick: list[dict[str, Any]] = []
     rug_pick: list[dict[str, Any]] = []
@@ -538,7 +543,7 @@ def _todo_lines(todo: dict[str, Any], *, bold: bool = True) -> list[str]:
         total = sum(p["pending"] for p in rug_pick)
         lines.append(head(f"地毯待挑选 {len(rug_pick)} 个任务 · {total} 张"))
         for p in rug_pick[:SHOWN]:
-            link = f" [地毯候选表]({p['url']})" if p["url"] else ""
+            link = f" [候选表（地毯）]({p['url']})" if p["url"] else ""
             lines.append(f"- {p['label']}：{p['pending']} 张{link}")
         rest = rug_pick[SHOWN:]
         if rest:

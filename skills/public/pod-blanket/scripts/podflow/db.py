@@ -1259,7 +1259,8 @@ CREATE INDEX IF NOT EXISTS ix_title_versions_asset ON listing_title_versions(ass
 -- 地毯（2026-12-18，feature-plans/pod-rug）：同一张裂变图既能上毛毯也能上地毯。地毯选款按原图一行记在这几张表，
 -- 毛毯的 reviews / assets.human_decision 不动；地毯款是扩图出来的 2:3 画布，另建一张素材（assets.status = 'rug'，
 -- 不设 parent_asset_id），领号、套图、上架、「选中的款」那一行都挂在那张素材上（rug_items.rug_asset_id）。
--- 一个任务一张地毯候选表：wanted_* 是什么时候、谁要的（新任务自动 / 「加地毯表」），table_id 建好才有
+-- 一个要地毯的任务一行：wanted_* 是什么时候、谁要的（新任务自动 / 「加地毯列」）；table_id 是加好地毯列的候选表
+-- （2026-12-22 起；还指着别的表的是 12-19 起单独建的地毯候选表，等 rug_tables.merge_legacy 迁过来），table_name / folder_* 不再用
 CREATE TABLE IF NOT EXISTS rug_tables (
   seed_id TEXT PRIMARY KEY REFERENCES seeds(seed_id),
   wanted_by TEXT,
@@ -1321,7 +1322,21 @@ CREATE TABLE IF NOT EXISTS rug_codes (
   updated_at TEXT NOT NULL
 );
 
--- 程序上次写进「地毯已选」（毛毯候选表）/「毛毯已选」（地毯候选表）那一格的值
+-- 候选表上地毯店的勾的撤销窗口（2026-12-22 地毯并进候选表，列同 store_tick_pending）：同一行上毛毯、地毯两种勾各记各的
+CREATE TABLE IF NOT EXISTS rug_tick_pending (
+  table_id TEXT NOT NULL,
+  record_id TEXT NOT NULL,
+  asset_id TEXT NOT NULL,
+  keys_json TEXT NOT NULL,
+  ticked_by TEXT,
+  first_seen_at TEXT NOT NULL,
+  due_at TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  PRIMARY KEY (table_id, record_id)
+);
+
+-- 程序上次写进候选表那一行「地毯已选」「毛毯已选」的值（两列的 JSON；12-22 合表前是两张表各一列的值）
 CREATE TABLE IF NOT EXISTS category_mirrors (
   table_id TEXT NOT NULL,
   record_id TEXT NOT NULL,
@@ -1463,6 +1478,7 @@ TABLES = (
     "rug_items",
     "rug_codes",
     "category_mirrors",
+    "rug_tick_pending",
 )
 # 自增主键的表（整库复制后要把序列挪到最大值之后）
 SERIAL_COLUMNS = (

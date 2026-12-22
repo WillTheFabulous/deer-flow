@@ -206,7 +206,7 @@ def apply_stores(ctx: Ctx, rug_asset_id: str, keys: list[str], *, by: str, at: s
     if not row or row["status"] != rug.RUG_STATUS:
         raise StageError(f"{rug_asset_id} 不是地毯素材")
     if row["human_decision"] != rug.DECISION_APPROVED:
-        return {"chosen": {}, "refused": {rug_asset_id: "地毯素材已经撤掉了（在地毯表重新选中）"}}
+        return {"chosen": {}, "refused": {rug_asset_id: "地毯素材已经撤掉了（在候选表的地毯视图里重新勾地毯店）"}}
     return _apply(ctx, rug_asset_id, keys, by=by, at=at)
 
 

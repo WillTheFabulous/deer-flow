@@ -1378,7 +1378,7 @@ class TestPodShelf:
         bridge = _FakeBridge({("table", "rug-add"): added, ("ui", "tasks"): _tasks_view(), ("ui", "history"): _history_view()})
         host = _Host(store, bridge)
         payload = host._card_action_pod_rug_add(_ctx(store, {"action": "pod_rug_add", "seed": "S01"}))
-        assert payload["toast"]["content"] == "正在给 S01 加地毯表…"
+        assert payload["toast"]["content"] == "正在给 S01 加地毯列…"
         # 任务明细卡上点的（带 family）回任务明细卡；family 不像系列编号的当没带
         host._card_action_pod_rug_add(_ctx(store, {"action": "pod_rug_add", "seed": "S01", "family": "F01"}))
         host._card_action_pod_rug_add(_ctx(store, {"action": "pod_rug_add", "seed": "S01", "family": "F01; rm"}))
@@ -1387,17 +1387,17 @@ class TestPodShelf:
         assert ("ui", "history", "--offset", "0", "--family", "F01") in bridge.calls
         titles = [card["header"]["title"]["content"] for _, card in host.patched]
         assert titles == ["POD 任务列表（3）", "任务明细｜S01 · F01", "POD 任务列表（3）"]
-        assert "已给 **S01** 加地毯候选表：表格同步马上建好，建在毛毯候选表旁边" in _texts(host)[0]
-        assert "已给 **S01** 加地毯候选表" in host.patched[1][1]["elements"][0]["content"]
+        assert "已给 **S01** 加地毯列：表格同步马上在候选表上加好地毯店的列和「地毯待选」等视图" in _texts(host)[0]
+        assert "已给 **S01** 加地毯列" in host.patched[1][1]["elements"][0]["content"]
         # 已经有了、引擎拒绝：写明，不再加
         bridge.responses[("table", "rug-add")] = {**added, "added": False, "table_id": "tbl1", "url": "https://example.feishu.cn/base/x"}
         host._card_action_pod_rug_add(_ctx(store, {"action": "pod_rug_add", "seed": "S01"}))
         host.drain()
-        assert "**S01** 已经有地毯候选表" in _texts(host)[-1]
-        bridge.responses[("table", "rug-add")] = PodctlError("S01 的毛毯候选表不在周表格里：加不了地毯表")
+        assert "**S01** 的候选表已经有地毯列" in _texts(host)[-1]
+        bridge.responses[("table", "rug-add")] = PodctlError("S01 的候选表在旧表格里，地毯列只加在每周选款表里的候选表上")
         host._card_action_pod_rug_add(_ctx(store, {"action": "pod_rug_add", "seed": "S01"}))
         host.drain()
-        assert "**S01 没有加上地毯表**：S01 的毛毯候选表不在周表格里：加不了地毯表" in _texts(host)[-1]
+        assert "**S01 没有加上地毯列**：S01 的候选表在旧表格里，地毯列只加在每周选款表里的候选表上" in _texts(host)[-1]
 
     @pytest.mark.parametrize("value", [{"seed": "S01; rm -rf"}, {"seed": "--force"}, {"seed": "F01"}, {"seed": 1}, {}])
     def test_rug_add_rejects_bad_task_ids(self, store, value):

@@ -86,7 +86,7 @@ ACTION_DOWNLOADED = "pod_downloaded"
 ACTION_SHELF = "pod_shelf"  # 历史任务卡（已归档的任务，可以搜）
 ACTION_ARCHIVE = "pod_archive"  # 任务列表上的「归档」：从任务列表收起（有待选时不给按钮，要在 POD 对话里强制归档）
 ACTION_RESTORE = "pod_restore"  # 历史任务卡 / 归档卡片上的「调出」：回到任务列表
-# 任务列表 / 任务明细上没有地毯候选表的任务给「加地毯表」（rug_tables.add_table，渠道回调 podctl table rug-add）
+# 任务列表 / 任务明细上还没要地毯的任务给「加地毯列」（rug_tables.add_table，渠道回调 podctl table rug-add）
 ACTION_RUG_ADD = "pod_rug_add"
 BACK_TASKS = "tasks"  # 策划按钮带 back=tasks：提交后回到任务列表
 BACK_SHELF = "shelf"  # 调出按钮带 back=shelf：调出后回到历史任务卡
@@ -1405,24 +1405,26 @@ def _package_parts(
 
 
 def _table_links(ctx: Ctx, seed_id: str) -> list[dict[str, str]]:
-    """任务的候选表链接：「候选表」；有地毯候选表时是「毛毯候选表」「地毯候选表」两条。"""
+    """任务的候选表链接：「候选表」；有地毯列时是同一张表的「候选表（毛毯）」「候选表（地毯）」两条（地毯那条打开「地毯待选」）。"""
     url = candidates.table_link(ctx, seed_id)
     rug_url = rug_tables.table_link(ctx, seed_id)
     if not rug_url:
         return [{"label": "候选表", "url": url}] if url else []
-    blanket = [{"label": "毛毯候选表", "url": url}] if url else []
-    return [*blanket, {"label": "地毯候选表", "url": rug_url}]
+    blanket = [{"label": "候选表（毛毯）", "url": url}] if url else []
+    return [*blanket, {"label": "候选表（地毯）", "url": rug_url}]
 
 
 def _rug_line(task: dict[str, Any]) -> str | None:
-    """任务列表里地毯那一行：「地毯：待选 3 · 选中 2 · 扩图中 1」（要了地毯表、还没建好时写建表中）；没要地毯表为 None。"""
+    """任务列表里地毯那一行：「地毯：待选 3 · 选中 2 · 扩图中 1」（要了地毯、还没加好列时写加列中）；没要地毯为 None。"""
     view = task.get("rug")
     if not view:
         return None
+    if view.get("legacy"):
+        return "地毯：旧的地毯候选表等迁进候选表（迁好之前那张表上的勾先不处理）"
     if not view.get("table") and view.get("error"):
-        return f"地毯：地毯候选表还没建成（{_clip(view['error'], 60)}）"
+        return f"地毯：候选表还没加上地毯列（{_clip(view['error'], 60)}）"
     if not view.get("table"):
-        return "地毯：地毯候选表建表中（毛毯候选表建好后跟着建）"
+        return "地毯：候选表加地毯列中（候选表建好后跟着加）"
     parts = [
         f"{label} {view[key]}"
         for key, label in (("pending", "待选"), ("approved", "选中"), ("canvas_active", "扩图中"))
@@ -1432,10 +1434,10 @@ def _rug_line(task: dict[str, Any]) -> str | None:
 
 
 def _rug_actions(ctx: Ctx, task: dict[str, Any], **params: Any) -> list[dict[str, Any]]:
-    """没有地毯候选表的任务给「加地毯表」（地毯开着、毛毯表在周表格里时）。"""
+    """还没要地毯的任务给「加地毯列」（地毯开着、候选表在周表格里时）。"""
     if not rug_tables.can_add(ctx, task["seed_id"]):
         return []
-    return [_action(ACTION_RUG_ADD, "加地毯表", "default", seed=task["seed_id"], **params)]
+    return [_action(ACTION_RUG_ADD, "加地毯列", "default", seed=task["seed_id"], **params)]
 
 
 def _candidate_links(

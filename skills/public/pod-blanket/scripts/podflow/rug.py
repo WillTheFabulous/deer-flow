@@ -1,13 +1,13 @@
-"""POD 地毯（2026-12-18，feature-plans/pod-rug）：毛毯 / 地毯分表选款的公共口径。
+"""POD 地毯（2026-12-18，feature-plans/pod-rug；12-22 并进候选表）：毛毯 / 地毯在同一张候选表上选款的公共口径。
 
-- 同一张裂变图（原图 S）在毛毯候选表、地毯候选表各一行。毛毯的选款结论照旧在 reviews / assets.human_decision；
-  地毯的在 `rug_items`（按 S 一行），两边互不影响。
+- 同一张裂变图（原图 S）在候选表上一行，毛毯店、地毯店两组勾（地毯那一层见 rug_tables）。毛毯的选款结论照旧在
+  reviews / assets.human_decision；地毯的在 `rug_items`（按 S 一行），两边互不影响。
 - 地毯款 = mooya `/outpaint` 扩出来的 2:3 画布，另建一张素材 R（`assets.status = 'rug'`，`slot_id = rug@S`，
   不设 parent_asset_id —— 那一列是修图版本链），领号、套图（`mooya.preset_rug`）、上架、暂停、标题、「选中的款」
   那一行都挂在 R 上；store_listings 里 R 只有地毯店。
 - 裂变侧（出图、质检、拆解、策划底图、毛毯候选表、毛毯计数）一律不碰 R：按素材状态筛的查询天然不含 'rug'，
   其余查询带 `NOT_RUG`。
-- 地毯表：只给开关打开之后上传的任务自动建（`since`），老任务按需「加地毯表」（`want`）。
+- 地毯列：只给开关打开之后上传的任务自动加（`since`），老任务按需「加地毯列」（`want`）。
 """
 
 from __future__ import annotations

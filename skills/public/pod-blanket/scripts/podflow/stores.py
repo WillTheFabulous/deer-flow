@@ -27,8 +27,8 @@ from .util import iso, now_iso, parse_iso, utcnow
 
 PREFIX_RE = re.compile(r"^[A-Za-z]{1,6}$")
 KEY_RE = re.compile(r"^[a-z][a-z0-9_]{0,15}$")
-# 店铺品类（2026-12-18，feature-plans/pod-rug）：毛毯店的勾在毛毯候选表、地毯店的勾在地毯候选表；同一家 Temu 店
-# 两个品类各配一行（key、前缀、样板都不同，label 可以都是「1店」）。缺省毛毯（老配置不用改）
+# 店铺品类（2026-12-18，feature-plans/pod-rug）：毛毯店、地毯店各一组勾，12-22 起在同一张候选表上（列名要互不相同）；
+# 同一家 Temu 店两个品类各配一行（key、前缀、样板都不同，label 可以都是「1店」）。缺省毛毯（老配置不用改）
 CATEGORY_BLANKET = "blanket"
 CATEGORY_RUG = "rug"
 CATEGORIES = (CATEGORY_BLANKET, CATEGORY_RUG)
@@ -154,7 +154,7 @@ def resolve(ctx: Ctx, ref: str, category: str = CATEGORY_BLANKET) -> Store:
 
 
 def column_stores(ctx: Ctx, category: str = CATEGORY_BLANKET) -> dict[str, Store]:
-    """这个品类候选表的列名 → 店铺（毛毯候选表只放毛毯店的列，地毯候选表只放地毯店的列）。"""
+    """这个品类在候选表上的店铺列：列名 → 店铺（毛毯那组勾归 candidate_stores，地毯那组归 rug_tables）。"""
     return {s.column: s for s in of_category(stores(ctx), category)}
 
 

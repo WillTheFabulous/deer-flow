@@ -706,9 +706,24 @@ def _rug_checks(ctx: Ctx) -> list[dict[str, Any]]:
             "开了地毯要配地毯店（temu.stores 里 category: rug 的店，temu.enabled 要开着）",
             bool(rug_stores),
             "、".join(f"{s.column}（{s.key} 前缀 {s.prefix}）" for s in rug_stores)
-            or "一家地毯店都没配：地毯表不建、地毯勾店不生效",
+            or "一家地毯店都没配：候选表不加地毯列、地毯勾店不生效",
         )
     ]
+    # 地毯店的列和毛毯店的列在同一张候选表上（2026-12-22）：列名撞了就分不清勾的是哪个品类
+    from . import stores as storesmod  # 店铺模块，放到用时再导入（同上）
+
+    try:
+        blanket_columns = set(storesmod.column_stores(ctx))
+    except cfgmod.ConfigError:
+        blanket_columns = set()
+    clash = sorted(s.column for s in rug_stores if s.column in blanket_columns)
+    checks.append(
+        _check(
+            "地毯店和毛毯店的列名不能一样（同一张候选表上两组勾）",
+            not clash,
+            "、".join(clash) or "没有撞名的",
+        )
+    )
     try:
         settings = rug.outpaint_settings(ctx)
         checks.append(
