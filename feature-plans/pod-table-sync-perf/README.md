@@ -1,6 +1,6 @@
 # 表格同步提速：排查与方案（pod-table-sync-perf）
 
-[Last Updated: 2026-12-22 · A0 + A + B 已改完待合并；C / D / D2 / E 待定]
+[Last Updated: 2026-12-22 · A0 + A + B、D2 里逐行查归属那一块已上线；C / D / D2 其余 / E 待定]
 
 ## 背景
 
@@ -98,6 +98,17 @@
 | B | `candidate_stores`：`_open_tables`（`present_by_table`）、`layouts_pending`（`_views_pending` 用）、`picks(columns=)` / `checked(names=)` / `check_columns`，`_pending_picks`、`apply_ticks`、`_unticks`、`poll` 的逐行循环；`candidates._read_picks`、`_read_records`；`rug_tables`：`present_by_table`、`_picks(cols=)`、`_cell_changes`（元数据一次、地毯素材店铺记录一次）、`_columns_pending`、`_repairs_pending`、`_top_tables`、`poll_ticks`，`_handle`、`_unticks`、`settle_pending`、`accept` 的逐行循环 | 逐表判断用一次读完的那份；逐行回读时这张表的列在循环外取一次 |
 
 没动的同类写法（都在网络调用旁边，或一张表只有一两行，循环外先取省不了多少）：`candidates` 补预留行、写选款结果时的 `cleared`（每行 / 每张表跟着一次飞书写），按钮行的 `_row_checked`（一张表一两行），`candidate_stores.poll` 每张表重扫一遍货号缓存（`_mirrored`、`_unticks` 里读 `candidate_codes`，巡检每 30 分钟一次，不在表格同步里）。
+
+## D2 这一块怎么改的（12-22）
+
+起因：12-22 处理到点勾的后台 `table ticks` 卡了 5 个多小时（见 `progress.md`）。一次写「选中的款」（`temu.write_now`）要过 56 份「选中的款」，每份 `books.scoped` 先整表读一遍素材、再逐行查一次 `seed_places`；表格同步的逐天循环、下载确认 / 上架状态回读走的是同一条路。
+
+| 改了哪里 | 现在的契约 |
+| --- | --- |
+| `books.SeedIndex`、`books.scoped(ctx, info, index=None)` | 第一次用到时把素材 → 任务、`seed_places`（任务 → 归属）各整表读一次，之后查内存；没记过归属的任务照旧 `place()`（会补记），结果记进索引。逐份循环共用一个：`temu.write_now` / `temu.poll`、`feishu_table.sync` 的逐天循环、`downloads.poll` / `mark_assets`、`listing.refresh`；单份调用的（两个事件入口、`relabel_rows`）各建一个 |
+| `temu._records(ctx, asset_ids)` | 给了 `asset_ids` 只查这几款的行（`_changes` 本来也只用这些款） |
+
+测试 `tests/test_sync_read_once.py::test_writing_selected_rows_resolves_days_once`：两份「选中的款」时 `write_now([一款])` 整表读素材 1 次、不调 `place`（改前 2 次）。D2 剩下的（同步进程写表时还会 `kick` → `has_sync_work`，`books.prepare` 不续租约）还没改。
 
 ## 怎么核对效果
 
