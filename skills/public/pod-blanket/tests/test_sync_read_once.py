@@ -1,8 +1,9 @@
-"""表格同步里「循环外读一次」的几处（2026-12-22，feature-plans/pod-table-sync-perf 的 A0 / A / B）。
+"""表格同步里「循环外读一次」的几处（2026-12-22，feature-plans/pod-table-sync-perf 的 A0 / A / B / D2）。
 
 线上一轮表格同步 50–174 分钟，查下来是循环里反复读同一份东西：补「可编辑」时每轮逐个重试早就不存在的表名（A0）；
 比对选中行的店铺列 / 货号时，三万多行每行把 583 KB 的店铺列元数据整份读三遍、逐行查货号（A）；回读候选表、地毯表时
-也是逐表、逐行读元数据（B）。这里数读了几次、写了几次，结果要和逐行算的一样。
+也是逐表、逐行读元数据（B）；写「选中的款」时每天一份、每份逐行查一次素材归哪天（D2，到点的勾因此卡了 5 个多小时）。
+这里数读了几次、写了几次，结果要和逐行算的一样。
 """
 
 from __future__ import annotations
@@ -10,10 +11,10 @@ from __future__ import annotations
 import pytest
 
 from conftest import make_png, set_config
-from podflow import books, candidate_stores, candidates, feishu, feishu_table, rug_tables, stores, views
+from podflow import books, candidate_stores, candidates, feishu, feishu_table, rug_tables, stores, temu, views
 from podflow.stages import seed as seedmod
 from podflow.util import now_iso
-from test_rug_tables import RUG_COL, _make_rug, _pending_assets, _rug_record
+from test_rug_tables import RUG_COL, _blanket_record, _blanket_table, _event, _make_rug, _pending_assets, _rug_record
 from test_rug_tables import _setup as _rug_setup
 from test_rug_tables import _tick as _rug_tick
 from test_store_boards import _picked_two, _table
@@ -182,6 +183,28 @@ def test_per_table_checks_read_the_column_meta_once(home, fake, seed_image, monk
     reads.clear()
     assert {p["table_id"] for p in candidates._views_pending(ctx)} == {second}
     assert len(reads) <= 2
+
+
+# ---------------------------------------------------------------- D2：写「选中的款」
+
+
+def test_writing_selected_rows_resolves_days_once(home, fake, seed_image, monkeypatch) -> None:
+    """勾了店铺当场写「选中的款」（write_now）：素材归哪天整表读一次、各份共用；已经有归属的任务不再逐份、逐行回库查。"""
+    ctx, _calls = _rug_setup(home, fake, seed_image, monkeypatch, grace=0, rug_on=False)
+    asset_id = _pending_assets(ctx)[0]
+    record = _blanket_record(ctx, asset_id)
+    fake.bitable_records[record][COL3] = True
+    fake.bitable_modifiers[record] = "ou_picker"
+    assert _event(ctx, _blanket_table(ctx), record)["stores"]["selected_rows"] == [asset_id]
+    feishu_table.sync(ctx)
+    assert ctx.db.scalar("SELECT record_id FROM table_rows WHERE asset_id = ?", (asset_id,))
+    assert len(books.scopes(ctx)) >= 2
+
+    scans = _count(monkeypatch, books, "asset_seeds")
+    places = _count(monkeypatch, books, "place")
+    out = temu.write_now(ctx, [asset_id])
+    assert "write_error" not in out
+    assert len([c for c in scans if not c]) == 1 and places == []
 
 
 # ---------------------------------------------------------------- B：地毯表

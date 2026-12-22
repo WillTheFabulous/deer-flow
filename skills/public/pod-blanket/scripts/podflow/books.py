@@ -260,20 +260,40 @@ def asset_day(ctx: Ctx, asset_id: str) -> str | None:
     return place(ctx, seed) if seed else None
 
 
+class SeedIndex:
+    """素材归到哪一天（books.scoped 里 table_registry.mine 用）：第一次用到时把素材 → 任务、任务 → 归属各整表读一次，
+    之后查内存；还没记过归属的任务照旧 place()（会补记）。逐份循环（每天一份「选中的款」）要共用一个：逐份、逐行回库查
+    一次归属，一次写「选中的款」就要 50 多份 × 1.8 万行次查询，到点的勾因此卡了 5 个多小时（2026-12-22）。"""
+
+    def __init__(self, ctx: Ctx) -> None:
+        self._ctx = ctx
+        self._seeds: dict[str, str] | None = None
+        self._places: dict[str, str | None] = {}
+        self._days: dict[str, str | None] = {}
+
+    def day_of(self, asset_id: str) -> str | None:
+        if asset_id in self._days:
+            return self._days[asset_id]
+        if self._seeds is None:
+            self._seeds = asset_seeds(self._ctx)
+            self._places = {r["seed_id"]: r["day"] for r in self._ctx.db.q("SELECT seed_id, day FROM seed_places")}
+        seed = self._seeds.get(asset_id) or asset_seeds(self._ctx, [asset_id]).get(asset_id)
+        if not seed:
+            day = None
+        elif seed in self._places:
+            day = self._places[seed]
+        else:
+            day = self._places[seed] = place(self._ctx, seed)
+        self._days[asset_id] = day
+        return day
+
+
 @contextmanager
-def scoped(ctx: Ctx, info: dict[str, Any] | None) -> Iterator[None]:
-    """这一份「选中的款」（旧表格，或某一天）的同步：里面 table_registry.mine(素材) 只认归到这一份的款。"""
+def scoped(ctx: Ctx, info: dict[str, Any] | None, index: SeedIndex | None = None) -> Iterator[None]:
+    """这一份「选中的款」（旧表格，或某一天）的同步：里面 table_registry.mine(素材) 只认归到这一份的款。
+    index：逐份循环时共用的那一个（缺省这一份自己建）。"""
     day = (info or {}).get("day")
-    seeds = asset_seeds(ctx)
-    cache: dict[str, str | None] = {}
-
-    def resolve(asset_id: str) -> str | None:
-        if asset_id not in cache:
-            seed = seeds.get(asset_id) or asset_seeds(ctx, [asset_id]).get(asset_id)
-            cache[asset_id] = place(ctx, seed) if seed else None
-        return cache[asset_id]
-
-    with table_registry.scope(day, resolve):
+    with table_registry.scope(day, (index or SeedIndex(ctx)).day_of):
         yield
 
 

@@ -741,10 +741,11 @@ def poll(ctx: Ctx) -> dict[str, Any] | None:
     from . import books  # 每周选款表依赖本模块，放到用时再导入
 
     out: dict[str, Any] | None = None
+    index = books.SeedIndex(ctx)
     for info in books.scopes(ctx):
         if not _active(ctx, info):
             continue
-        with books.scoped(ctx, info):
+        with books.scoped(ctx, info, index):
             part = _poll_scope(ctx, info)
         if out is None:
             out = part
@@ -832,9 +833,10 @@ def mark_assets(
             key = str(info.get("day") or "")
             groups.setdefault(key, (info, []))[1].append(asset_id)
     if groups:
+        index = books.SeedIndex(ctx)
         with feishu.Client(ctx) as api:
             for info, ids in groups.values():
-                with books.scoped(ctx, info):
+                with books.scoped(ctx, info, index):
                     part = _write_now(ctx, api, info, ids)
                 result["written"] = int(result.get("written") or 0) + int(
                     part.get("written") or 0

@@ -2075,12 +2075,13 @@ def sync_locked(
     if weekly:
         out["weekly"] = weekly
     # 旧表格的「选中的款」一份，每周表格每天一份；各份只挑归到自己的款
-    with books.scoped(ctx, info):
+    index = books.SeedIndex(ctx)
+    with books.scoped(ctx, info, index):
         out.update(_sync_scope(ctx, api, info, errors, out))
     for day in books.days(ctx):
         if not day.get("table_id"):
             continue
-        with books.scoped(ctx, day):
+        with books.scoped(ctx, day, index):
             part = _sync_scope(
                 ctx,
                 api,

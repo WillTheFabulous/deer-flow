@@ -196,12 +196,13 @@ def refresh(
         return {"skipped": "上架状态没打开，或「选中的款」还没有这一列"}
     scopes = [info] if info else books.scopes(ctx)
     total: dict[str, Any] = {"read": 0, "rows": 0, "changed": []}
+    index = books.SeedIndex(ctx)
 
     def run(client: feishu.Client) -> None:
         for scope in scopes:
             if not feishu_table.listing_ready(scope):
                 continue
-            with books.scoped(ctx, scope):
+            with books.scoped(ctx, scope, index):
                 part = _refresh_scope(ctx, client, scope)
             total["read"] += part["read"]
             total["rows"] += part["rows"]
