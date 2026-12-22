@@ -1841,13 +1841,18 @@ def _ours(cache: dict[str, dict[str, Any]], asset_id: str, record_id: str) -> bo
     return old.get("record_id") == record_id and bool(old.get("confirm_written"))
 
 
-def _records(ctx: Ctx) -> dict[str, str]:
-    # 按份同步「选中的款」时只挑归到这一份的款（每周选款表，books.scoped）
-    return {
-        r["asset_id"]: r["record_id"]
-        for r in ctx.db.q("SELECT asset_id, record_id FROM table_rows WHERE record_id IS NOT NULL")
-        if table_registry.mine(r["asset_id"])
-    }
+def _records(ctx: Ctx, asset_ids: list[str] | None = None) -> dict[str, str]:
+    # 按份同步「选中的款」时只挑归到这一份的款（每周选款表，books.scoped）；给了 asset_ids 只查这几款
+    sql = "SELECT asset_id, record_id FROM table_rows WHERE record_id IS NOT NULL"
+    if asset_ids is None:
+        rows = ctx.db.q(sql)
+    else:
+        ids = sorted(set(asset_ids))
+        rows = []
+        for i in range(0, len(ids), 500):
+            chunk = ids[i : i + 500]
+            rows += ctx.db.q(sql + f" AND asset_id IN ({','.join('?' for _ in chunk)})", tuple(chunk))
+    return {r["asset_id"]: r["record_id"] for r in rows if table_registry.mine(r["asset_id"])}
 
 
 def _changes(
@@ -1861,7 +1866,7 @@ def _changes(
 ) -> list[dict[str, Any]]:
     """要写进飞书的行：只带和上次写的不一样的格子；勾只在要改时写（没写过勾、也不该勾的不碰，可能是人刚勾的），
     force_check 里的照样写一次，untick 里的一定取消。extended：连当前环节等四列一起写。"""
-    records = _records(ctx)
+    records = _records(ctx, asset_ids)
     groups = stores.by_asset(ctx, asset_ids)
     ids = set(groups) | set(cache)
     if asset_ids is not None:
@@ -2002,12 +2007,13 @@ def write_now(ctx: Ctx, asset_ids: list[str] | None = None, **kwargs: Any) -> di
     except Exception as exc:  # noqa: BLE001 - 当前环节算不出来不挡写表
         return {"write_error": f"当前环节没算成：{type(exc).__name__}: {exc}"[:300]}
     written = 0
+    index = books.SeedIndex(ctx)
     try:
         with feishu.Client(ctx) as api:
             for info in books.scopes(ctx):
                 if not ready(info):
                     continue
-                with books.scoped(ctx, info):
+                with books.scoped(ctx, info, index):
                     written += write_rows(ctx, api, info, asset_ids, **kwargs)
     except _FAILURES as exc:
         feishu_table.kick(ctx)
@@ -2224,10 +2230,11 @@ def poll(ctx: Ctx) -> dict[str, Any] | None:
     if not enabled(ctx):
         return None
     out: dict[str, Any] | None = None
+    index = books.SeedIndex(ctx)
     for info in books.scopes(ctx):
         if not ready(info):
             continue
-        with books.scoped(ctx, info):
+        with books.scoped(ctx, info, index):
             part = _poll_scope(ctx, info)
         if out is None:
             out = part
