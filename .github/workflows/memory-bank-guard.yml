@@ -1,14 +1,10 @@
 # Fork：Memory Bank 门禁（见 .cursor/rules/Memory-Bank-Protocol.mdc）
-# - owner-check：非负责人 PR 不得修改 canonical memory-bank
+# 不走 PR：任务分支在本地 merge 进 main 后 push，门禁在 push main 时跑
+# - owner-check：非负责人不得修改 canonical memory-bank
 # - secret-scan：memory-bank / feature-plans / DEPLOYMENT.md 不得出现明文密钥
 name: Memory Bank Guard
 
 on:
-  pull_request:
-    paths:
-      - "memory-bank/**"
-      - "feature-plans/**"
-      - "DEPLOYMENT.md"
   push:
     branches: [main]
     paths:
@@ -21,7 +17,6 @@ permissions:
 
 jobs:
   owner-check:
-    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -30,9 +25,9 @@ jobs:
       - name: 校验 canonical memory-bank 只有负责人可改
         run: bash scripts/ci/check_memory_bank_owner.sh
         env:
-          PR_ACTOR: ${{ github.actor }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ACTOR: ${{ github.actor }}
+          BASE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
 
   secret-scan:
     runs-on: ubuntu-latest

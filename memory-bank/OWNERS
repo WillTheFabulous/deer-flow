@@ -7,7 +7,7 @@
 # 其他开发者只能写自己的分片：memory-bank/personal/<自己>.md
 #
 # 用途：
-#   - CI（.github/workflows/memory-bank-guard.yml）按 GitHub 用户名校验 PR 作者
+#   - CI（.github/workflows/memory-bank-guard.yml）按 GitHub 用户名校验 push 的提交作者
 #   - 本地 AI / pre-commit 按 `git config user.email` 判定身份
 #
 # 格式（每行一人，井号开头为注释）： <GitHub 用户名>  <git commit email>
