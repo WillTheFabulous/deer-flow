@@ -11,12 +11,17 @@
   - `release/<版本>` 只在需要冻结发布时临时建，发布后打 tag 并删除。
 - 一个分支只做一件事；范围或负责人变了就新建分支。
 - 提交信息按 `type(scope 可选): 中文简述` 写，简述不超过 50 字。
-- **合并方式：不走 PR。** 任务分支完成后在本地合并进 `main` 再推送：
+- **任务分支保留**：合并进 `main` 后，本地与远端的任务分支都不删，留作 git 记录；已合并的分支不再追加提交（新任务新建分支）。
+- **日常：只推任务分支，push 前先同步 `main`**：
   1. 在任务分支上提交、跑完受影响检查（后端 `cd backend && make test`、`make lint`；前端 `cd frontend && pnpm check && pnpm test`；改了 fork 代码另跑对应 fork 测试）。
-  2. `git fetch origin && git rebase origin/main`（只对尚未共享的自己的分支），重跑检查。
-  3. `git switch main && git pull --ff-only origin main`，再 `git merge --no-ff <任务分支> -m "<type(scope 可选): 中文简述>"`。
-  4. 在 `main` 上再跑一遍检查，通过后 `git push origin main`；推送成功后删除本地与远程任务分支（`git branch -d <分支>`、`git push origin --delete <分支>`）。
-- 禁止强推 `main`、禁止删除 `main`、禁止 `reset --hard` 丢历史；只 rebase 自己没共享出去的分支；共享分支用 merge 同步。解决冲突后重跑受影响的检查。
+  2. 每次 push 任务分支前：`git fetch origin && git merge origin/main`（把最新 `main` 合进任务分支；有冲突就解决，再重跑受影响检查）。
+  3. `git push -u origin <任务分支>`（首次）或 `git push origin <任务分支>`。默认只推任务分支，不推 `main`。
+  4. 同步分支一律用 merge，不用 rebase（分支已推送并保留，rebase 需要强推）；不强推。
+- **合并进 `main`：必须先征得开发者明确同意。**
+  - 跑完检查并汇报（改了什么、为什么、验证命令与结果、风险、未执行项）后，**明确问开发者「是否合并进 main 并推送？」并等答复**。
+  - 只有开发者明确同意（「合并」「可以合并到 main」等）后才执行：`git switch main && git pull --ff-only origin main` → `git merge --no-ff <任务分支> -m "<type(scope 可选): 中文简述>"` → 在 `main` 上再跑一遍检查 → `git push origin main`，再 `git switch <任务分支>`（分支保留）。
+  - 没有明确同意（没回复、「继续」等含糊答复）时，**不切 `main`、不 `git merge`、不 `git push origin main`**，只做任务分支上的提交与推送。
+- 禁止强推 `main`、禁止删除 `main`、禁止 `reset --hard` 丢历史；共享分支用 merge 同步。解决冲突后重跑受影响的检查。
 - **上游同步例外**：同步 `upstream/main` 时按 `feature-plans/upstream-sync-2026-09/README.md` 与 `.cursor/rules/Upstream-Sync-Protocol.mdc` 的固定流程（备份 tag → 临时 worktree 重建 → 跑 lint + 全量单测 → 用户确认后 `git push --force-with-lease origin main`），这是唯一允许改写 `origin/main` 的场景。
 - 合并前在汇报里写清：改了什么、为什么、验证命令与结果、风险与未执行项（未跑的写「未执行」及原因）。
 - 新增、修改或删除 fork 补丁时，同步更新 `feature-plans/upstream-sync-2026-09/README.md` 的「fork 补丁清单」。
