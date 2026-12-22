@@ -558,6 +558,7 @@ def _views_pending(ctx: Ctx) -> list[dict[str, str]]:
         for r in ctx.db.q("SELECT seed_id FROM seed_shelf WHERE state = 'archived'")
     }
     boards_missing = _store_boards_missing(ctx, meta)
+    relayout = candidate_stores.layouts_pending(ctx)
     pending = [
         {"seed_id": r["seed_id"], "table_id": r["table_id"]}
         for r in ctx.db.q(
@@ -566,7 +567,7 @@ def _views_pending(ctx: Ctx) -> list[dict[str, str]]:
         )
         if (
             not _views_current(meta, r["table_id"])
-            or candidate_stores.layout_pending(ctx, r["table_id"])
+            or r["table_id"] in relayout
             or r["table_id"] in boards_missing
         )
         and _fields_current(fields, r["table_id"])
@@ -3090,12 +3091,13 @@ def _read_records(
             "automatic_fields": True,
         },
     )
+    names = candidate_stores.check_columns(ctx, table_id, CHECK_FIELD)
     out: dict[str, dict[str, Any]] = {}
     for item in data.get("records") or []:
         modifier = (item.get("last_modified_by") or {}).get("id")
         out[item["record_id"]] = {
             "checked": candidate_stores.checked(
-                ctx, table_id, item.get("fields") or {}, CHECK_FIELD
+                ctx, table_id, item.get("fields") or {}, CHECK_FIELD, names=names
             ),
             "by": f"feishu:{modifier}"
             if isinstance(modifier, str) and modifier.startswith("ou_") and modifier not in program
@@ -4007,7 +4009,9 @@ def _read_picks(
         for item in data.get("items") or []:
             values = item.get("fields") or {}
             picked = (
-                candidate_stores.picks(ctx, table_id, values) if columns and ctx else []
+                candidate_stores.picks(ctx, table_id, values, columns=columns)
+                if columns and ctx
+                else []
             )
             # 带 field_names 的列表接口里勾选框可能是文字 "false"（取消过的勾）：只认 true（2026-10-30 前用 bool() 会把它当勾上）
             checks[item["record_id"]] = downloads._ticked(
