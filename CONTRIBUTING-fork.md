@@ -1,6 +1,6 @@
 # 分支与合并规范（fork 专属）
 
-> 本文件是 fork（`WillTheFabulous/deer-flow`）自己的协作规范；上游 `CONTRIBUTING.md` 保持原样，上游同步时不冲突。团队统一使用 Trae，规则源同时放在 `.trae/rules/git-workflow.md`。
+> 本文件是 fork（`WillTheFabulous/deer-flow`）自己的协作规范；上游 `CONTRIBUTING.md` 保持原样，上游同步时不冲突。团队统一使用 Trae：通用分支流程统一在 `../mooya_tool_collection/.agents/rules/git-workflow.md` 维护，本仓库 `.trae/rules/git-workflow.md` 只保留 fork 差异与指针。
 
 - 不在 `main` 上开发。开工前 `git switch main && git pull --ff-only origin main`，再建任务分支。
 - 分支名：`<类型>/<修改内容>-<负责人>-<YYYYMMDD>`，全小写、连字符分隔。
