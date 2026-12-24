@@ -68,8 +68,9 @@ TABLES_META_KEY = "custom.tables"
 BOTH_NOTE = "「定制款」和「不是定制」都勾着，不知道听哪个：只留一个"
 TRACE_STAGE = "custom"
 POLL_BY = "feishu:选款表"
-# 预填规则的版本：改了规则或词表就加 1（没人标过的款下次用到时重算），并重新回测
-PREFILL_VERSION = 1
+# 预填规则的版本：改了规则或词表就加 1（没人标过的款下次用到时重算），并拿没看过的新数据重新回测
+# 1 = 2026-12-24 第一版（12-10 至 12-23 的回测：找出率 91%，但有 2 天不一致超过 5 款，没过）；2 = 同日补上放照片等占位字
+PREFILL_VERSION = 2
 NAMES_PATH = REFERENCES_DIR / "custom_names.json"
 _CHUNK = 200
 _FAILURES = (feishu.FeishuError, store.StorageError, OSError, httpx.HTTPError, KeyError)
@@ -91,12 +92,15 @@ def auto(ctx: Ctx) -> bool:
 # ---------------------------------------------------------------- 预填：看出图提示词里要印的字
 
 
-# 占位字：[name] / your name / custom text / pet name / 整句是 NAME、Name、name/text、initials、YYYY
+# 占位字：[name] / your name / custom text / pet name / 整句是 NAME、Name、name/text、initials、YYYY；
+# 版本 2 加上放照片的（add your photo、PET PHOTO）、NAME HERE、NAME'S …、留着下划线的空（EST. ____）
 _PLACE = re.compile(
     r"(?i:\[\s*(?:your\s*)?(?:name|text|photo|date)\s*\]|\byour\s*name\b|\bcustom\s*(?:name|text)\b"
     r"|\b(?:player|child|kid|baby|pet|dog|cat|first|last|family)(?:'?s)?\s*name\b"
+    r"|\b(?:your|add|upload|insert|place)\s+(?:your\s+|a\s+|the\s+)?(?:own\s+)?(?:photo|picture|name)s?\b"
+    r"|\b(?:name|photo|picture|text)\s+here\b|\b(?:pet|dog|cat|family)(?:'?s)?\s+photo\b|_{2,}"
     r"|^\W*(?:name\s*/\s*text|text\s*/\s*name|initials?|monogram|your (?:text|photo))\W*$|^\W*Y{4}\W*$)"
-    r"|^\W*(?:NAMES?|Names?)\W*$"
+    r"|^\W*(?:NAMES?|Names?)\W*$|\bNAME['’]S\b"
 )
 # 圣经章节号（Isaiah 53:5）里的人名不算
 _VERSE = re.compile(r"\d\s*:\s*\d")

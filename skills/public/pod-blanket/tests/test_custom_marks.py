@@ -52,6 +52,13 @@ PICKER = "feishu:ou_picker"
         (Facts(quotes=("name/text",)), True, "name/text"),
         (Facts(quotes=("Dog's Name",)), True, "Dog's Name"),
         (Facts(quotes=("[TEXT]",)), True, "[TEXT]"),
+        (Facts(quotes=("Please add your photo",)), True, "add your photo"),
+        (Facts(quotes=("Your Picture",)), True, "Your Picture"),
+        (Facts(quotes=("PET PHOTO", "NAME HERE")), True, "PET PHOTO"),
+        (Facts(quotes=("NAME'S WORLD",)), True, "NAME'S WORLD"),
+        (Facts(quotes=("EST. ____",)), True, "EST. ____"),
+        # 不是占位的说法
+        (Facts(quotes=("Add a little sparkle", "Picture perfect", "What's in a name", "EST. 1998")), False, ""),
         (Facts(quotes=("MERRY CHRISTMAS", "EMMA")), True, "EMMA"),
         (Facts(quotes=("Happy Birthday, Lily!",)), True, "Lily"),
         (Facts(quotes=("Team Mia",)), True, "Team Mia"),
