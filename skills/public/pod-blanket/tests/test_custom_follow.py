@@ -68,6 +68,9 @@ def test_submission_carries_the_mark_and_the_guess_only_with_auto(home, fake, se
     _round(ctx)
     assert _actions(fake) == [] and temu.has_work(ctx) is False
     assert custom_marks.submit_fields(ctx, asset_id) == {"custom_human": False}
+    # 候选表上已经猜过的也不带：预填没过验收，只当提示
+    assert custom_marks.ensure(ctx, [asset_id])[asset_id]["prefill"] is False
+    assert custom_marks.submit_fields(ctx, asset_id) == {"custom_human": False}
     # 开着 auto：没猜过的现在猜，一起带
     set_config(home, "temu.custom", {"marks": True, "auto": True})
     ctx = reopen(home)
@@ -96,7 +99,10 @@ def test_marks_after_submission_become_custom_actions(home, fake, seed_image) ->
     with ctx.db.tx() as conn:
         conn.execute("DELETE FROM custom_marks")
     fake.temu_listing(listing_id, custom={**fake.temu_listings[listing_id]["custom"], "human": True})
+    # 第一轮跟进到 mooya 那边定了，第二轮才会比对
     _round(ctx)
+    _round(ctx)
+    assert mooya_listing.mapping(ctx, asset_id, "s3")["payload"]["custom"]["human"] is True
     assert len(_actions(fake)) == 2
 
 
@@ -345,11 +351,15 @@ def test_custom_rows_get_progress_and_people_move_it(home, fake, seed_image) -> 
     text = card_text(custom_follow.card(ctx))
     assert "已发布，等你在 Temu 填 1 款" in text and "3店 待填库存：Deer0102" in text
     # 行被人删了重建：写回记着的进度
-    fake.bitable_records.pop(records["Deer0101"]["record_id"])
+    for code in ("Deer0101", "Deer0102"):
+        fake.bitable_records.pop(records[code]["record_id"])
     listed_table.read_back(ctx)
     feishu_table.sync(ctx)
-    again = _listed_records(fake, ctx)["Deer0101"]
-    assert again["record_id"] != records["Deer0101"]["record_id"] and again[custom_follow.F_PROGRESS] == "等生效"
+    again = _listed_records(fake, ctx)
+    assert again["Deer0101"]["record_id"] != records["Deer0101"]["record_id"]
+    assert again["Deer0101"][custom_follow.F_PROGRESS] == "等生效"
+    # 认领来的、人自己填的也一样
+    assert again["Deer0102"][custom_follow.F_PROGRESS] == "待填库存"
 
 
 def test_progress_column_only_when_followed_and_needed(home, fake, seed_image) -> None:

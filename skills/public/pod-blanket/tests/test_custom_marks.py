@@ -282,6 +282,14 @@ def test_program_writes_are_not_a_person(home, fake, seed_image) -> None:
     out = _event(ctx, fake, _record(ctx, named), by=BOT_OPEN_ID, **{YES_FIELD: True})
     assert out.get("program_operator") == BOT_OPEN_ID
     assert _human(ctx, named) is None
+    # 没有店铺列的表，前面那一道不拦：这里自己也要认出来
+    note = {"ignored": "机器人写的", "program_operator": BOT_OPEN_ID}
+    table_id = candidates.table_info(ctx, "S01")["table_id"]
+    got = custom_marks.table_event(
+        ctx, feishu_table.base(ctx), table_id, [_record(ctx, named)], by="feishu:x", program=lambda: note
+    )
+    assert got == note
+    assert _human(ctx, named) is None
 
 
 def test_poll_catches_missed_ticks_and_keeps_command_line_marks(home, fake, seed_image, capsys) -> None:

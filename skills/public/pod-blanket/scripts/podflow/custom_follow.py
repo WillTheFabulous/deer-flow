@@ -95,7 +95,8 @@ def _to_write(ctx: Ctx) -> list[dict[str, Any]]:
     out = []
     for r in ctx.db.q(
         f"SELECT code, store_key, record_id, listed_at, snapshot_json, asset_id, {client} FROM {table}"
-        " WHERE record_id IS NOT NULL AND snapshot_json LIKE ? ORDER BY listed_at, code",
+        " WHERE record_id IS NOT NULL AND (snapshot_json LIKE ? OR code IN (SELECT code FROM custom_progress))"
+        " ORDER BY listed_at, code",
         ("%custom_box%",),
     ):
         item = dict(r)
