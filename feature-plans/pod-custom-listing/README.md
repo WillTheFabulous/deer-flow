@@ -83,8 +83,17 @@ flowchart LR
 
 ## 数据与模块
 
-- 新模块 `podflow/custom_marks.py`；新表 `custom_marks`（只加表）；元数据 `custom.tables` 记哪些候选表带这三列。
-- 挂接点：`candidates`（建表列、布局、新行写提示、事件入口）、`candidate_stores`（巡检、按钮行）、`books`（候选表模板补列、复制时继承）、`rug_tables`（地毯画册不放这三列）、`week_migration`（搬表带上人勾的）、`maintenance`（清理）、`cli`（`podctl temu custom …`）。
+- 新模块 `podflow/custom_marks.py`（判定、三列）、`podflow/custom_follow.py`（跟进、定制进度、防印错的判断）；新表 `custom_marks`、`custom_progress`（只加表）；元数据 `custom.tables` 记哪些候选表带这三列。
+- 挂接点：`candidates`（建表列、布局、新行写提示、事件入口）、`candidate_stores`（巡检、按钮行）、`books`（候选表模板补列、复制时继承）、`rug_tables`（地毯画册不放这三列）、`week_migration`（搬表带上人勾的）、`maintenance`（清理）、`cli`（`podctl temu custom …`）；第 2 阶段另有 `mooya_listing`（交单、同步判定、放积压、体检）、`listing_alerts`（每天一张）、`listed_table`（定制进度）、`size_packs` / `digest` / `lookup`（防印错）。
+
+## 交单、跟进与防印错（第 2 阶段）
+
+- **交单**：`mooya_listing._body` 带 `custom_human`（人标的）、开着 `auto` 时带 `custom_prefill`；交了以后又标 / 撤回的转 mooya `custom` 动作（`reconcile_custom`），mooya 退回的记签名、两边没变不反复试。地毯款看扩图前那张原图标的。
+- **积压**：停在「定制款」失败的不自动放（程序猜的变了也不放），人标了的那一款接着走；其余 `podctl temu custom release` 按批放，没标过的 mooya 会停在「定制待确认」。
+- **备注**：「定制待确认」写清在候选表勾哪一列；等人开「定制品」的用 mooya 的等待原因。
+- **每天一张「定制款要你处理」**（`custom_follow.daily`，`temu.custom.daily_at`）：等定是不是、等在妙手打开「定制品」、已发布还要在 Temu 填的；没有不发。
+- **「定制进度」**（「已上架的款」单选列）：待填定制信息 → 等生效 → 待填库存 → 完成。按定制建的款（`title_meta.custom_box`）第一次进表时程序写第一档，之后人改；认领来的、老款不写。不进程序列的哈希，程序改别的列不碰它。
+- **防印错**：底账 `title_meta.is_custom` 的款不自动出规格图包、新动销不推图案原图、不带「下载图案」；`--method` 人工指定时照出。
 
 ## 阶段
 

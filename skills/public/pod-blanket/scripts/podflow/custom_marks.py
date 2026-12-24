@@ -13,6 +13,8 @@
 - 勾（只认原图行，套图行上的不算）：记录变更事件（table_event）当场处理，巡检整张读时兜底（poll_table）。两个都勾上时听
   后勾的那个、把先勾的取消；第一次看到就两个都勾着的分不出先后，不算定，备注提醒只留一个。取消勾 = 撤回。
 - 预填参不参与自动发布看 temu.custom.auto（回测达标才开，见 feature 文档「预填验收标准」）：关着时只当提示，不交给 mooya。
+- 交给 mooya（mooya_listing）：交单时带上人标的（和开着 auto 时的预填，submit_fields）；交了以后又标 / 撤回的转 mooya 的
+  custom 动作（change）。地毯款看扩图前的那张原图标的（for_listings）。
 """
 
 from __future__ import annotations
@@ -29,7 +31,7 @@ from typing import Any
 
 import httpx
 
-from . import feishu, feishu_table, store, table_registry, trace
+from . import feishu, feishu_table, rug, store, table_registry, trace
 from .context import Ctx
 from .db import log_event
 from .paths import REFERENCES_DIR
@@ -345,6 +347,44 @@ def _word(human: bool | None) -> str | None:
     return None if human is None else YES if human else NO
 
 
+# ---------------------------------------------------------------- 交给 mooya
+
+
+def for_listings(ctx: Ctx, asset_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
+    """上架用的判定 {款: 记录}（没有记录是空字典）：地毯款看扩图前的那张原图；开着 auto 时没猜过的现在猜。"""
+    ids = list(dict.fromkeys(asset_ids))
+    rugs = rug.rug_assets(ctx, ids)
+    sources = {a: (rug.source_of(ctx, a) or a) if a in rugs else a for a in ids}
+    have = ensure(ctx, sources.values()) if auto(ctx) else marks(ctx, sources.values())
+    return {a: have.get(source) or {} for a, source in sources.items()}
+
+
+def submit_fields(ctx: Ctx, asset_id: str) -> dict[str, bool]:
+    """交上架单时带给 mooya 的：人标的、（开着 auto 时）预填；都没有就不带。"""
+    mark = for_listings(ctx, [asset_id])[asset_id]
+    out: dict[str, bool] = {}
+    if mark.get("human") is not None:
+        out["custom_human"] = mark["human"]
+    if auto(ctx) and mark.get("prefill") is not None:
+        out["custom_prefill"] = mark["prefill"]
+    return out
+
+
+def change(mark: dict[str, Any], remote: dict[str, Any], *, prefill: bool) -> dict[str, bool]:
+    """mooya 那一单的判定（载荷 custom）和本机不一样时，custom 动作要带的参数；一样为空。撤回只在本机标过又撤回时做：
+    本机从没标过的（人在 mooya 改标题时定的）不动。prefill：预填也要一致（开着 auto、不是没上成的单）。"""
+    out: dict[str, bool] = {}
+    human = mark.get("human")
+    if human is not None:
+        if remote.get("human") is not human:
+            out["is_custom"] = human
+    elif mark.get("human_at") and remote.get("human") is not None:
+        out["clear"] = True
+    if prefill and mark.get("prefill") is not None and remote.get("prefill") is not mark["prefill"]:
+        out["prefill"] = mark["prefill"]
+    return out
+
+
 # ---------------------------------------------------------------- 候选表的三列
 
 
@@ -527,8 +567,10 @@ def _take(
 
 
 def set_marks(ctx: Ctx, asset_ids: list[str], human: bool | None, *, by: str) -> dict[str, Any]:
-    """`podctl temu custom set`：命令行标；候选表里有这三列的，两个勾一起改成一样（改不成只记在库里，不会被巡检改回）。"""
+    """`podctl temu custom set`：命令行标；候选表里有这三列的，两个勾一起改成一样（改不成只记在库里，不会被巡检改回）。
+    给的是地毯款时标它扩图前的那张原图。"""
     out: dict[str, Any] = {"set": [], "same": [], "table": [], "errors": []}
+    asset_ids = [rug.source_of(ctx, a) or a if rug.is_rug_asset(ctx, a) else a for a in asset_ids]
     known = {
         r["asset_id"]
         for r in ctx.db.q(f"SELECT asset_id FROM assets WHERE asset_id IN ({','.join('?' * len(asset_ids))})", tuple(asset_ids))
