@@ -1078,6 +1078,22 @@ CREATE TABLE IF NOT EXISTS selection_options (
   updated_at TEXT NOT NULL
 );
 
+-- 定制款判定（custom_marks.py）：prefill 是程序看出图提示词猜的，human 是人标的（以后都听它的），cell 是候选表那一行
+-- 「定制款」「不是定制」两个勾上次看到的样子（yes / no / both / 空），变了才当成人改的
+CREATE TABLE IF NOT EXISTS custom_marks (
+  asset_id TEXT PRIMARY KEY REFERENCES assets(asset_id),
+  prefill INTEGER,
+  prefill_why TEXT,
+  prefill_version INTEGER NOT NULL DEFAULT 0,
+  human INTEGER,
+  human_by TEXT,
+  human_source TEXT,
+  human_at TEXT,
+  cell TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
 -- 「下载图案」的 JPG（pattern_jpg.py）：source 是原文件的存储路径，精作款是「mooya:<货号>」（origin 记 mooya 链接的路径）
 CREATE TABLE IF NOT EXISTS pattern_jpgs (
   source TEXT PRIMARY KEY,
@@ -1463,6 +1479,7 @@ TABLES = (
     "asset_patterns",
     "pattern_links",
     "selection_options",
+    "custom_marks",
     "pattern_jpgs",
     "size_packs",
     "size_pack_fits",

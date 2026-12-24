@@ -11,6 +11,8 @@
 - 「没选原因」（多选，人填，2026-10-26 加）：验收读勾选时一起读，判了不要的图有原因的记进 selection_reasons（reasons.py）。
 - 「2D 标签」（勾选框，人填，2026-11-10 加，列版本 6）：选款时和店铺一起勾，选中那一刻读出、记进 selection_options，
   勾了的款套图交 mooya 的 2D 预设（label2d.py）。只勾它不算选中；按钮行 / 交付包行上勾它算点了按钮。
+- 「定制提示」（程序写）、「定制款」「不是定制」（勾选框，人填；2026-12-24 加，custom_marks.py）：只给打开 temu.custom.marks 以后
+  新建的表，不升列版本；选款时就标出是不是定制款，不影响选中。
 - 验收（`podctl table accept --seed S01`）：回读这张表的勾选，选款还开着的勾上算选中、没勾算不要（和在聊天框里点一样）；
   没勾的只有验收前就在表里、进选款也满 FRESH_MINUTES 分钟才算不要，其余是人多半还没看到的新图，留到下次；
   聊天框里已经定了的以聊天框为准；还没进表的留到下次。验收完不打包下载：选中的款接着交给 mooya 出套图（scenes.py）。
@@ -48,6 +50,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import dataclasses
 import datetime as dt
 import json
 import time
@@ -61,6 +64,7 @@ import httpx
 from . import (
     bg,
     candidate_stores,
+    custom_marks,
     downloads,
     feishu,
     feishu_table,
@@ -654,24 +658,54 @@ def _stale_fields(ctx: Ctx) -> list[dict[str, str]]:
 
 
 def table_fields(ctx: Ctx) -> list[dict[str, Any]]:
-    """新建候选表的列：开着交付包时「套图交付包」放在第 2 列（素材后面）；开着店铺列时店铺列和「货号」跟在「选中」后面。"""
+    """新建候选表的列：开着交付包时「套图交付包」放在第 2 列（素材后面）；开着店铺列时店铺列和「货号」跟在「选中」后面；
+    开着定制标记时那三列跟在「2D 标签」后面。"""
     fields = list(FIELDS)
     extra = candidate_stores.specs(ctx)
     if extra:
         at = next(i for i, f in enumerate(fields) if f["field_name"] == CHECK_FIELD) + 1
         fields[at:at] = extra
+    custom = custom_marks.specs(ctx)
+    if custom:
+        at = next(i for i, f in enumerate(fields) if f["field_name"] == label2d.FIELD) + 1
+        fields[at:at] = custom
     if not packages.enabled(ctx):
         return fields
     return [fields[0], PACKAGE_SPEC, *fields[1:]]
 
 
+def _with_custom(custom: tuple[str, ...]) -> views.Layout:
+    """LAYOUT 里「2D 标签」后面接上定制那三列（表里没有就是原样）。"""
+    if not custom:
+        return LAYOUT
+
+    def after(names: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        if not names or label2d.FIELD not in names:
+            return names
+        at = names.index(label2d.FIELD) + 1
+        return (*names[:at], *custom, *names[at:])
+
+    return dataclasses.replace(
+        LAYOUT,
+        front=after(LAYOUT.front) or (),
+        known=LAYOUT.known | set(custom),
+        gallery=after(LAYOUT.gallery),
+        whole=after(LAYOUT.whole),
+    )
+
+
 def _layout_for(ctx: Ctx, table_id: str) -> views.Layout:
-    """这张候选表毛毯那套视图的列先后（有店铺列时店铺列在前、「2D 标签」紧跟店铺列、「选中」藏起来）。有地毯列的表
+    """这张候选表毛毯那套视图的列先后（有店铺列时店铺列在前、「2D 标签」和定制那三列紧跟店铺列、「选中」藏起来）。有地毯列的表
     （rug_tables.mirrored）再带上「地毯已选」和「店铺键」、藏起地毯的列，「N店已选」按店铺键筛。"""
     from . import rug_tables  # 地毯这一层依赖本模块，放到用时再导入
 
+    custom = custom_marks.columns(ctx, table_id)
     layout = candidate_stores.layout(
-        ctx, table_id, LAYOUT, check_field=CHECK_FIELD, beside=(label2d.FIELD,)
+        ctx,
+        table_id,
+        _with_custom(custom),
+        check_field=CHECK_FIELD,
+        beside=(label2d.FIELD, *custom),
     )
     return rug_tables.mirror_layout(ctx, table_id, layout)
 
@@ -1172,6 +1206,8 @@ def create_fresh(
     except feishu.FeishuError:
         body["table"]["name"] = f"{name} {utcnow():%m%d%H%M}"
         table_id = api.call("POST", path, json=body)["table_id"]
+    if custom_marks.enabled(ctx):
+        custom_marks.mark_table(ctx, table_id)
     return table_id, body["table"]["name"]
 
 
@@ -1226,6 +1262,7 @@ def _ensure_table(
             from . import rug_tables  # 地毯表依赖本模块，放到用时再导入
 
             rug_tables.mark_mirrored(ctx, table_id)
+        custom_marks.inherit(ctx, tpl.get("table_id"), table_id)
         if views_version >= 9:
             try:
                 repair_pick_field(ctx, api, info, table_id)
@@ -1237,8 +1274,11 @@ def _ensure_table(
         )
         url = f"{where['url']}?table={table_id}" if where.get("url") else None
     else:
+        source = (table_template.current(ctx, info) or {}).get("table_id")
         copied = table_template.copy(ctx, api, info, name)
         table_id, name = copied or create_fresh(ctx, api, info, name)
+        if copied:
+            custom_marks.inherit(ctx, source, table_id)
         view_set = prepare_new(ctx, api, info, table_id)
         url = f"{info['url']}?table={table_id}" if info.get("url") else None
     now = now_iso()
@@ -1387,6 +1427,7 @@ def _add_rows(
                 package_column=packages.enabled(ctx)
                 and package_field_ready(ctx, table["table_id"]),
             )
+            fields.update(custom_marks.row_cells(ctx, table["table_id"], asset_id))
             spot = where.get(asset_id) or {}
             order = spot.get("order")
             if order is not None and _order_ready(ctx, table["table_id"]):
@@ -1507,6 +1548,7 @@ def _add_rows_batch(
                     {"asset_id": asset_id, "error": _fail(ctx, asset_id, seed_id, exc)}
                 )
                 continue
+            fields.update(custom_marks.row_cells(ctx, table_id, asset_id))
             order = (where.get(asset_id) or {}).get("order") if ordered else None
             if order is not None:
                 fields[ORDER_FIELD] = order
@@ -3585,7 +3627,8 @@ def control_event(
     操作人是应用机器人自己的（程序写格子发的事件）整批不处理，结果里带 program_operator 给网关记下。
     每周选款表：「选中的款」是旧表格的那一张或某一天的那一张，候选表在旧表格或某本周表格里（按 table_id 认）。
     有地毯列的候选表：毛毯那一份（_blanket_event）做完，地毯店的勾和「▶ 地毯选款完成」交给 rug_tables.control_event，
-    结果在 rug 里；12-19 起单独建的旧地毯表等迁移，先不处理。
+    结果在 rug 里；12-19 起单独建的旧地毯表等迁移，先不处理。有定制那三列的表，「定制款」「不是定制」的勾交给
+    custom_marks.table_event，结果在 custom 里。
     """
     from . import books  # 每周选款表依赖本模块，放到用时再导入
 
@@ -3621,7 +3664,17 @@ def control_event(
     if rug_tables.is_legacy_table(ctx, table_id):
         return {"ignored": "12-19 起单独建的旧地毯候选表：等迁移（podctl table rug-merge），迁移时照表里的勾搬过来"}
     out = _blanket_event(ctx, info, table_id, record_ids, by, program_event)
-    if out.get("program_operator") or not rug_tables.is_table(ctx, table_id):
+    if out.get("program_operator"):
+        return out
+    # 有定制那三列的表：同一批记录里「定制款」「不是定制」的勾（custom_marks）
+    marked = custom_marks.table_event(
+        ctx, info, table_id, record_ids, by=by, program=program_event
+    )
+    if marked:
+        if marked.get("program_operator"):
+            return marked
+        out = {"custom": marked} if "ignored" in out else {**out, "custom": marked}
+    if not rug_tables.is_table(ctx, table_id):
         return out
     # 有地毯列的表：同一批记录里地毯店的勾、「▶ 地毯选款完成」交给 rug_tables（毛毯那一份上面做完了）
     rug_out = rug_tables.control_event(

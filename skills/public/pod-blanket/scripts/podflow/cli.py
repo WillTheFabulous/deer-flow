@@ -32,6 +32,7 @@ from . import (
     candidates,
     cells,
     crafted,
+    custom_marks,
     custom_orders,
     dashboard,
     derive,
@@ -1720,6 +1721,30 @@ def _crafted(ctx: Ctx, args: argparse.Namespace) -> dict[str, Any]:
     raise StageError(f"不认识的子命令 {sub}")
 
 
+def _temu_custom(ctx: Ctx, args: argparse.Namespace) -> dict[str, Any]:
+    if args.custom_cmd == "status":
+        return custom_marks.status(ctx)
+    if args.custom_cmd == "backtest":
+        tz = ZoneInfo(str(ctx.setting("timezone", "Asia/Shanghai")))
+
+        def moment(day: str | None) -> str | None:
+            if not day:
+                return None
+            try:
+                return iso(dt.datetime.combine(dt.date.fromisoformat(day), dt.time(), tz).astimezone(dt.UTC))
+            except ValueError as exc:
+                raise StageError(f"日期不对：{day}（应当像 2026-12-10）") from exc
+
+        out = custom_marks.backtest(ctx.db.q, since=str(moment(args.since)), until=moment(args.until), tz=tz)
+        return out if args.ids else {**out, "missed": len(out["missed"]), "extra": len(out["extra"])}
+    assets = _asset_list(args.asset_ids)
+    if not assets:
+        raise StageError("写上素材编号，如 IMG00012")
+    if args.custom_cmd == "show":
+        return {"assets": custom_marks.ensure(ctx, assets)}
+    return custom_marks.set_marks(ctx, assets, {"yes": True, "no": False, "clear": None}[args.mark], by=args.by)
+
+
 def cmd_temu(ctx: Ctx, args: argparse.Namespace) -> dict[str, Any]:
     cmd = args.temu_cmd
     if cmd == "status":
@@ -1792,6 +1817,8 @@ def cmd_temu(ctx: Ctx, args: argparse.Namespace) -> dict[str, Any]:
             # 进了采集箱暂停着的解除后接着发布
             temu.kick(ctx)
         return result
+    if cmd == "custom":
+        return _temu_custom(ctx, args)
     if cmd == "titles-sync":
         return {
             "items": title_sync.status(ctx, args.asset),
@@ -2383,6 +2410,19 @@ def build_parser() -> argparse.ArgumentParser:
         tmx = tms.add_parser(name, help=text)
         tmx.add_argument("asset_ids", nargs="+")
         tmx.add_argument("--by", required=True)
+    tmcu = tms.add_parser("custom", help="定制款判定：选款时标的、程序猜的（候选表「定制提示」「定制款」「不是定制」三列）")
+    tmcus = tmcu.add_subparsers(dest="custom_cmd", required=True)
+    tmcus.add_parser("status", help="开关、几张候选表有这三列、猜了 / 标了多少款")
+    tmcush = tmcus.add_parser("show", help="看这几款：程序猜的、为什么、人标的")
+    tmcush.add_argument("asset_ids", nargs="+")
+    tmcuse = tmcus.add_parser("set", help="标这几款：yes 按定制款卖 / no 不是定制 / clear 撤回（候选表里的勾一起改）")
+    tmcuse.add_argument("mark", choices=["yes", "no", "clear"])
+    tmcuse.add_argument("asset_ids", nargs="+")
+    tmcuse.add_argument("--by", required=True)
+    tmcub = tmcus.add_parser("backtest", help="拿写好标题的款回测程序猜得准不准：和写标题的模型比（只读，不记东西）")
+    tmcub.add_argument("--since", required=True, help="从哪天写标题的起（本地日期，如 2026-12-10）")
+    tmcub.add_argument("--until", help="到哪天为止（不含）")
+    tmcub.add_argument("--ids", action="store_true", help="列出漏掉的、多猜的是哪些款")
     tmts = tms.add_parser("titles-sync", help="改了的上架标题同步到哪了（每款每店）")
     tmts.add_argument("--asset", help="只看这一款")
     tmop = tms.add_parser(
