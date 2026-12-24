@@ -36,6 +36,20 @@
   - **套图**（2026-10-20 起）：mooya 的机器调用接口 `/api/service/v1`（生产经 mooya nginx `http://host.docker.internal:5173`，2026-10-20 已上线；**2026-10-25 起线上指 mooya 内部预览环境 `:5175`**（与 5173 共库；2026-10-31 起固定走 5175、不再改回 5173：套图同时 6 套的配套 —— 8G、生图名额给 5173 客户让路、重建前排空 —— 都只在 5175）；联调 dev 用 `:5006`），选中的款交给 mooya 图案管线出场景图（2026-10-25 起只出点缀版 9 张），引擎查进度、拉原图；压缩包按 mooya 给的交付清单命名（与 mooya 交付工作台下载的交付包一致）。
   - 配置、凭证、日志、缩略图缓存仍在 `backend/.deer-flow/pod-blanket/`（已在 uvicorn reload 排除范围内）。
 
+## 本地开发环境（Mac Docker，2026-12-24）
+
+日常改代码不要直接动线上栈（ECS 上的 `deer-flow-dev`，`backend/` 挂载 + 热重载会立刻作用于线上飞书机器人）。本地起一套独立栈：
+
+- **项目名与端口**：`deer-flow-local`，入口 `http://127.0.0.1:2126`；容器 `deer-flow-local-gateway/frontend/nginx/redis`，卷、网络按项目名隔离。
+- **数据层**：本地 SQLite（`database.backend: sqlite`），库文件 `backend/.deer-flow-local/data/deerflow.db`，**不连生产 Postgres**；删掉该目录即可重置。首次打开网页走 `/initialize` 创建本地管理员。
+- **配置**：`scripts/fork/local_config.py` 从 `deploy/fork/config.yaml` 生成 `backend/.deer-flow-local/config.yaml`（每次 `up` 前重生成），覆盖项：SQLite、`scheduler.enabled: false`、飞书只用 `$FEISHU_TEST_APP_ID` / `$FEISHU_TEST_APP_SECRET` 且默认人设 `lead_agent`、微信关闭、`pod-web` 默认关闭、`sandbox.mounts` 清空、省略 `.env.local` 里缺 key 的模型条目。
+- **环境变量**：只读仓库根目录 `.env.local`（见 `.env.local.example`，600、gitignored），不读生产的 `.env`。必填：`FEISHU_TEST_APP_ID`、`FEISHU_TEST_APP_SECRET`（单独的测试飞书自建应用，脚本发现与生产相同会拒绝启动）、至少一个模型 key（`LITELLM_API_KEY` / `SILICONFLOW_API_KEY` / `VOLCENGINE_API_KEY`）。
+- **测试飞书应用**：在飞书开放平台另建自建应用（如 `deer-flow-local-dev`），开启机器人与长连接、订阅 `im.message.receive_v1`（卡片回调按需同一套），权限与生产应用一致，发布后把测试机器人拉进自己的测试单聊/群。
+- **命令**：首次 `bash scripts/fork/local-dev.sh build`（构建本地 gateway / frontend 镜像，Mac 直连网络即可）；日常 `up` / `down` / `logs` / `restart-gateway` / `ps`。
+- **绑定**：Web 设置里生成 `/connect` 码发给测试机器人；本地 SQLite 里是新绑定，与生产的绑定表无关。
+- **不叠加 `docker-compose.cursor-agent.yaml`**：不挂 `/prod_data`、`/work/projects`、`~/.cursor-cli`，不进 pod-blanket 业务库（`.env.local` 不配 `PODFLOW_DATABASE_URL`）。
+- 需要联调 POD 网页时临时加 `LOCAL_POD_WEB=1` 再 `up`；需要 podctl 时在 `.env.local` 显式指向 `pod_blanket_test`。
+
 ## 启动与重建
 
 ### 日常操作

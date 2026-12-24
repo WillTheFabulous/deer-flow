@@ -28,6 +28,10 @@ backend/scripts/benchmark/*.jsonl
 
 # Environment variables
 .env
+.env.local
+
+# Local dev (scripts/fork/local-dev.sh)
+backend/.deer-flow-local/
 
 # Configuration files
 config.yaml
