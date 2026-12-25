@@ -44,6 +44,8 @@ CUSTOM_REFUSED_META_KEY = "mooya_listing.custom_refused"
 # mooya 的 error_kind：判成定制款、店没开定制发布 / 预填和写标题的模型判得不一致，等人定
 KIND_CUSTOM = "custom"
 KIND_CUSTOM_REVIEW = "custom_review"
+# 停在「定制款」失败的，过了 temu.watch_days 以后隔几小时问一次（人随时会在妙手手工上掉，mooya 认领了这边要跟上）
+CUSTOM_RECHECK_HOURS = 6
 CUSTOM_REVIEW_TEXT = (
     "定制待确认：在候选表这一行勾「定制款」或「不是定制」（表里没有这两列的，在 POD 对话里说「IMG… 是定制款」或「IMG… 不是定制」）"
 )
@@ -491,7 +493,8 @@ def _apply(
 
 
 def _watched(ctx: Ctx, found: dict[str, Any], row: dict[str, Any] | None) -> bool:
-    """还要问 mooya 的：没走完的、已上架但本机还没记上的、没上成在 7 天里的（人在妙手修好重发也能认出来）。"""
+    """还要问 mooya 的：没走完的、已上架但本机还没记上的、没上成在 7 天里的（人在妙手修好重发也能认出来）；
+    停在「定制款」失败的没有期限，过了 7 天隔 CUSTOM_RECHECK_HOURS 问一次。"""
     if row is None:
         return False
     state = found.get("state")
@@ -502,9 +505,11 @@ def _watched(ctx: Ctx, found: dict[str, Any], row: dict[str, Any] | None) -> boo
     if state == "failed":
         at = parse_iso(found.get("updated_at"))
         days = float(ctx.setting("temu.watch_days", 7))
-        return (
-            bool(at and utcnow() - at < dt.timedelta(days=days))
-            or row["state"] != temu.STATE_FAILED
+        if (at and utcnow() - at < dt.timedelta(days=days)) or row["state"] != temu.STATE_FAILED:
+            return True
+        checked = parse_iso(found.get("checked_at"))
+        return found["payload"].get("errorKind") == KIND_CUSTOM and (
+            checked is None or utcnow() - checked >= dt.timedelta(hours=CUSTOM_RECHECK_HOURS)
         )
     return True
 
@@ -554,10 +559,14 @@ def poll(ctx: Ctx, api: mooya.Client, out: dict[str, Any], touched: set[str]) ->
             ) or listing.get("state") != found.get("state"):
                 _save_mapping(ctx, row, found["client"], listing)
             else:
+                # mooya 升级后才有的 custom：那一单没变过也补进来，不然人标的判定转不过去；updated_at 管还跟多久，不动
+                sets, values = "checked_at = ?", [now_iso()]
+                if "custom" in listing and "custom" not in found["payload"]:
+                    sets, values = f"{sets}, payload_json = ?", [*values, dumps(listing)]
                 with ctx.db.tx() as conn:
                     conn.execute(
-                        "UPDATE mooya_listings SET checked_at = ? WHERE asset_id = ? AND store_key = ?",
-                        (now_iso(), found["asset_id"], found["store_key"]),
+                        f"UPDATE mooya_listings SET {sets} WHERE asset_id = ? AND store_key = ?",
+                        (*values, found["asset_id"], found["store_key"]),
                     )
             _apply(ctx, row, listing, out, touched)
     with ctx.db.tx() as conn:
