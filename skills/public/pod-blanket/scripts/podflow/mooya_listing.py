@@ -12,6 +12,9 @@
   各环节时间、等待原因 / 品牌 / 出错原因一起写；mooya 写的标题记进本机（「选中的款」的上架标题照旧）。
   查到已上架走 `temu._listed`（上架状态、下载确认、归档照旧）；底账由 mooya 记，这里拉（listed_table.pull）。
 - 轨迹（`events`）：mooya 每一步按 id 增量拉进 trace_events（stage = mooya），`podctl asset --timeline` 看得到。
+- 定制款（2026-12-24，feature-plans/pod-custom-listing）：交单带上选款时人标的「是不是定制款」（custom_marks，开着
+  temu.custom.auto 时还有程序猜的）；交了以后人又在候选表标 / 撤回的，还没建箱就转 mooya 的 custom 动作（`reconcile_custom`）。
+  mooya 停在「定制款」失败的那批不自动放，`release_custom` 按批放（`podctl temu custom release`）。
 - 暂停以本机 listing_holds 为准：每轮对一下 mooya 的 held，不一样就 hold / release。取消（还没建箱）转 mooya 的 cancel。
 - 改标题（`plan_title` / `process_titles`）：没交的提交时带上；排队 / 待建箱 / 在箱 / 没上成的转 mooya 的 title 动作
   （在箱的 mooya 存回采集箱）；已上架的走 mooya 底账的改标题（mooya 接 Temu 接口，没接上记「要人去 Temu 后台改」）。
@@ -26,7 +29,7 @@ from __future__ import annotations
 import datetime as dt
 from typing import Any
 
-from . import labels, lease, mooya, rug, stores, temu, temu_assets, temu_title, trace
+from . import custom_marks, labels, lease, mooya, rug, stores, temu, temu_assets, temu_title, trace
 from .context import Ctx
 from .db import log_event
 from .stages.common import StageError
@@ -36,6 +39,14 @@ ENGINE_LOCAL = "local"
 ENGINE_MOOYA = "mooya"
 EVENTS_META_KEY = "mooya_listing.events_after"
 POLLED_META_KEY = "mooya_listing.polled_at"
+# 转 custom 动作被 mooya 退回的（人写的标题和判定对不上…）：{上架单号: 签名}，判定和那一单都没变时不反复试
+CUSTOM_REFUSED_META_KEY = "mooya_listing.custom_refused"
+# mooya 的 error_kind：判成定制款、店没开定制发布 / 预填和写标题的模型判得不一致，等人定
+KIND_CUSTOM = "custom"
+KIND_CUSTOM_REVIEW = "custom_review"
+CUSTOM_REVIEW_TEXT = (
+    "定制待确认：在候选表这一行勾「定制款」或「不是定制」（表里没有这两列的，在 POD 对话里说「IMG… 是定制款」或「IMG… 不是定制」）"
+)
 # mooya 上架单状态 → store_listings 的状态
 STATE_MAP = {
     "queued": temu.STATE_QUEUED,
@@ -177,6 +188,8 @@ def blocker(ctx: Ctx, row: dict[str, Any]) -> str | None:
         return reason
     found = payload(ctx, row)
     state = found.get("state")
+    if found.get("errorKind") == KIND_CUSTOM_REVIEW and state == "titled":
+        return CUSTOM_REVIEW_TEXT
     if state in QUEUE_TEXT:
         extra = found.get("lastError") if state != "failed" else None
         return QUEUE_TEXT[state] + (f"（{extra}）" if extra else "")
@@ -245,6 +258,7 @@ def _body(ctx: Ctx, row: dict[str, Any], current: dict[str, Any]) -> dict[str, A
         "actor": row.get("confirmed_by") or temu.BY_AUTO,
     }
     body.update(_title_fields(ctx, row["asset_id"]))
+    body.update(custom_marks.submit_fields(ctx, row["asset_id"]))
     return body
 
 
@@ -384,6 +398,8 @@ def _times(listing: dict[str, Any]) -> dict[str, Any]:
 
 def _note(listing: dict[str, Any]) -> str | None:
     state = listing.get("state")
+    if state == "titled" and listing.get("errorKind") == KIND_CUSTOM_REVIEW:
+        return CUSTOM_REVIEW_TEXT
     if state in QUEUE_TEXT:
         return listing.get("lastError") or None
     if state == "failed":
@@ -645,6 +661,144 @@ def reconcile_holds(
         )
 
 
+def _row_of(ctx: Ctx, found: dict[str, Any]) -> dict[str, Any] | None:
+    return next(
+        (r for r in stores.rows(ctx, asset_ids=[found["asset_id"]], active=False) if r["store_key"] == found["store_key"]),
+        None,
+    )
+
+
+def _custom_signature(body: dict[str, Any], found: dict[str, Any]) -> str:
+    return dumps({"body": body, "at": found["payload"].get("updatedAt")})
+
+
+def _custom_changes(ctx: Ctx, founds: list[dict[str, Any]]) -> list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]:
+    """还没建箱、定制判定和本机不一样的单：[(对照, 本机判定, custom 动作的参数)]。mooya 还没上这个动作的（载荷没有 custom）不算；
+    没上成的只认人标的（程序猜的不自动放积压）；上次被退回、之后两边都没变的不再试。"""
+    open_ = [
+        m
+        for m in founds
+        if m.get("state") not in REMOTE_DONE
+        and isinstance(m["payload"].get("custom"), dict)
+        and (m["payload"].get("actions") or {}).get("custom")
+    ]
+    if not open_:
+        return []
+    wanted = custom_marks.for_listings(ctx, [m["asset_id"] for m in open_])
+    refused = loads(ctx.db.get_meta(CUSTOM_REFUSED_META_KEY), {}) or {}
+    auto = custom_marks.auto(ctx)
+    out = []
+    for found in open_:
+        mark = wanted[found["asset_id"]]
+        body = custom_marks.change(mark, found["payload"]["custom"], prefill=auto and found.get("state") != "failed")
+        if body and refused.get(str(found["listing_id"])) != _custom_signature(body, found):
+            out.append((found, mark, body))
+    return out
+
+
+def reconcile_custom(ctx: Ctx, api: mooya.Client, out: dict[str, Any], touched: set[str]) -> None:
+    """人在候选表标了 / 撤回了是不是定制款（开着 auto 时还有程序猜的）：和 mooya 那一单不一样、还没建箱的转 custom 动作，
+    停在「定制款」失败、等确认的跟着往下走。mooya 退回的记下原因，两边没变之前不反复试。"""
+    for found, mark, body in _custom_changes(ctx, mappings(ctx)):
+        _custom_action(ctx, api, found, body, mark.get("human_by") or temu.BY_AUTO, "选款时标的定制判定", out, touched)
+
+
+def _custom_action(
+    ctx: Ctx,
+    api: mooya.Client,
+    found: dict[str, Any],
+    body: dict[str, Any],
+    actor: str,
+    reason: str,
+    out: dict[str, Any],
+    touched: set[str],
+) -> bool:
+    code = found["payload"].get("code") or found["asset_id"]
+    try:
+        listing = api.temu_action(int(found["listing_id"]), "custom", actor=actor, reason=reason, **body)
+    except mooya.MooyaError as exc:
+        if exc.status not in (400, 409):
+            raise
+        refused = loads(ctx.db.get_meta(CUSTOM_REFUSED_META_KEY), {}) or {}
+        refused[str(found["listing_id"])] = _custom_signature(body, found)
+        with ctx.db.tx() as conn:
+            ctx.db.set_meta(conn, CUSTOM_REFUSED_META_KEY, dumps(refused))
+        out["errors"].append(f"{code} 定制判定没改成：{'；'.join(exc.problems[:3]) or exc}"[:300])
+        return False
+    out.setdefault("custom", []).append({"code": code, **body})
+    row = _row_of(ctx, found)
+    if row is not None:
+        _save_mapping(ctx, row, found["client"], listing)
+        _apply(ctx, row, listing, out, touched)
+    return True
+
+
+def custom_backlog(ctx: Ctx, *, store_key: str | None = None) -> list[dict[str, Any]]:
+    """停在「定制款」失败的单（店没开定制发布时判成定制的），按上架单号排：[{asset_id, store, code, listing_id, human}]。"""
+    founds = [
+        m
+        for m in mappings(ctx)
+        if m.get("state") == "failed"
+        and m["payload"].get("errorKind") == KIND_CUSTOM
+        and (store_key is None or m["store_key"] == store_key)
+    ]
+    wanted = custom_marks.for_listings(ctx, [m["asset_id"] for m in founds]) if founds else {}
+    return [
+        {
+            "asset_id": m["asset_id"],
+            "store": m["store_key"],
+            "code": m["payload"].get("code"),
+            "listing_id": m["listing_id"],
+            "human": wanted[m["asset_id"]].get("human"),
+        }
+        for m in founds
+    ]
+
+
+def release_custom(
+    ctx: Ctx, *, store_key: str, limit: int | None = None, codes: list[str] | None = None, by: str, dry_run: bool = False
+) -> dict[str, Any]:
+    """把一家店停在「定制款」失败的放一批（店在 mooya 开了定制发布之后）：标过的按标的走，没标的 mooya 会停在「定制待确认」等人定
+    （开着 auto 时带上程序猜的）。codes 只放这几款；limit 最多几款（先交的先放）。每款都要人在妙手打开「定制品」，一次别放太多。"""
+    todo = [b for b in custom_backlog(ctx, store_key=store_key) if codes is None or b["code"] in set(codes)]
+    if limit is not None:
+        todo = todo[: max(0, limit)]
+    out: dict[str, Any] = {k: [] for k in ("released", "listed", "boxed", "published", "failed", "errors")}
+    if dry_run or not todo:
+        return {"released": [], "dry_run": dry_run, "todo": todo}
+    touched: set[str] = set()
+    wanted = custom_marks.for_listings(ctx, [b["asset_id"] for b in todo])
+    with mooya.Client(ctx, client=client_name(ctx)) as api:
+        for item in todo:
+            found = mapping(ctx, item["asset_id"], item["store"])
+            if found is None:
+                continue
+            mark = wanted[item["asset_id"]]
+            remote = found["payload"].get("custom") or {}
+            body = custom_marks.change(mark, remote, prefill=custom_marks.auto(ctx))
+            if body:
+                done = _custom_action(ctx, api, found, body, by, "放积压的定制款", out, touched)
+            else:
+                try:
+                    listing = api.temu_action(int(found["listing_id"]), "retry", actor=by, reason="放积压的定制款")
+                except mooya.MooyaError as exc:
+                    if exc.status not in (400, 409):
+                        raise
+                    out["errors"].append(f"{item['code']} 没放成：{exc}"[:300])
+                    continue
+                row = _row_of(ctx, found)
+                if row is not None:
+                    _save_mapping(ctx, row, found["client"], listing)
+                    _apply(ctx, row, listing, out, touched)
+                done = True
+            if done:
+                out["released"].append(item["code"])
+    if touched:
+        temu.write_now(ctx, sorted(touched))
+        temu.kick(ctx)
+    return {k: v for k, v in out.items() if v or k == "released"}
+
+
 def cancel(ctx: Ctx, row: dict[str, Any], *, by: str) -> bool:
     """取消确认（还没进妙手的）：交给了 mooya 的先在 mooya 取消。取消不了（已经建箱）返回 False。"""
     found = mapping(ctx, row["asset_id"], row["store_key"])
@@ -830,6 +984,8 @@ def has_work(ctx: Ctx) -> bool:
             and found.get("state") not in REMOTE_DONE
         ):
             return True
+    if _custom_changes(ctx, list(known.values())):
+        return True
     if any(
         i["state"] == title_sync.STATE_PENDING
         and i.get("target") in ("mooya", "listed")
@@ -844,7 +1000,7 @@ def has_work(ctx: Ctx) -> bool:
 
 
 def sync(ctx: Ctx) -> dict[str, Any]:
-    """mooya 模式的一轮：程序确认 → 交 mooya / 重试 → 对暂停 → 跟进状态 → 交标题 → 拉轨迹，最后写表。"""
+    """mooya 模式的一轮：程序确认 → 交 mooya / 重试 → 对暂停 → 对定制判定 → 跟进状态 → 交标题 → 拉轨迹，最后写表。"""
     from . import listed_table  # 已上架的款依赖本模块，放到用时再导入
 
     if not lease.take(ctx, temu.LEASE_KEY, temu.LEASE_SECONDS):
@@ -869,6 +1025,7 @@ def sync(ctx: Ctx) -> dict[str, Any]:
             with mooya.Client(ctx, client=client_name(ctx)) as api:
                 submit(ctx, api, out, touched)
                 reconcile_holds(ctx, api, out, touched)
+                reconcile_custom(ctx, api, out, touched)
                 poll(ctx, api, out, touched)
                 process_titles(ctx, api, out, touched)
                 recorded = events(ctx, api)
@@ -1180,7 +1337,7 @@ def doctor_checks(ctx: Ctx) -> list[dict[str, Any]]:
             problems.append(
                 f"{store_.column} 在 mooya 交付工作台也能点上架（rules_json.ui 要关）"
             )
-    return [
+    checks = [
         {
             "check": "Temu 上架引擎（mooya）",
             "ok": not problems,
@@ -1189,3 +1346,18 @@ def doctor_checks(ctx: Ctx) -> list[dict[str, Any]]:
             or f"交 mooya 上架（客户端 {client_name(ctx)}），店铺配置两边一致",
         }
     ]
+    if custom_marks.enabled(ctx):
+        known = [found[s.key] for s in stores.all_stores(ctx) if s.key in found]
+        ready = all("customPublish" in spec for spec in known)
+        on = [str(spec.get("column") or spec.get("key")) for spec in known if spec.get("customPublish")]
+        checks.append(
+            {
+                "check": "定制款按定制发布",
+                "ok": ready,
+                "level": "ok" if ready else "warn",
+                "detail": (f"mooya 开着的店：{'、'.join(on)}" if on else "mooya 还没给哪家店开，判成定制款的照旧停在失败")
+                if ready
+                else "mooya 还没上定制发布那一版：选款时标的先记着，交不过去",
+            }
+        )
+    return checks
