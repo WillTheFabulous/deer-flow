@@ -197,7 +197,7 @@ def sales_brief(ctx: Ctx, item: dict[str, Any]) -> str:
 def _pack_line(code: str, pack: dict[str, Any] | None, *, rug_code: bool = False) -> str:
     state = (pack or {}).get("state")
     if rug_code or state == size_packs.SKIPPED:
-        return f"- 规格图：{size_packs.RUG_REASON}"
+        return f"- 规格图：{size_packs.RUG_REASON if rug_code else (pack or {}).get('last_error') or size_packs.RUG_REASON}"
     if state == "ok":
         return f"- 规格图：{size_packs.method_text(pack)}"
     if state in size_packs.PENDING_STATES:

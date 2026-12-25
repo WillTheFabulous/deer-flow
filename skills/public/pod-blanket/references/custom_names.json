@@ -1,0 +1,56 @@
+{
+  "说明": "定制款预填（podflow/custom_marks.py，2026-12-24）用的词表，全部小写。people / pets 是常见英文人名、宠物名；ambiguous 是名字表里也当普通词用的（季节、动物、作物、星座以外的常用词），单独出现不算名字；fill 是和名字连着写、去掉以后再看的词（Team Mia、Happy Birthday Lily）；kin 是称谓，不当名字。改了词表要把 custom_marks.PREFILL_VERSION 加 1，并重新回测（feature-plans/pod-custom-listing）。",
+  "people": [
+    "aaron", "abby", "abigail", "adam", "addison", "adrian", "aiden", "alex", "alexa", "alexander", "alfie", "alice",
+    "allison", "alyssa", "amanda", "amelia", "amy", "andrew", "angela", "anna", "annie", "anthony", "archie", "aria",
+    "ariana", "arthur", "asher", "ashley", "aubrey", "audrey", "aurora", "austin", "autumn", "ava", "avery", "axel",
+    "beau", "bella", "ben", "benjamin", "bennett", "betty", "billy", "bobby", "brandon", "brian", "brianna",
+    "brielle", "brooklyn", "brooks", "caleb", "cameron", "camila", "carlos", "caroline", "carter", "charles",
+    "charlie", "charlotte", "chloe", "christopher", "claire", "clara", "coco", "colton", "connor", "cooper", "cora",
+    "daniel", "david", "declan", "delilah", "dennis", "diego", "dominic", "donna", "douglas", "dylan", "easton",
+    "edward", "eleanor", "elena", "eli", "eliana", "elijah", "elizabeth", "ella", "ellie", "elly", "elsie", "emilia",
+    "emily", "emma", "eric", "ethan", "eva", "evan", "evelyn", "everett", "everly", "ezra", "felix", "finn",
+    "florence", "freddie", "freya", "gabriel", "gabriella", "gary", "george", "gianna", "gracie", "grayson",
+    "gregory", "hailey", "hannah", "harper", "harry", "hazel", "heidi", "henry", "hudson", "hugo", "hunter", "isaac",
+    "isabella", "isabelle", "isaiah", "isla", "ivan", "ivy", "jace", "jack", "jackson", "jacob", "jake", "james",
+    "jasmine", "jason", "jaxon", "jayden", "jeffrey", "jennifer", "jenny", "jerry", "jessica", "john", "jonathan",
+    "jordan", "jose", "joseph", "josephine", "joshua", "juan", "julia", "julian", "justin", "kai", "karen", "kate",
+    "katherine", "katie", "kayla", "kaylee", "kennedy", "kevin", "kim", "kimberly", "kinsley", "kyle", "kylie",
+    "landon", "larry", "laura", "lauren", "layla", "leah", "leo", "levi", "liam", "lillian", "lily", "lincoln",
+    "linda", "lisa", "logan", "lola", "lucas", "lucia", "lucy", "luis", "luke", "luna", "lydia", "madelyn",
+    "madison", "maggie", "margaret", "maria", "mark", "martha", "mary", "mason", "mateo", "matilda", "matthew",
+    "max", "maya", "mayson", "megan", "melissa", "mia", "micah", "michael", "michelle", "miguel", "mila", "milo",
+    "molly", "nancy", "naomi", "natalie", "nathan", "nicholas", "nicole", "nina", "noah", "nora", "olive", "oliver",
+    "olivia", "oscar", "otto", "owen", "paisley", "parker", "patrick", "paul", "peggy", "penelope", "peter",
+    "peyton", "piper", "poppy", "quinn", "rachel", "rebecca", "richard", "riley", "robert", "roman", "ronald",
+    "rosie", "ruby", "ryan", "sadie", "sally", "sam", "samantha", "samuel", "sandra", "sarah", "savannah",
+    "scarlett", "scott", "sebastian", "sienna", "silas", "simon", "skylar", "sofia", "sophia", "sophie", "stella",
+    "stephen", "steven", "susan", "tacey", "tara", "tecy", "teddy", "theo", "theodore", "thomas", "timothy", "tina",
+    "toby", "tommy", "tyler", "valentina", "victoria", "waylon", "wendy", "wesley", "weston", "william", "willow",
+    "wyatt", "xavier", "yuki", "zachary", "zack", "zak", "zoe", "zoey"
+  ],
+  "pets": [
+    "apollo", "bailey", "bentley", "biscuit", "boots", "bruno", "buddy", "cleo", "cookie", "daisy", "duke", "gizmo",
+    "gus", "hank", "koda", "louie", "marley", "mittens", "mochi", "moose", "murphy", "nala", "ollie", "oreo",
+    "peanut", "penny", "pepper", "princess", "rocky", "roxy", "rusty", "sasha", "scout", "shadow", "simba", "smokey",
+    "socks", "teddy", "thor", "tiger", "tigger", "tucker", "whiskers", "winston", "zelda", "zeus", "ziggy"
+  ],
+  "ambiguous": [
+    "apollo", "aurora", "austin", "autumn", "axel", "beau", "bella", "biscuit", "boots", "brooklyn", "brooks",
+    "buddy", "carter", "coco", "cookie", "cooper", "daisy", "duke", "easton", "hunter", "ivy", "jackson", "jordan",
+    "kai", "lincoln", "luna", "madison", "mark", "mason", "max", "maya", "mittens", "mochi", "moose", "olive",
+    "oreo", "parker", "peanut", "penny", "pepper", "princess", "rocky", "roman", "ruby", "rusty", "savannah",
+    "scout", "shadow", "smokey", "socks", "stella", "thor", "tiger", "victoria", "weston", "whiskers", "willow",
+    "zeus"
+  ],
+  "fill": [
+    "and", "birthday", "blanket", "christmas", "dear", "est", "family", "for", "friends", "from", "happy", "i", "im",
+    "is", "it", "little", "love", "m", "merry", "miss", "mr", "mrs", "my", "room", "s", "since", "sweet", "team",
+    "the", "to", "with"
+  ],
+  "kin": [
+    "baby", "brother", "dad", "daughter", "friend", "friends", "granddaughter", "grandma", "grandpa", "grandson",
+    "husband", "kitty", "mama", "mom", "mum", "nana", "nurse", "papa", "partner", "puppy", "rookie", "sister", "son",
+    "teacher", "wife"
+  ]
+}

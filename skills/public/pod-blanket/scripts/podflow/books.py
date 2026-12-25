@@ -1180,6 +1180,10 @@ def ensure_book(
         from . import rug_tables  # 地毯表依赖本模块，放到用时再导入
 
         rug_tables.mark_mirrored(ctx, templates["candidate"]["table_id"])
+    from . import custom_marks  # 同上
+
+    # 模板表格的「候选表模板」有定制那三列的，这本里的那张也有
+    custom_marks.inherit(ctx, tpl["tables"]["candidate"].get("table_id"), templates["candidate"]["table_id"])
     subscribe(ctx, api, found)
     lock_book_templates(ctx, api, found)
     grant_share_edit(ctx, api, book(ctx, bid) or found)
@@ -2255,6 +2259,12 @@ def prepare(ctx: Ctx, api: feishu.Client, errors: list[dict[str, str]]) -> dict[
     mirrored = rug_tables.mirror_templates(ctx, api, errors)
     if mirrored:
         out["rug_mirror_templates"] = mirrored
+    # 开着定制标记时「候选表模板」补上「定制提示」「定制款」「不是定制」（只给之后复制的表）
+    from . import custom_marks  # 同上
+
+    customized = custom_marks.upgrade_templates(ctx, api, errors)
+    if customized:
+        out["custom_mark_templates"] = customized
     # 「选中的款模板」也一样（新的一天从它复制「选中的款」）
     selected = upgrade_selected_templates(ctx, api, errors)
     if selected:
@@ -2333,6 +2343,10 @@ def has_work(ctx: Ctx) -> bool:
     from . import rug_tables  # 地毯表依赖本模块，放到用时再导入
 
     if rug_tables.mirror_templates_pending(ctx):
+        return True
+    from . import custom_marks  # 同上
+
+    if custom_marks.templates_pending(ctx):
         return True
     if _selected_templates(ctx):
         return True

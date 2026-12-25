@@ -32,6 +32,8 @@ from . import (
     candidates,
     cells,
     crafted,
+    custom_follow,
+    custom_marks,
     custom_orders,
     dashboard,
     derive,
@@ -53,6 +55,7 @@ from . import (
     maintenance,
     miaoshou,
     mooya,
+    mooya_listing,
     notify,
     packages,
     pattern_jpg,
@@ -1720,6 +1723,50 @@ def _crafted(ctx: Ctx, args: argparse.Namespace) -> dict[str, Any]:
     raise StageError(f"不认识的子命令 {sub}")
 
 
+def _temu_custom(ctx: Ctx, args: argparse.Namespace) -> dict[str, Any]:
+    if args.custom_cmd == "status":
+        return custom_marks.status(ctx)
+    if args.custom_cmd == "todo":
+        if args.notify:
+            return custom_follow.send(ctx)
+        return {"follow": custom_follow.enabled(ctx), **custom_follow.todo(ctx)}
+    if args.custom_cmd == "backlog":
+        store_key = stores.resolve(ctx, args.store).key if args.store else None
+        return {"backlog": mooya_listing.custom_backlog(ctx, store_key=store_key)}
+    if args.custom_cmd == "release":
+        if not mooya_listing.enabled(ctx):
+            raise StageError("上架引擎不在 mooya（temu.engine），没有积压可放")
+        if args.limit is None and not args.code:
+            raise StageError("写上放几款（--limit）或哪几款（--code）：每款都要人在妙手打开「定制品」，别一次全放")
+        return mooya_listing.release_custom(
+            ctx,
+            store_key=stores.resolve(ctx, args.store).key,
+            limit=args.limit,
+            codes=[c.strip() for raw in args.code or [] for c in raw.split(",") if c.strip()] or None,
+            by=args.by,
+            dry_run=args.dry_run,
+        )
+    if args.custom_cmd == "backtest":
+        tz = ZoneInfo(str(ctx.setting("timezone", "Asia/Shanghai")))
+
+        def moment(day: str | None) -> str | None:
+            if not day:
+                return None
+            try:
+                return iso(dt.datetime.combine(dt.date.fromisoformat(day), dt.time(), tz).astimezone(dt.UTC))
+            except ValueError as exc:
+                raise StageError(f"日期不对：{day}（应当像 2026-12-10）") from exc
+
+        out = custom_marks.backtest(ctx.db.q, since=str(moment(args.since)), until=moment(args.until), tz=tz)
+        return out if args.ids else {**out, "missed": len(out["missed"]), "extra": len(out["extra"])}
+    assets = _asset_list(args.asset_ids)
+    if not assets:
+        raise StageError("写上素材编号，如 IMG00012")
+    if args.custom_cmd == "show":
+        return {"assets": custom_marks.ensure(ctx, assets)}
+    return custom_marks.set_marks(ctx, assets, {"yes": True, "no": False, "clear": None}[args.mark], by=args.by)
+
+
 def cmd_temu(ctx: Ctx, args: argparse.Namespace) -> dict[str, Any]:
     cmd = args.temu_cmd
     if cmd == "status":
@@ -1792,6 +1839,8 @@ def cmd_temu(ctx: Ctx, args: argparse.Namespace) -> dict[str, Any]:
             # 进了采集箱暂停着的解除后接着发布
             temu.kick(ctx)
         return result
+    if cmd == "custom":
+        return _temu_custom(ctx, args)
     if cmd == "titles-sync":
         return {
             "items": title_sync.status(ctx, args.asset),
@@ -1811,6 +1860,11 @@ def cmd_temu(ctx: Ctx, args: argparse.Namespace) -> dict[str, Any]:
         if not _ASSET_RE.fullmatch(args.asset_id or ""):
             raise StageError(f"素材编号不对：{args.asset_id}（应当像 IMG00012）")
         custom = None if args.custom is None else args.custom == "yes"
+        if custom is not None and mooya_listing.enabled(ctx):
+            # 上架在 mooya：判定记成人标的，由它转给 mooya（标题对不上的 mooya 重写）；只改判定时不用先有标题
+            marked = custom_marks.set_marks(ctx, [args.asset_id], custom, by=args.by)
+            if not args.set and not args.regenerate:
+                return {"custom": marked, "title": temu_title.get(ctx, args.asset_id) or {}}
         if args.set:
             # 和表里改一样：复核、记版本，按每家店的环节同步（采集箱里的存回妙手，已上架的走 Temu 接口）；
             # 带 --custom 时标题和定制款判定一起改（先改哪个都会卡住的死锁，2026-10-30 起一起改）
@@ -1873,8 +1927,6 @@ def cmd_temu(ctx: Ctx, args: argparse.Namespace) -> dict[str, Any]:
         if sub == "sizes":
             return _listed_sizes(ctx, args)
     if cmd == "export-to-mooya":
-        from . import mooya_listing  # 搬单要读上架的很多表，用时再导入
-
         if not lease.take(ctx, temu.LEASE_KEY, temu.LEASE_SECONDS):
             raise StageError("上架后台正在跑（temu sync 持有租约），等它这一轮结束再搬")
         try:
@@ -1916,7 +1968,7 @@ def _listed_sizes(ctx: Ctx, args: argparse.Namespace) -> dict[str, Any]:
         raise StageError("一次给几个货号只能和 --deliver / --to-me 一起用（对话框里要规格图）；看、重出请一款一款来")
     if not codes:
         return size_packs.status(ctx)
-    code = _require_listed(ctx, codes[0])
+    code = _require_listed(ctx, codes[0], method=args.method)
     current = size_packs.get(ctx, code)
     rebuild = args.force or args.method or args.dry_run
     if current and current["state"] == "ok" and not rebuild and not args.notify:
@@ -1938,15 +1990,15 @@ def _listed_sizes(ctx: Ctx, args: argparse.Namespace) -> dict[str, Any]:
     return result
 
 
-def _require_listed(ctx: Ctx, text: str) -> str:
-    """规格图只给已上架的款做：返回货号的规范写法（不分大小写）；不在底账、是地毯款（size_packs.refusal）就报错，
-    不建 size_packs 行。"""
+def _require_listed(ctx: Ctx, text: str, *, method: str | None = None) -> str:
+    """规格图只给已上架的款做：返回货号的规范写法（不分大小写）；不在底账、是地毯款、是定制款又没指定做法
+    （size_packs.refusal）就报错，不建 size_packs 行。"""
     from . import lookup  # 认货号的写法（不分大小写）在查询模块
 
     code = lookup.resolve_code(ctx, text.strip()) or text.strip()
     if not listed_table.rows(ctx, code=code):
         raise StageError(f"{code} 不在已上架的款里：{lookup.NOT_IN_LEDGER}；进了底账才能做规格图")
-    refused = size_packs.refusal(ctx, code)
+    refused = size_packs.refusal(ctx, code, method=method)
     if refused:
         raise StageError(refused)
     return code
@@ -2383,6 +2435,29 @@ def build_parser() -> argparse.ArgumentParser:
         tmx = tms.add_parser(name, help=text)
         tmx.add_argument("asset_ids", nargs="+")
         tmx.add_argument("--by", required=True)
+    tmcu = tms.add_parser("custom", help="定制款判定：选款时标的、程序猜的（候选表「定制提示」「定制款」「不是定制」三列）")
+    tmcus = tmcu.add_subparsers(dest="custom_cmd", required=True)
+    tmcus.add_parser("status", help="开关、几张候选表有这三列、猜了 / 标了多少款")
+    tmcush = tmcus.add_parser("show", help="看这几款：程序猜的、为什么、人标的")
+    tmcush.add_argument("asset_ids", nargs="+")
+    tmcuse = tmcus.add_parser("set", help="标这几款：yes 按定制款卖 / no 不是定制 / clear 撤回（候选表里的勾一起改）")
+    tmcuse.add_argument("mark", choices=["yes", "no", "clear"])
+    tmcuse.add_argument("asset_ids", nargs="+")
+    tmcuse.add_argument("--by", required=True)
+    tmcut = tmcus.add_parser("todo", help="现在要人处理的定制款：等定是不是、等在妙手打开「定制品」、已发布还要在 Temu 填的")
+    tmcut.add_argument("--notify", action="store_true", help="现在就发一张到推送群（平时每天 temu.custom.daily_at 发一次）")
+    tmcul = tmcus.add_parser("backlog", help="停在「定制款」失败的单（店没开定制发布时判成定制的）")
+    tmcul.add_argument("--store", help="只看这家店（2店 / 店名 / key）")
+    tmcur = tmcus.add_parser("release", help="放一批停在「定制款」失败的（这家店在 mooya 开了定制发布之后）")
+    tmcur.add_argument("--store", required=True)
+    tmcur.add_argument("--limit", type=int, help="最多放几款（先交的先放）")
+    tmcur.add_argument("--code", action="append", help="只放这几款（货号），可重复写或用逗号分隔")
+    tmcur.add_argument("--by", required=True)
+    tmcur.add_argument("--dry-run", action="store_true", help="只列出要放的")
+    tmcub = tmcus.add_parser("backtest", help="拿写好标题的款回测程序猜得准不准：和写标题的模型比（只读，不记东西）")
+    tmcub.add_argument("--since", required=True, help="从哪天写标题的起（本地日期，如 2026-12-10）")
+    tmcub.add_argument("--until", help="到哪天为止（不含）")
+    tmcub.add_argument("--ids", action="store_true", help="列出漏掉的、多猜的是哪些款")
     tmts = tms.add_parser("titles-sync", help="改了的上架标题同步到哪了（每款每店）")
     tmts.add_argument("--asset", help="只看这一款")
     tmop = tms.add_parser(

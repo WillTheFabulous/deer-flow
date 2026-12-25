@@ -15,6 +15,8 @@
   `report daily` 都给它。
 - 不再发：每小时待办、人发起的事做完的一行、改图一行、失败红卡（出图 / 套图 / 上架）、异常提醒。
   `report todo` 仍可手动看待办和上架要你看的。
+- 按定制卖的款（2026-12-24，feature-plans/pod-custom-listing）：图上是示例名字，新动销卡片写明按订单出图，不带「下载图案」、
+  不发图案原图和规格图（custom_follow.code_is_custom）。
 - 地毯（2026-12-18，feature-plans/pod-rug）：地毯货号的新动销卡片照发，规格图那一行写「地毯规格图暂不支持」（size_packs 记
   skipped，不等包、不发压缩包）；`report todo` 的待挑选只算毛毯的待选，地毯的待选另起一段（有才写，链接打开候选表的「地毯待选」）。
 - 调度（`run_schedule`）：网关定时器每分钟的 `tick --auto` 调；先试着把没发完的新动销补发，再到点发报告。
@@ -987,13 +989,15 @@ def _sale_detail(ctx: Ctx, event: dict[str, Any]) -> dict[str, Any]:
     """推一款新动销要带的东西：图案原图的 JPG（pattern_jpg.file_for_row）、「下载图案」链接、所在表格（table_link）。
     「下载图案」还没签到链接的先补签一次（精作款问 mooya，一次只问这一款）；JPG 当场做好了就把链接也换成 JPG。
     哪样拿不到就空着，不挡推送。"""
-    from . import listed_table, pattern_jpg  # 已上架的款依赖本模块的上游，放到用时再导入
+    from . import custom_follow, listed_table, pattern_jpg  # 都依赖本模块的上游，放到用时再导入
 
     out: dict[str, Any] = {"pattern": None, "pattern_url": None, "no_pattern": False, "error": None, "table": None}
     rows = listed_table.rows(ctx, code=event["code"])
     if not rows:
         return out
     row = rows[0]
+    # 按定制卖的款：卡片写明按订单出图，不带「下载图案」、不发原图
+    out["custom"] = custom_follow.is_custom(row)
 
     def resign() -> None:
         nonlocal row
@@ -1075,13 +1079,13 @@ def _pack_waiting(ctx: Ctx, event: dict[str, Any], pack: dict[str, Any] | None, 
 
 
 def _pack_lines(ctx: Ctx, pack: dict[str, Any] | None) -> list[str]:
-    """卡片上规格图那一两行：做好了写拉伸还是裁切、为什么；还在做、没做成各一句；地毯货号写「地毯规格图暂不支持」；
+    """卡片上规格图那一两行：做好了写拉伸还是裁切、为什么；还在做、没做成各一句；地毯货号、定制款写不做的原因；
     没开、没有图案不写。"""
     from . import size_packs  # 同上
 
     state = (pack or {}).get("state")
     if state == size_packs.SKIPPED:
-        return [f"- {size_packs.RUG_REASON}"]
+        return [f"- {(pack or {}).get('last_error') or size_packs.RUG_REASON}"]
     if pack is None or state == "none":
         return []
     if state == "ok":
@@ -1101,21 +1105,26 @@ def _first_sale_card(
     ctx: Ctx, event: dict[str, Any], detail: dict[str, Any], pack: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     """一款新动销一张卡：店、首单、动销天数、件数，所在表格，图案缩略图，规格图怎么做的；
-    按钮「下载图案」「规格图案」「打开表格」「打开工作台」。"""
+    按钮「下载图案」「规格图案」「打开表格」「打开工作台」。按定制卖的款换成一句「按订单出图」，不带前两个按钮。"""
+    from . import custom_follow  # 定制款的跟进依赖本模块的上游，用时再导入
+
     lines = [_first_line(ctx, event)]
     table = detail.get("table")
     if table:
         lines.append(f"- 所在表格：{table[0]}")
     pattern = detail.get("pattern")
-    if pattern and not _file_fits(pattern):
+    if detail.get("custom"):
+        lines.append(f"- {custom_follow.PRINT_NOTE}")
+    elif pattern and not _file_fits(pattern):
         lines.append(f"- 图案原图 {_size_text(pattern['bytes'])}，超过飞书文件上限不直接发，点「下载图案」下载")
     elif not pattern and detail.get("no_pattern"):
         lines.append("- 这款对不上图案管线任务（回填的老款），没有图案")
     elif not pattern:
         lines.append("- 图案还没拿到，拿到后单独发原图")
-    lines += _pack_lines(ctx, pack)
+    if not detail.get("custom"):
+        lines += _pack_lines(ctx, pack)
     links = []
-    if detail.get("pattern_url"):
+    if detail.get("pattern_url") and not detail.get("custom"):
         links.append(("下载图案", detail["pattern_url"], "primary"))
     if pack and pack.get("state") == "ok" and pack.get("url"):
         links.append(("规格图案", pack["url"], "default"))
@@ -1137,7 +1146,8 @@ def _pack_card(ctx: Ctx, event: dict[str, Any], pack: dict[str, Any]) -> dict[st
     who = _who(event["code"], event.get("store") or "")
     ok = pack.get("state") == "ok"
     if pack.get("state") == size_packs.SKIPPED:
-        lines = [f"- {who} 是地毯款：{size_packs.RUG_REASON}"]
+        reason = pack.get("last_error") or size_packs.RUG_REASON
+        lines = [f"- {who} 是地毯款：{reason}" if reason == size_packs.RUG_REASON else f"- {who}：{reason}"]
     else:
         lines = [f"- {who} 的规格图{'做好了' if ok else '没做成'}", *_pack_lines(ctx, pack)]
     if pack.get("state") == "none":
@@ -1156,6 +1166,9 @@ def _pattern_payload(ctx: Ctx, event: dict[str, Any], detail: dict[str, Any]) ->
     keys = event.setdefault("keys", {})
     if keys.get("file"):
         return {"key": keys["file"]}
+    if detail.get("custom"):
+        # 图上是示例名字，照着印就错了：只发卡片
+        return {"done": "custom"}
     pattern = detail.get("pattern")
     if pattern is None:
         if detail.get("no_pattern"):

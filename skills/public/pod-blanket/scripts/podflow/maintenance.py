@@ -1172,6 +1172,7 @@ def purge_old(
         _delete_in(conn, "listing_marks", "asset_id", plan["assets"])
         _delete_in(conn, "selection_reasons", "asset_id", plan["assets"])
         _delete_in(conn, "selection_options", "asset_id", plan["assets"])
+        _delete_in(conn, "custom_marks", "asset_id", plan["assets"])
         _delete_in(conn, "selected_downloads", "asset_id", plan["assets"])
         _delete_in(conn, "selected_rows", "asset_id", plan["assets"])
         _delete_in(conn, "candidate_rows", "asset_id", plan["assets"])

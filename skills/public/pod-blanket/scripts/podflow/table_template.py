@@ -24,7 +24,7 @@ from typing import Any
 
 import httpx
 
-from . import candidate_stores, candidates, feishu, feishu_table, packages, store, views
+from . import candidate_stores, candidates, custom_marks, feishu, feishu_table, packages, store, views
 from .context import Ctx
 from .db import log_event
 from .util import dumps, loads, now_iso, parse_iso, utcnow
@@ -67,7 +67,7 @@ def _store_columns(ctx: Ctx) -> list[str]:
 
 def behind(ctx: Ctx, meta: dict[str, Any]) -> list[str]:
     """模板还没跟上当前版本的地方：fields（列）/ package（「套图交付包」列）/ stores（店铺列和「货号」）/
-    views（默认视图）。"""
+    custom（定制那三列，custom_marks）/ views（默认视图）。"""
     out = []
     if int(meta.get("fields_version") or 0) < candidates.FIELDS_VERSION:
         out.append("fields")
@@ -75,6 +75,8 @@ def behind(ctx: Ctx, meta: dict[str, Any]) -> list[str]:
         out.append("package")
     if not set(_store_columns(ctx)) <= set(meta.get("stores") or []):
         out.append("stores")
+    if custom_marks.enabled(ctx) and not custom_marks.has_columns(ctx, meta.get("table_id")):
+        out.append("custom")
     if (
         views.enabled(ctx)
         and int(meta.get("views_version") or 0) < candidates.VIEWS_VERSION
@@ -231,8 +233,10 @@ def ensure(
             meta["package"] = True
         if "stores" in upgraded:
             meta["stores"] = _add_store_columns(ctx, api, info, meta["table_id"])
-        # 店铺列变了，默认视图的列先后也跟着变
-        if "views" in upgraded or "stores" in upgraded:
+        if "custom" in upgraded:
+            custom_marks.add_columns(ctx, api, info, meta["table_id"])
+        # 店铺列、定制那三列变了，默认视图的列先后也跟着变
+        if {"views", "stores", "custom"} & set(upgraded):
             view_set = candidates.default_views(ctx, api, info, meta["table_id"])
             if not view_set:
                 raise KeyError("模板表的默认视图没建成")

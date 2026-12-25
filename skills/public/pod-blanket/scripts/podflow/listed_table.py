@@ -32,6 +32,8 @@
   店铺选项和视图照旧按店自动建。开着 rug.enabled 时多一列「品类」（程序列，`category_of`：按店铺——本机配的店看它的 category，
   底账里别的客户端的店看 mooya 报的，认不出空着；精作款的表不加）。人在这里改地毯款的标题不跑本机的毛毯标题规则，原样交 mooya
   复核（`_title_to_mooya`）。
+- 2026-12-24 定制款（feature-plans/pod-custom-listing，custom_follow.py）：开着 temu.custom.follow 时，有定制款的表多一列「定制进度」
+  （人改的单选，程序只在第一次写「待填定制信息」），不进程序列的哈希。
 """
 
 from __future__ import annotations
@@ -1651,12 +1653,13 @@ def _behind(ctx: Ctx, item: dict[str, Any]) -> bool:
 
 
 def has_work(ctx: Ctx) -> bool:
-    from . import crafted, size_packs  # 精作款、规格图案依赖本模块，用时再导入
+    from . import crafted, custom_follow, size_packs  # 精作款、定制款跟进、规格图案依赖本模块，用时再导入
 
     if not enabled(ctx) or not feishu_table.base(ctx):
         return False
     return (
         bool(_pending(ctx))
+        or custom_follow.progress_due(ctx)
         or crafted.has_work(ctx)
         or bool(_patterns_due(ctx))
         or size_packs.links_due(ctx)
@@ -1687,9 +1690,14 @@ def sync_table(
     # 「下载图案」「规格图案」的链接先补 / 续签好，下面按程序列的哈希一起写
     patterns = refresh_patterns(ctx)
     size_links = size_packs.refresh_links(ctx)
+    from . import custom_follow  # 定制款的跟进依赖本模块，用时再导入
+
     pending = _pending(ctx)
     if not pending:
         done = {"crafted": prepared} if prepared else {}
+        progress = custom_follow.sync_progress(ctx, api, errors)
+        if progress:
+            done["custom_progress"] = progress
         if size_links:
             done["size_links"] = size_links
         return {**done, "patterns": patterns} if patterns else done
@@ -1737,6 +1745,10 @@ def sync_table(
         out["updated"] += part.get("updated", 0)
         if part.get("error"):
             out["error"] = part["error"]
+    # 按定制卖的款：行都写好了，补「定制进度」列、写初始进度
+    progress = custom_follow.sync_progress(ctx, api, errors)
+    if progress:
+        out["custom_progress"] = progress
     return out
 
 
@@ -1995,9 +2007,11 @@ def _read_place(
     meta: dict[str, Any],
     items: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    from . import cells as cellmod, title_sync  # 都依赖本模块之外的很多表，用时再导入
+    from . import cells as cellmod, custom_follow, title_sync  # 都依赖本模块之外的很多表，用时再导入
 
     records = cellmod.read_table(api, info, meta["table_id"])
+    if meta.get("custom_field"):
+        custom_follow.read_progress(ctx, items, records)
     changed: list[str] = []
     restore: list[str] = []
     rewrite: list[str] = []
@@ -2094,7 +2108,7 @@ def _read_place(
         table_id=meta["table_id"],
         records=records,
         refs=refs,
-        ignore=(F_THUMB, F_PACKAGE, F_PATTERN, F_SIZES, F_TITLE_SYNC),
+        ignore=(F_THUMB, F_PACKAGE, F_PATTERN, F_SIZES, F_TITLE_SYNC, custom_follow.F_PROGRESS),
         program=program,
         revert=set(program_names) - {F_TITLE},
         full=True,

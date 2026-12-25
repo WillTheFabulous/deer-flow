@@ -422,7 +422,8 @@ class Client:
         return self._request("GET", f"/temu/listings/{int(listing_id)}").json()["listing"]
 
     def temu_action(self, listing_id: int, action: str, **body: Any) -> dict[str, Any]:
-        """hold / release / cancel / retry / title（title=…, is_custom=…）；做不了抛 MooyaError(status=409)。"""
+        """hold / release / cancel / retry / title（title=…, is_custom=…）/ custom（is_custom=… 人定的，clear=True 撤回，
+        prefill=… 程序猜的）；做不了抛 MooyaError(status=409)。"""
         return self._request(
             "POST", f"/temu/listings/{int(listing_id)}/actions", json={"action": action, **body}
         ).json()["listing"]
