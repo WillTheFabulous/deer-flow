@@ -301,6 +301,70 @@ def test_daily_card_is_off_by_default_and_retries_when_it_fails(home, fake, seed
     assert out[0]["error"] == "飞书不通" and "custom_day" not in state
 
 
+# ---------------------------------------------------------------- 上线前就停在「定制款」失败的老单
+
+
+def _aged(ctx, asset_id: str, *, days: float, checked_hours: float) -> None:
+    """把本机记着的那一单改成 days 天前没上成、checked_hours 小时前问过 mooya；到点再轮询。"""
+    with ctx.db.tx() as conn:
+        conn.execute(
+            "UPDATE mooya_listings SET updated_at = ?, checked_at = ? WHERE asset_id = ?",
+            (iso(utcnow() - dt.timedelta(days=days)), iso(utcnow() - dt.timedelta(hours=checked_hours)), asset_id),
+        )
+        ctx.db.set_meta(conn, mooya_listing.POLLED_META_KEY, iso(utcnow() - dt.timedelta(hours=1)))
+
+
+def _failed(home, fake, seed_image, kind: str):
+    ctx, asset_id, listing_id = _submitted(home, fake, seed_image)
+    fake.temu_listing(listing_id, state="failed", errorKind=kind, lastError="没上成")
+    _round(ctx)
+    assert stores.rows(ctx, asset_ids=[asset_id])[0]["state"] == temu.STATE_FAILED
+    return ctx, asset_id, listing_id
+
+
+def test_old_custom_failure_still_follows_what_people_list_by_hand(home, fake, seed_image) -> None:
+    ctx, asset_id, listing_id = _failed(home, fake, seed_image, "custom")
+    # 人在妙手手工上掉、mooya 认领了：没上成早过了 7 天，也要跟上
+    custom = {**fake.temu_listings[listing_id]["custom"], "manual": True}
+    fake.temu_listing(listing_id, state="published", errorKind=None, lastError=None, custom=custom, publishedAt=iso(utcnow()))
+    # 刚问过的先不问
+    _aged(ctx, asset_id, days=20, checked_hours=1)
+    _round(ctx)
+    assert mooya_listing.mapping(ctx, asset_id, "s3")["state"] == "failed"
+    _aged(ctx, asset_id, days=20, checked_hours=mooya_listing.CUSTOM_RECHECK_HOURS + 1)
+    _round(ctx)
+    assert mooya_listing.mapping(ctx, asset_id, "s3")["state"] == "published"
+    assert stores.rows(ctx, asset_ids=[asset_id])[0]["state"] == temu.STATE_LISTED
+    assert mooya_listing.custom_backlog(ctx) == []
+
+
+def test_other_old_failures_are_still_dropped(home, fake, seed_image) -> None:
+    ctx, asset_id, listing_id = _failed(home, fake, seed_image, "title")
+    fake.temu_listing(listing_id, state="published", errorKind=None, lastError=None)
+    _aged(ctx, asset_id, days=20, checked_hours=100)
+    _round(ctx)
+    assert mooya_listing.mapping(ctx, asset_id, "s3")["state"] == "failed"
+
+
+def test_records_from_before_the_upgrade_pick_up_the_custom_field(home, fake, seed_image) -> None:
+    ctx, asset_id, listing_id = _failed(home, fake, seed_image, "custom")
+    # 上线前存下的：没有 custom 字段；那一单在 mooya 一直没变过（updatedAt 不动）
+    old = mooya_listing.mapping(ctx, asset_id, "s3")["payload"]
+    old.pop("custom")
+    with ctx.db.tx() as conn:
+        conn.execute("UPDATE mooya_listings SET payload_json = ? WHERE asset_id = ?", (dumps(old), asset_id))
+    _aged(ctx, asset_id, days=20, checked_hours=100)
+    before = mooya_listing.mapping(ctx, asset_id, "s3")["updated_at"]
+    custom_marks.decide(ctx, asset_id, True, by=BY, source="table")
+    _round(ctx)
+    found = mooya_listing.mapping(ctx, asset_id, "s3")
+    # 补进来了；还跟多久由 updated_at 管，不能因为补字段又从头跟 7 天
+    assert isinstance(found["payload"].get("custom"), dict) and found["updated_at"] == before
+    # 人标的这才转得过去
+    _round(ctx)
+    assert [a["is_custom"] for a in _actions(fake)] == [True]
+
+
 # ---------------------------------------------------------------- 「定制进度」
 
 

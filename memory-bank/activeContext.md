@@ -1,5 +1,5 @@
 # Active Context
-[Last Updated: 2026-12-22]
+[Last Updated: 2026-12-25]
 
 ## 当前焦点
 
@@ -32,7 +32,7 @@
 
 ## 活跃 Feature 目录
 
-- `feature-plans/pod-custom-listing/` — 定制款真按定制上架（候选表「定制提示 / 定制款 / 不是定制」、交单带判定、「定制款要你处理」每天一张、定制款不出规格图；开关 `temu.custom.*` 全关，mooya 那半在 `feature-plans/temu-custom-listing`；代码写完，待合并上线）
+- `feature-plans/pod-custom-listing/` — 定制款真按定制上架（候选表「定制提示 / 定制款 / 不是定制」、交单带判定、「定制款要你处理」每天一张、定制款不出规格图；mooya 那半在 `feature-plans/temu-custom-listing`；12-25 上线，`marks` / `follow` 开着）
 - `feature-plans/pod-table-sync-perf/` — 表格同步提速（12-22 上线 A0 / A / B 与 D2 里逐行查归属那一块，到点的勾卡住已修；剩下写表时 `kick` → `has_sync_work`、和 `table ticks` 抢写入锁、表顶逐表查库，C / E 再定）
 - `feature-plans/pod-rug/` — POD 地毯（毛毯 / 地毯分表选款、镜像标签与「N店已选」、mooya 扩图 2:3 → 地毯款 → 地毯套图 → 全自动上架；12-18 落码合并、全量测试过，待 PR 与 mooya 5175、生产库店铺行）
 - `feature-plans/pod-web-console/` — POD 网页端（前端常驻生产模式、`pod_web` 插件的推送 / 工作台 / 快捷三页、引擎 `push_log`、成员网页账号、网页对话认人；12-07 23:08 上线，待成员试用和第一批推送群推送进网页）
@@ -61,7 +61,7 @@
 
 ## 下一步 / 阻塞项
 
-- **定制款上架**：两边分支待用户同意合并。顺序：mooya 上 5175（不开店）→ 这边开 `temu.custom.marks` / `follow` → 认领已手工上的 → 2店放 3 款。预填第 1 版回测没全过，只当提示，12-31 起用新数据再测（见 `feature-plans/pod-custom-listing/progress.md`）。
+- **定制款上架**：12-25 两边都上线（`temu.custom.marks` / `follow` 开着），已手工上的认领完，2店放了第一批，等人在妙手打开定制开关。老单跟进的修复待合并。预填第 1 版回测没全过，只当提示，12-31 起用新数据再测（见 `feature-plans/pod-custom-listing/progress.md`）。
 - 1店礼品折叠主图（12-10 20:31 上线，`mooya.fold_stores: [s1]`）：看第一款勾了 1店的新套图交 `pod_blanket_fold`、上 1店后第 1 张是礼品折叠且没有 02（`feature-plans/pod-listing-autopilot/progress.md` 12-10、mooya `feature-plans/blanket-fold-lead`）。
 - POD 网页端：发 4 位成员的网页初始密码（发完删行）；在家用要先把出口 IP 加进安全组；明早核对网页「推送群」和飞书群一致（见 `feature-plans/pod-web-console/progress.md`）。
 - 裂变 50 张：看候选表约 50 行与 i2i 占比、第一次真实补批。11-20 起图生图走 sunburst-c：明天对账单（c key 涨、2.5 key 降），两三天看选中率与低档渠道占比（见 `feature-plans/pod-fission-upgrade/progress.md`）。
