@@ -130,6 +130,17 @@ def build_local_config(source: dict[str, Any], env: dict[str, str], *, pod_web: 
     sandbox = config.setdefault("sandbox", {})
     sandbox["mounts"] = []
 
+    # 模型：本地 Mac 上 host.docker.internal:4001 未必有 LiteLLM，可用 LOCAL_LITELLM_BASE_URL 指向真实地址
+    # （例如 Tailscale 上的 http://100.75.49.57:4001/v1）；不设则保持原地址
+    litellm_base_url = env.get("LOCAL_LITELLM_BASE_URL", "").strip()
+    if litellm_base_url:
+        for model in config.get("models") or []:
+            if not isinstance(model, dict):
+                continue
+            for field in ("base_url", "api_base"):
+                if model.get(field) == "http://host.docker.internal:4001/v1":
+                    model[field] = "$LOCAL_LITELLM_BASE_URL"
+
     # 删掉引用了本地未提供变量的模型（例如只有 LITELLM_API_KEY 时去掉豆包 / 硅基流动）
     dropped: list[str] = []
     kept_models: list[Any] = []

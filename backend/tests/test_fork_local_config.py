@@ -116,6 +116,27 @@ def test_build_local_config_pod_web_toggle():
     assert config["plugins"][0]["config"]["enabled"] is True
 
 
+def test_build_local_config_rewrites_litellm_base_url_when_configured():
+    data = {
+        "models": [
+            {"name": "gpt", "api_key": "$LITELLM_API_KEY", "base_url": "http://host.docker.internal:4001/v1"},
+            {"name": "ds", "api_key": "$LITELLM_API_KEY", "api_base": "http://host.docker.internal:4001/v1"},
+            {"name": "other", "api_key": "$LITELLM_API_KEY", "base_url": "https://example.com/v1"},
+        ]
+    }
+    env = {**_ENV, "LOCAL_LITELLM_BASE_URL": "http://100.75.49.57:4001/v1"}
+    config, _ = local_config.build_local_config(data, env, pod_web=False)
+    assert config["models"][0]["base_url"] == "$LOCAL_LITELLM_BASE_URL"
+    assert config["models"][1]["api_base"] == "$LOCAL_LITELLM_BASE_URL"
+    assert config["models"][2]["base_url"] == "https://example.com/v1"
+
+
+def test_build_local_config_keeps_litellm_url_when_not_configured():
+    data = {"models": [{"name": "gpt", "api_key": "$LITELLM_API_KEY", "base_url": "http://host.docker.internal:4001/v1"}]}
+    config, _ = local_config.build_local_config(data, _ENV, pod_web=False)
+    assert config["models"][0]["base_url"] == "http://host.docker.internal:4001/v1"
+
+
 def test_build_local_config_raises_when_no_model_usable():
     data = {"models": [{"name": "doubao", "api_key": "$VOLCENGINE_API_KEY"}]}
     with pytest.raises(local_config.LocalConfigError, match="没有任何可用模型"):

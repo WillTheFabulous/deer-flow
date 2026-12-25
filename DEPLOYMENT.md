@@ -43,7 +43,7 @@
 - **项目名与端口**：`deer-flow-local`，入口 `http://127.0.0.1:2126`；容器 `deer-flow-local-gateway/frontend/nginx/redis`，卷、网络按项目名隔离。
 - **数据层**：本地 SQLite（`database.backend: sqlite`），库文件 `backend/.deer-flow-local/data/deerflow.db`，**不连生产 Postgres**；删掉该目录即可重置。首次打开网页走 `/initialize` 创建本地管理员。
 - **配置**：`scripts/fork/local_config.py` 从 `deploy/fork/config.yaml` 生成 `backend/.deer-flow-local/config.yaml`（每次 `up` 前重生成），覆盖项：SQLite、`scheduler.enabled: false`、飞书只用 `$FEISHU_TEST_APP_ID` / `$FEISHU_TEST_APP_SECRET` 且默认人设 `lead_agent`、微信关闭、`pod-web` 默认关闭、`sandbox.mounts` 清空、省略 `.env.local` 里缺 key 的模型条目。
-- **环境变量**：只读仓库根目录 `.env.local`（见 `.env.local.example`，600、gitignored），不读生产的 `.env`。必填：`FEISHU_TEST_APP_ID`、`FEISHU_TEST_APP_SECRET`（单独的测试飞书自建应用，脚本发现与生产相同会拒绝启动）、至少一个模型 key（`LITELLM_API_KEY` / `SILICONFLOW_API_KEY` / `VOLCENGINE_API_KEY`）。
+- **环境变量**：只读仓库根目录 `.env.local`（见 `.env.local.example`，600、gitignored），不读生产的 `.env`。必填：`FEISHU_TEST_APP_ID`、`FEISHU_TEST_APP_SECRET`（单独的测试飞书自建应用，脚本发现与生产相同会拒绝启动）、至少一个模型 key（`LITELLM_API_KEY` / `SILICONFLOW_API_KEY` / `VOLCENGINE_API_KEY`）。可选 `LOCAL_LITELLM_BASE_URL`：Mac 上没有 `host.docker.internal:4001` 时，指向 Tailscale 上的 LiteLLM（如 `http://100.75.49.57:4001/v1`），配置里所有该地址的模型会整体替换。
 - **测试飞书应用**：在飞书开放平台另建自建应用（如 `deer-flow-local-dev`），开启机器人与长连接、订阅 `im.message.receive_v1`（卡片回调按需同一套），权限与生产应用一致，发布后把测试机器人拉进自己的测试单聊/群。
 - **命令**：首次 `bash scripts/fork/local-dev.sh build`（构建本地 gateway / frontend 镜像，Mac 直连网络即可）；日常 `up` / `down` / `logs` / `restart-gateway` / `ps`。
 - **绑定**：Web 设置里生成 `/connect` 码发给测试机器人；本地 SQLite 里是新绑定，与生产的绑定表无关。
