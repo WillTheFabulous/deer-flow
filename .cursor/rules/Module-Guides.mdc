@@ -1,5 +1,5 @@
 ---
-description: 改 backend / frontend 前先读上游模块文档
+description: "[deer-flow] 改 backend / frontend 前先读上游模块文档"
 globs: backend/**,frontend/**
 alwaysApply: false
 ---

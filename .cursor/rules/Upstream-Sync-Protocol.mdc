@@ -1,5 +1,5 @@
 ---
-description: fork 与上游 bytedance/deer-flow 的同步与补丁隔离约定
+description: "[deer-flow] fork 与上游 bytedance/deer-flow 的同步与补丁隔离约定"
 alwaysApply: true
 ---
 
