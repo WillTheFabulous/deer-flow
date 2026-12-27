@@ -1,0 +1,14 @@
+---
+description: "[deer-flow] 仓库边界——只有读写 deer-flow 的文件时才按本仓库的规则与 memory-bank 做事；公共规则统一在 mooya_tool_collection/.agents/rules/ 维护；Memory 只写 deer-flow/memory-bank/。"
+alwaysApply: true
+---
+
+<!-- 与 .trae/rules/repo-scope.md 同一套内容，以 Trae 那份为准，改一边要同步另一边；这里只按 Cursor 一个窗口同开几个仓库的用法改了措辞。 -->
+
+# 仓库边界（deer-flow）
+
+- `.cursor/rules/` 下的规则只管 **deer-flow** 的文件（POD 机器人，fork）。一个窗口同时打开几个仓库时，按正在读写的文件属于哪个仓库选规则：动这里的文件，按本仓库的 `AGENTS.md`（及 `backend/AGENTS.md`、`frontend/AGENTS.md`）、`.cursor/rules/` 与 `memory-bank/` 做事；任务不涉及 deer-flow 的文件时，这些规则都不适用，包括 Memory Bank 的强制读取。
+- 本仓库根目录的 `AGENTS.md` 在 Cursor 里会自动加载，不用再读一遍；动手前读所属模块的 `AGENTS.md` 与 `memory-bank/`（顺序见 `Memory-Bank-Protocol`）。
+- 通用规则（分支合并、开发验证、回复风格、外部集成）只在 mooya_tool_collection 的 `.agents/rules/` 维护一份（服务器 `/prod_data/mooya_tool_collection/.agents/rules/`，Mac `../mooya_tool_collection/.agents/rules/`），本仓库只保留 fork 差异与指针；**不要把 mooya_tool_collection 的 memory-bank 或业务文档当作本仓库的上下文来读/写**。
+- Memory 更新只写本仓库 `memory-bank/`（读写协议见 `.cursor/rules/Memory-Bank-Protocol.mdc`）；不写、不改 mooya_tool_collection 的 `memory-bank/`。
+- 改 `backend/` 前先读 `backend/CLAUDE.md` 与相关模块 `AGENTS.md`；改 `frontend/` 前先读 `frontend/AGENTS.md` 与 `frontend/CLAUDE.md`（详见 `.cursor/rules/Module-Guides.mdc`）。

@@ -1,13 +1,15 @@
 ---
-description: Memory Bank 读写协议（多人分片 + 负责人归并）
+description: "[deer-flow] Memory Bank 读写协议（多人分片 + 负责人归并）"
 alwaysApply: true
 ---
 
 You must strictly maintain a "Memory Bank" in the memory-bank/ directory. This is your long-term memory system, ensuring continuity across sessions and preventing the loss of critical project context.
 
+> **适用范围**：本协议只管 deer-flow 仓库，下文的 `memory-bank/` 都指 deer-flow 根目录下的那个。一个窗口同时打开几个仓库时，任务涉及 deer-flow 的文件才按本协议读写；只涉及 mooya_tool_collection 或 mooya-infra 的任务，不读也不写这里。
+
 ## 0. 会话开始：强制读取（所有人一致）
 
-> ⚠️ **强制读取规则**：每次进入 **plan / debug / agent** 模式开始工作前，必须先完整读取 memory-bank/ 根目录下的全部 canonical 核心文件，不得跳过。
+> ⚠️ **强制读取规则**：处理 deer-flow 的任务时，每次进入 **plan / debug / agent** 模式开始工作前，必须先完整读取 memory-bank/ 根目录下的全部 canonical 核心文件，不得跳过。
 
 **必须按顺序读取**以下 canonical 文件来同步项目状态：
 
