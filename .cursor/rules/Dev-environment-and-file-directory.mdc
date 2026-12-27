@@ -6,6 +6,7 @@ alwaysApply: true
 ## 🐳 Docker 规则
 
 - **默认只操作开发栈**：`docker/docker-compose-dev.yaml`（项目名 `deer-flow-dev`，容器 `deer-flow-gateway` / `deer-flow-frontend` / `deer-flow-nginx` / `deer-flow-redis`）。除非用户明确说「生产环境」，否则不碰 `docker/docker-compose.yaml` / `make up`。
+- **本地调试另起独立栈**：`bash scripts/fork/local-dev.sh up`（项目名 `deer-flow-local`，端口 2126，本地 SQLite，`backend/.deer-flow-local/`，配置由 `scripts/fork/local_config.py` 从 `deploy/fork/config.yaml` 生成，只读 `.env.local` 里的 `FEISHU_TEST_*` 测试飞书应用）。不要改生产栈配置，不要把 `.env.local` 指向生产凭证或 `DATABASE_URL`；详见 `DEPLOYMENT.md`「本地开发环境」。
 - **重建镜像只用 `bash scripts/fork/rebuild-dev.sh`**（阿里云镜像 + 临时改写 `uv.lock`，见 `DEPLOYMENT.md`）。**不要用 `make docker-start`**：它每次都 `up --build`，会用原始 `uv.lock` 重建——设了镜像源会失败，不设又下不动包。只启动不重建用 `docker compose ... up -d --no-build`，停止用 `make docker-stop`。
 - **backend 热重载直通线上**：`backend/` 挂载进 gateway 且开着 `uvicorn --reload`，改动 `.py` 会立刻作用于正在服务飞书的机器人。大改或与依赖版本相关的改动在 worktree 里做，不要在主工作目录切换到依赖不匹配的代码。
 - `config.yaml` / `.env` 不在 reload 监听范围：改完执行 `docker restart deer-flow-gateway`；新增挂载必须 `docker compose ... up -d --no-build --force-recreate gateway`。

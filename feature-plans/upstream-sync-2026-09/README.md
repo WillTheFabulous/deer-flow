@@ -77,6 +77,11 @@ fork `WillTheFabulous/deer-flow` 原基线是上游 2026-06-09（PR #3460 附近
   - `docker/docker-compose.cursor-agent.yaml`：`frontend` 去掉 `profiles: ["web"]`，改跑 `next start`（生产环境变量、挂 `../frontend/.next`、上限 1G）。
   - fork 测试：`backend/tests/test_fork_pod_web.py`、`test_fork_web_identity.py`，`test_fork_onboard_member.py` 加 `web` 两条；pod-blanket `tests/test_push_log.py`。
 
+- 本地开发环境（2026-12-24）：
+  - `scripts/fork/local-dev.sh`（`build` / `up` / `down` / `logs` / `restart-gateway` / `ps`）+ `scripts/fork/local_config.py`：从 `deploy/fork/config.yaml` 生成本地 `backend/.deer-flow-local/config.yaml`（SQLite、`scheduler.enabled: false`、`$FEISHU_TEST_*` 测试飞书应用、默认人设 lead_agent、`pod-web` 默认关、`sandbox.mounts` 清空、省略缺 key 的模型），只读仓库根 `.env.local`。
+  - `docker/docker-compose.local.yaml`：叠加在 `docker-compose-dev.yaml` 上，项目名 `deer-flow-local`、端口 2126、不读生产 `.env`、不叠加 `cursor-agent` 挂载。
+  - `.env.local.example`、`.gitignore` 加 `.env.local` 与 `backend/.deer-flow-local/`、`backend/tests/test_fork_local_config.py`；`DEPLOYMENT.md` 加「本地开发环境（Mac Docker）」，`.cursor/rules/Dev-environment-and-file-directory.mdc` 加本地栈约定。
+
 ### 上游文件里的挂接点（冲突多发区）
 
 | 文件 | 改动 |

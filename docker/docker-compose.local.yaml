@@ -1,0 +1,54 @@
+# Fork：本地开发栈叠加文件（Mac Docker，独立项目名 deer-flow-local，本地 SQLite，测试飞书机器人）
+#
+# 用法：不要直接 up，用脚本（会先跑 scripts/fork/local_config.py 生成配置）：
+#   bash scripts/fork/local-dev.sh up
+#   bash scripts/fork/local-dev.sh down
+#
+# 叠加在 docker-compose-dev.yaml 之上，只覆盖本地差异：
+#   - 容器名 deer-flow-local-*、端口 127.0.0.1:${LOCAL_PORT:-2126}，与生产栈 deer-flow-dev 完全隔离（项目名由 -p 指定）
+#   - gateway 读 backend/.deer-flow-local/config.yaml（SQLite，不连 Postgres）和 DEER_FLOW_HOME=/app/backend/.deer-flow-local
+#   - gateway 的环境变量只来自 ../.env.local（不读仓库根目录 .env，那是生产凭证）
+#   - 不叠加 docker-compose.cursor-agent.yaml：不挂 /prod_data、/work/projects、~/.cursor-cli
+
+services:
+  redis:
+    container_name: deer-flow-local-redis
+
+  nginx:
+    container_name: deer-flow-local-nginx
+    ports: !override
+      - "127.0.0.1:${LOCAL_PORT:-2126}:2026"
+
+  frontend:
+    container_name: deer-flow-local-frontend
+    image: ${DEER_FLOW_LOCAL_FRONTEND_IMAGE:-deer-flow-local-frontend:dev}
+    pull_policy: never
+    environment:
+      - NODE_ENV=development
+      - WATCHPACK_POLLING=true
+      - CI=true
+      - DEER_FLOW_INTERNAL_GATEWAY_BASE_URL=http://gateway:8001
+      - DEER_FLOW_DEV_ALLOWED_ORIGINS=127.0.0.1,::1
+    env_file: !override []
+
+  gateway:
+    container_name: deer-flow-local-gateway
+    image: ${DEER_FLOW_LOCAL_IMAGE:-deer-flow-local-gateway:dev}
+    pull_policy: never
+    environment:
+      - CI=true
+      - DEER_FLOW_PROJECT_ROOT=/app
+      - DEER_FLOW_HOME=/app/backend/.deer-flow-local
+      - DEER_FLOW_CONFIG_PATH=/app/backend/.deer-flow-local/config.yaml
+      - DEER_FLOW_EXTENSIONS_CONFIG_PATH=/app/backend/.deer-flow-local/extensions_config.json
+      - DEER_FLOW_STREAM_BRIDGE_REDIS_URL=redis://redis:6379/0
+      - DEER_FLOW_CHANNELS_LANGGRAPH_URL=http://gateway:8001/api
+      - DEER_FLOW_CHANNELS_GATEWAY_URL=http://gateway:8001
+      - DEER_FLOW_INTERNAL_AUTH_TOKEN=${DEER_FLOW_INTERNAL_AUTH_TOKEN:-}
+      - DEER_FLOW_HOST_BASE_DIR=${DEER_FLOW_ROOT}/backend/.deer-flow-local
+      - DEER_FLOW_SANDBOX_HOST=host.docker.internal
+      - NO_PROXY=localhost,127.0.0.1,::1,gateway,frontend,nginx,redis,host.docker.internal
+      - no_proxy=localhost,127.0.0.1,::1,gateway,frontend,nginx,redis,host.docker.internal
+    env_file: !override
+      - path: ../.env.local
+        required: true
