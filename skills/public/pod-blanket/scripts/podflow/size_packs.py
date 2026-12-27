@@ -26,6 +26,8 @@
   重试，最后一次按拉伸 + 镜像出血兜底；重试同一张图 mooya 走缓存不再付费。人工 --method 照旧走拉伸 / 裁切几何。
 - 地毯货号（2026-12-18，feature-plans/pod-rug；地毯店的、或挂在地毯素材上的，listed_table.is_rug_code）：上面这几档都是毛毯
   的规格，不出。进队、手动要、对账碰到时记一次 skipped（原因 RUG_REASON），不进队、不判定、不出图，新动销卡片写这句话。
+- 按定制卖的款（2026-12-24，feature-plans/pod-custom-listing，custom_follow.code_is_custom）：图上是示例名字，自动出的规格图
+  拿去印就错了，同样记 skipped（原因 custom_follow.PRINT_REASON）；人用 --method 指定做法时照出。
 """
 
 from __future__ import annotations
@@ -754,7 +756,7 @@ def links(ctx: Ctx) -> dict[str, dict[str, Any]]:
     return {
         r["code"]: dict(r)
         for r in ctx.db.q(
-            "SELECT code, state, method, anchor_x, anchor_y, decided_by, reason, url, expires_at, path FROM size_packs"
+            "SELECT code, state, method, anchor_x, anchor_y, decided_by, reason, last_error, url, expires_at, path FROM size_packs"
         )
     }
 
@@ -771,16 +773,16 @@ def enqueue(
 ) -> list[str]:
     """进队（新动销、人手动重出、对账）：没有这一行的建成 queued；已有的不动，force 时重置成 queued（重新判定、重新出），
     retry_failed 时只重置 RETRY_STATES 里的（做好的、还在做的不动）。keep_decision：重置时留着上次的判定（出包失败的
-    重排，不再问大模型）。地毯货号不进队，记成 skipped（_skip）。返回这一次进队的货号。没开 temu.listed.sizes 时什么也不做。"""
-    from . import listed_table  # 已上架的款依赖本模块，用时再导入
-
+    重排，不再问大模型）。地毯货号、按定制卖的款不进队，记成 skipped（_skip；人指定了做法的定制款由 build 直接出）。
+    返回这一次进队的货号。没开 temu.listed.sizes 时什么也不做。"""
     if not enabled(ctx):
         return []
     now = now_iso()
     added = []
     for code in dict.fromkeys(c for c in codes if c):
-        if listed_table.is_rug_code(ctx, code):
-            _skip(ctx, code)
+        reason = skip_reason(ctx, code)
+        if reason:
+            _skip(ctx, code, reason)
             continue
         row = ctx.db.q1("SELECT state FROM size_packs WHERE code = ?", (code,))
         with ctx.db.tx() as conn:
@@ -807,15 +809,28 @@ def enqueue(
     return added
 
 
-def refusal(ctx: Ctx, code: str) -> str | None:
-    """对话框里要规格图时先问一句：地毯货号回「DTA0001 是地毯款：地毯规格图暂不支持」，别的为 None。"""
-    from . import listed_table  # 已上架的款依赖本模块，用时再导入
+def skip_reason(ctx: Ctx, code: str) -> str | None:
+    """这个货号为什么不自动出规格图：地毯货号、按定制卖的款；能出为 None。"""
+    from . import custom_follow, listed_table  # 都依赖本模块，用时再导入
 
-    return f"{code} 是地毯款：{RUG_REASON}" if listed_table.is_rug_code(ctx, code) else None
+    if listed_table.is_rug_code(ctx, code):
+        return RUG_REASON
+    return custom_follow.PRINT_REASON if custom_follow.code_is_custom(ctx, code) else None
 
 
-def _skip(ctx: Ctx, code: str) -> dict[str, Any]:
-    """地毯货号：这一行记成 skipped、原因 RUG_REASON（已经是 skipped 的不再改，只记一次）。返回这一款的结果。"""
+def refusal(ctx: Ctx, code: str, *, method: str | None = None) -> str | None:
+    """对话框里要规格图时先问一句：地毯货号回「DTA0001 是地毯款：地毯规格图暂不支持」，定制款说按订单出图（人用 --method
+    指定做法时照出）；别的为 None。"""
+    from . import custom_follow  # 同上
+
+    reason = skip_reason(ctx, code)
+    if reason == RUG_REASON:
+        return f"{code} 是地毯款：{RUG_REASON}"
+    return f"{code} 是{custom_follow.PRINT_NOTE}" if reason and not method else None
+
+
+def _skip(ctx: Ctx, code: str, reason: str = RUG_REASON) -> dict[str, Any]:
+    """不出规格图的货号：这一行记成 skipped、写上原因（已经是 skipped 的不再改，只记一次）。返回这一款的结果。"""
     now = now_iso()
     with ctx.db.tx() as conn:
         row = conn.execute("SELECT state FROM size_packs WHERE code = ?", (code,)).fetchone()
@@ -823,14 +838,14 @@ def _skip(ctx: Ctx, code: str) -> dict[str, Any]:
             conn.execute(
                 "INSERT INTO size_packs(code, state, attempts, last_error, created_at, updated_at)"
                 " VALUES(?, ?, 0, ?, ?, ?) ON CONFLICT(code) DO NOTHING",
-                (code, SKIPPED, RUG_REASON, now, now),
+                (code, SKIPPED, reason, now, now),
             )
         elif row[0] != SKIPPED:
             conn.execute(
                 "UPDATE size_packs SET state = ?, last_error = ?, updated_at = ? WHERE code = ?",
-                (SKIPPED, RUG_REASON, now, code),
+                (SKIPPED, reason, now, code),
             )
-    return {"code": code, "state": SKIPPED, "reason": RUG_REASON}
+    return {"code": code, "state": SKIPPED, "reason": reason}
 
 
 def due(ctx: Ctx, now: dt.datetime | None = None) -> list[str]:
@@ -901,16 +916,19 @@ def _build(
     anchor_y: str | None,
     dry_run: bool,
 ) -> dict[str, Any]:
-    from . import listed_table  # 已上架的款依赖本模块，用时再导入
+    from . import custom_follow, listed_table  # 都依赖本模块，用时再导入
 
     found = listed_table.rows(ctx, code=code)
     if not found:
         raise StageError(f"{code} 不在已上架的款里")
     row = found[0]
-    if listed_table.category_of(ctx, row) == stores.CATEGORY_RUG:
+    reason = RUG_REASON if listed_table.category_of(ctx, row) == stores.CATEGORY_RUG else None
+    if reason is None and method is None and custom_follow.is_custom(row):
+        reason = custom_follow.PRINT_REASON
+    if reason:
         if dry_run:
-            return {"code": code, "dry_run": True, "state": SKIPPED, "reason": RUG_REASON}
-        return _skip(ctx, code)
+            return {"code": code, "dry_run": True, "state": SKIPPED, "reason": reason}
+        return _skip(ctx, code, reason)
     pack = get(ctx, code)
     if pack is None and not dry_run:
         with ctx.db.tx() as conn:

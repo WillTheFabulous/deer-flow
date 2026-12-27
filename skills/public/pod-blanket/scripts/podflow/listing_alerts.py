@@ -1,5 +1,5 @@
 """「上架卡住」提醒（2026-11-27，mooya 模式，见 feature-plans/pod-listing-autopilot）：每轮 `mooya_listing.sync`
-结尾汇总，发到 POD 推送群；`notify.style: brief` 下也照发。只发三类：
+结尾汇总，发到 POD 推送群；`notify.style: brief` 下也照发。发这几类：
 
 - 样板卡住：mooya 建箱撞上样板缺必填属性（Temu 类目新加了必填项，errorKind template_attr），这家店的单都在等，
   mooya 每个窗口只试一单，样板补好后自动接着建。按店发：缺哪个属性、几款在等、下次什么时候试；还卡着的
@@ -9,6 +9,8 @@
 - 没交出去（2026-11-30）：确认了、套图出完超过 temu.alerts.stuck_hours 小时，还没交给 mooya 的（款, 店），
   按「店铺 + 还在等什么」汇总一张卡；同一组最多每 temu.alerts.stuck_repeat_hours 小时再发一次，每 30 分钟算一次。
   这一段以前只记在本轮的 waiting 里、不提醒，11-11 起 2D 标签的款被本机图位核对挡了半个多月没人发现。
+- 定制款要你处理（2026-12-24，custom_follow.daily，开着 temu.custom.follow）：每天一张，等定是不是定制款的、等在妙手打开
+  「定制品」的、已发布还要在 Temu 填的；没有就不发。
 
 去重状态记在 meta（META_KEY）。发不出时：样板卡住、没交出去下一轮再发，最终失败不补发（和 temu.notify_failed 一样）。
 temu.alerts.enabled: false 时 sync 退回 temu.notify_failed 的红卡（精简通知下不发）。
@@ -22,7 +24,7 @@ from collections import defaultdict
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from . import mooya_listing, notify, stores
+from . import custom_follow, mooya_listing, notify, stores
 from .context import Ctx
 from .stages.common import StageError
 from .util import dumps, loads, parse_iso, utcnow
@@ -53,6 +55,7 @@ def _state(ctx: Ctx) -> dict[str, Any]:
         "failed": list(state.get("failed") or []),
         "stuck": dict(state.get("stuck") or {}),
         "stuck_checked_at": state.get("stuck_checked_at"),
+        "custom_day": state.get("custom_day"),
     }
 
 
@@ -313,7 +316,7 @@ def _stuck_alerts(
 
 
 def run(ctx: Ctx, out: dict[str, Any]) -> list[dict[str, Any]]:
-    """这一轮该发的上架提醒（样板卡住按店、最终失败汇总、没交出去汇总），返回发了什么（发不出的带 error）。"""
+    """这一轮该发的上架提醒（样板卡住按店、最终失败汇总、没交出去汇总、每天一张定制款要你处理），返回发了什么（发不出的带 error）。"""
     state = _state(ctx)
     before = dumps(state)
     now = utcnow()
@@ -321,6 +324,7 @@ def run(ctx: Ctx, out: dict[str, Any]) -> list[dict[str, Any]]:
         _template_alerts(ctx, state, now)
         + _failure_alerts(ctx, out, state)
         + _stuck_alerts(ctx, state, now)
+        + custom_follow.daily(ctx, state, now)
     )
     if dumps(state) != before:
         with ctx.db.tx() as conn:

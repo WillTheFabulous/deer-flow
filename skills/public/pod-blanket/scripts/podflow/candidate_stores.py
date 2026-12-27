@@ -23,6 +23,7 @@
   事件操作人是它的整批不处理（candidates.control_event）。原图行和套图行上程序照店铺记录写的勾不算人新勾的（_mirrored）；
   程序写的行上勾没了、这家店还在的，删掉写过的记录，下次同步把勾写回去。
 - 巡检（每 POLL_MINUTES 分钟）整张读开着的候选表：补漏掉的勾、处理到点的撤销窗口、认出取消的勾，人改的格子记日志（cells.py）。
+- 「定制款」「不是定制」（custom_marks.py，2026-12-24）：按钮行上勾它也算点了按钮；巡检 poll 读回一张表后顺带交给它补漏掉的勾。
 - 「2D 标签」（label2d.py，2026-11-10）：定为选中、给已选中的款新勾店铺时，_apply 在交套图之前回读原图行那一格记下
   （_label_choices → label2d.remember）；套图行上的勾不算。它不算店铺勾：只勾它不选中，但按钮行上勾它算点了按钮，
   cleared 也一起清掉。
@@ -40,7 +41,7 @@ from typing import Any
 
 import httpx
 
-from . import bg, feishu, feishu_table, label2d, lease, store, stores, table_registry, trace
+from . import bg, custom_marks, feishu, feishu_table, label2d, lease, store, stores, table_registry, trace
 from .context import Ctx
 from .db import log_event
 from .stages.common import StageError
@@ -285,11 +286,15 @@ def check_columns(ctx: Ctx, table_id: str, check_field: str) -> tuple[str, ...]:
 
 
 def action_columns(ctx: Ctx, table_id: str, check_field: str) -> tuple[str, ...]:
-    """按钮行 / 交付包行上算「点了按钮」的勾选框：毛毯的（check_columns），表上有地毯这一层时再加地毯店的列（「全部」里
-    地毯的列藏着，但人也可能在别处勾到）。取消按钮行的勾也按这一份。"""
+    """按钮行 / 交付包行上算「点了按钮」的勾选框：毛毯的（check_columns），表里有定制那三列时再加「定制款」「不是定制」，
+    表上有地毯这一层时再加地毯店的列（「全部」里地毯的列藏着，但人也可能在别处勾到）。取消按钮行的勾也按这一份。"""
     from . import rug_tables  # 地毯这一层依赖本模块，用时再导入
 
-    return (*check_columns(ctx, table_id, check_field), *rug_tables.present(ctx, table_id))
+    return (
+        *check_columns(ctx, table_id, check_field),
+        *custom_marks.tick_columns(ctx, table_id),
+        *rug_tables.present(ctx, table_id),
+    )
 
 
 def checked(
@@ -1085,12 +1090,12 @@ def _open_tables(ctx: Ctx) -> list[dict[str, str]]:
 
 
 def _candidate_ignore() -> set[str]:
-    """候选表里程序写的列（不看人改）：选中、店铺列、2D 标签、没选原因、备注和人加的列以外的。"""
+    """候选表里程序写的列（不看人改）：选中、店铺列、2D 标签、「定制款」「不是定制」、没选原因、备注和人加的列以外的。"""
     from . import candidates  # 候选表模块依赖本模块，用时再导入
 
     names = {f["field_name"] for f in candidates.FIELDS}
     names -= {candidates.CHECK_FIELD, label2d.FIELD, candidates.REASON_FIELD, candidates.NOTE_FIELD}
-    return names | {candidates.PACKAGE_FIELD, CODE_FIELD, candidates.PICK_FIELD}
+    return names | {candidates.PACKAGE_FIELD, CODE_FIELD, candidates.PICK_FIELD, custom_marks.HINT_FIELD}
 
 
 def _candidate_program(ctx: Ctx, table_id: str) -> Any:
@@ -1666,6 +1671,10 @@ def poll(ctx: Ctx) -> dict[str, Any] | None:
             )
             if edits:
                 out["edits"] = out.get("edits", 0) + len(edits)
+            # 有定制那三列的表：漏掉的「定制款」「不是定制」的勾、取消的勾照样记
+            custom_part = custom_marks.poll_table(ctx, api, info, table_id, records)
+            if custom_part:
+                out.setdefault("custom", {})[table["seed_id"]] = custom_part
             # 有地毯列的表：读回来的同一份记录里，地毯店漏掉的勾、取消的勾照样补上
             if rug_tables.is_table(ctx, table_id):
                 rug_part = rug_tables.poll_table(ctx, api, info, table["seed_id"], table_id, records)

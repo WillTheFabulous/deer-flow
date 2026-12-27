@@ -44,6 +44,7 @@ from . import (
     candidate_stores,
     candidates,
     cells,
+    custom_marks,
     feishu,
     feishu_table,
     label2d,
@@ -371,6 +372,7 @@ def layout(ctx: Ctx, table_id: str) -> views.Layout:
         *candidates.LAYOUT.known,
         *(f["field_name"] for f in candidates.SCENE_FIELDS),
         label2d.FIELD,
+        *custom_marks.FIELDS,
         candidate_stores.CODE_FIELD,
         KEY_FIELD,
         BLANKET_MIRROR_FIELD,
@@ -389,7 +391,11 @@ def _picks(ctx: Ctx, table_id: str, values: dict[str, Any], *, cols: list[str] |
 
 def _action_columns(ctx: Ctx, table_id: str) -> tuple[str, ...]:
     """「▶ 地毯选款完成」这一行上算「点了」的勾选框：任意一个（「全部」里地毯的列藏着，人勾的可能是毛毯店的列）。"""
-    return (*candidate_stores.check_columns(ctx, table_id, CHECK_FIELD), *present(ctx, table_id))
+    return (
+        *candidate_stores.check_columns(ctx, table_id, CHECK_FIELD),
+        *custom_marks.tick_columns(ctx, table_id),
+        *present(ctx, table_id),
+    )
 
 
 def _row_checked(ctx: Ctx, table_id: str, values: dict[str, Any]) -> bool:

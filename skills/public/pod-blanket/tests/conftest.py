@@ -1078,6 +1078,10 @@ class FakeProvider:
         self.temu_events: list[dict[str, Any]] = []
         self.temu_listed: dict[tuple[str, str], dict[str, Any]] = {}
         self.temu_problems: dict[str, list[str]] = {}
+        # 定制款按定制发布那一版的 mooya（2026-12-24）：上架单载荷带 custom、认 custom 动作；关着是老版本，都没有。
+        # temu_custom_refuse 里的 ref 做 custom 动作时退回（409）
+        self.temu_custom = False
+        self.temu_custom_refuse: dict[str, list[str]] = {}
         self.temu_calls: list[tuple[str, str, Any]] = []
         self._temu_clock = 0
         # 底账的图案下载链接（/temu/listed/<id>/pattern，2026-11-09）：底账那一行带 noPattern 时 404 + reason no_pattern；
@@ -1749,6 +1753,16 @@ class FakeProvider:
                     "editTitle": True,
                 },
             }
+            if self.temu_custom:
+                item["custom"] = {
+                    "human": body.get("custom_human"),
+                    "prefill": body.get("custom_prefill"),
+                    "model": False,
+                    "box": False,
+                    "waitingSwitch": False,
+                    "manual": False,
+                }
+                item["actions"]["custom"] = True
             item["updatedAt"] = self.temu_tick()
             self.temu_listings[listing_id] = item
             self._temu_event(item, frm=None, to="queued", stage="listing", actor=body.get("actor"))
@@ -1849,8 +1863,11 @@ class FakeProvider:
                 return httpx.Response(200, json={"listing": {**item, "events": []}})
             action = body.get("action")
             allowed = item.get("actions") or {}
-            if action in ("hold", "release", "cancel", "retry") and not allowed.get(action):
+            if action in ("hold", "release", "cancel", "retry", "custom") and not allowed.get(action):
                 return httpx.Response(409, json={"error": f"现在 {item['state']}，{action} 做不了"})
+            if action == "custom" and item["ref"] in self.temu_custom_refuse:
+                problems = self.temu_custom_refuse[item["ref"]]
+                return httpx.Response(409, json={"error": "改不了", "problems": problems})
             if action == "hold":
                 self.temu_listing(
                     item["id"],
@@ -1872,6 +1889,20 @@ class FakeProvider:
                     lastError="",
                     errorKind=None,
                     actions={**allowed, "retry": False},
+                )
+            elif action == "custom":
+                custom = dict(item.get("custom") or {})
+                if body.get("is_custom") is not None:
+                    custom["human"] = body["is_custom"]
+                if body.get("clear"):
+                    custom["human"] = None
+                if body.get("prefill") is not None:
+                    custom["prefill"] = body["prefill"]
+                stuck = item.get("errorKind") in ("custom", "custom_review")
+                self.temu_listing(
+                    item["id"],
+                    custom=custom,
+                    **({"state": "titled", "errorKind": None, "lastError": ""} if stuck else {}),
                 )
             elif action == "title":
                 if "280GSM" not in (body.get("title") or ""):

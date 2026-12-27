@@ -508,6 +508,16 @@ temu:
   # 号从 mooya 续（店里人工上过的号要先在 mooya 的 delivery_name_reservations 补上，见 DEPLOYMENT.md）。
   # brand_id 是店铺模式详情里的 brandId（样板克隆带不进品牌，进箱后程序单独写）：妙手前端品牌下拉栏旁边的号不是它，
   # 在妙手里给一个采集箱商品选好品牌、保存后读回店铺模式详情拿到（MIANDUDU 是 1000000793013）；不配就不写品牌
+  # 定制款（2026-12-24，feature-plans/pod-custom-listing）：选款时就标是不是定制款。marks 打开以后新建的候选表多三列
+  # 「定制提示」（程序看出图提示词里要印的字猜的）「定制款」「不是定制」（人勾），之前建的表不补；auto = 程序猜的参与自动发布：
+  # 猜的和写标题的模型一致才自动定，不一致等人（要先用 podctl temu custom backtest 回测达标，关着时猜的只当提示）。
+  # follow = 跟进：每天 daily_at 往推送群发一张「定制款要你处理」（等定是不是、等在妙手打开「定制品」、已发布还要在 Temu 填的），
+  # 「已上架的款」给按定制卖的款加「定制进度」列。按哪家店定制发布、定制申报价在 mooya 的店铺规则里配（custom_publish / custom_prices）
+  custom:
+    marks: false
+    auto: false
+    follow: false
+    daily_at: "10:30"
   operators: []               # 能勾「确认上架」的人（open_id）；空 = 都能
   title_limit: null           # 标题上限（字符）；空 = 规则里的 < 250
   poll_minutes: 5             # 隔多久查一次发布结果
