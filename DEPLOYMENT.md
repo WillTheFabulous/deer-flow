@@ -321,7 +321,7 @@ DeerFlow 的 Postgres 测试库 `deerflow_test`（角色 `deerflow_test`，连�
   - 日志搜 `[Feishu] pod intake:`（带 `created=` / `existing=` / `missing=` / `failed=` / `not_started=`）；交回人设时有 `pod intake failed, handing over to the persona`。
   - 人设看不到这些图：用户之后补来源、授权受限或问进度，人设按卡片上的编号处理（SOUL「收到图片」一节）。
   - **上线 / 改网关代码前**先确认没有在跑或排队的飞书对话（deerflow 库 `runs` 表没有 `running` / `pending`，`logs/gateway.log` 最近两分钟没有 `invoking runs.stream` / `Queued behind`），改动在 `backend/` 外拼好、一次拷入，只触发一次热重载。
-- **POD 定时巡检**：`ForkFeishuChannel.start()` 成功后起一个进程内定时器（多个飞书连接也只起一个），每 60 秒调一次 `podctl tick --auto`，出错按 2 倍退避（最长 30 分钟）；渠道 `stop()` 时取消（同时丢掉还在防抖的候选表事件）。到没到点由引擎按 `podflow.yaml` 的 `schedule` 判断，不需要 DeerFlow 定时任务。日志里搜 `[Pod] auto tick`。精简通知时同一跳里由引擎判断要不要发动销报告（`schedule.digest_at`）和补发没发完的新动销（卡片或图案原图文件），渠道不用改。
+- **POD 定时巡检**：`ForkFeishuChannel.start()` 成功后起一个进程内定时器（多个飞书连接也只起一个），每 60 秒调一次 `podctl tick --auto`，出错按 2 倍退避（最长 30 分钟），但 30 秒超时不退避、仍隔 60 秒再跑（2026-12-29 起；日志是 `auto tick timed out, retry in 60s`）；渠道 `stop()` 时取消（同时丢掉还在防抖的候选表事件）。到没到点由引擎按 `podflow.yaml` 的 `schedule` 判断，不需要 DeerFlow 定时任务。日志里搜 `[Pod] auto tick`。精简通知时同一跳里由引擎判断要不要发动销报告（`schedule.digest_at`）和补发没发完的新动销（卡片或图案原图文件），渠道不用改。
 - 状态文件：`backend/.deer-flow/channels/store.json`（会话指针、工作目录、人设、模型、会话登记、open_id 映射）。pod-blanket 引擎只读它（2026-11-03 起）：`seed add` 从上传路径里的会话 id 找这个会话是哪个飞书 open_id（上传人），格式变了只会认不出上传人、候选表放回当天文件夹。
 
 ## 角色与人设

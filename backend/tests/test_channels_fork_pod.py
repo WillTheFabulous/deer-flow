@@ -30,7 +30,7 @@ from app.channels.fork import pod_bridge, pod_cards, pod_intake
 from app.channels.fork.feishu import ChatIdentity, ForkFeishuChannel
 from app.channels.fork.inbound_batch import FeishuInboundBatchMixin
 from app.channels.fork.manager import CARD_ACTION_SOURCE, ForkChannelManager
-from app.channels.fork.pod_bridge import PodBridge, PodctlError
+from app.channels.fork.pod_bridge import PodBridge, PodctlError, PodctlTimeout
 from app.channels.fork.pod_cards import (
     BACKGROUND_NOTICE,
     CUSTOM_USAGE,
@@ -151,11 +151,12 @@ class TestPodBridge:
 
     def test_timeout_and_missing_script(self, tmp_path, monkeypatch):
         monkeypatch.setenv("PODFLOW_SKILL_ROOT", str(_fake_skill(tmp_path, "import time\ntime.sleep(5)\n")))
-        with pytest.raises(PodctlError, match="超时"):
+        with pytest.raises(PodctlTimeout, match="超时"):
             _run(PodBridge(timeout=0.3).run("tick"))
         monkeypatch.setenv("PODFLOW_SKILL_ROOT", str(tmp_path / "nowhere"))
-        with pytest.raises(PodctlError, match="找不到"):
+        with pytest.raises(PodctlError, match="找不到") as missing:
             _run(PodBridge().run("status"))
+        assert not isinstance(missing.value, PodctlTimeout)
 
     def test_default_path_follows_project_root(self, monkeypatch):
         monkeypatch.delenv("PODFLOW_SKILL_ROOT", raising=False)
@@ -1516,6 +1517,27 @@ class TestPodTimer:
             _run(host._pod_timer_loop())
         assert delays == [60, 120, 240, 60, 60]
         assert len(bridge.calls) == 4 and set(bridge.calls) == {("tick", "--auto")}
+
+    def test_timer_loop_recovers_its_pace_after_timeouts(self, store, monkeypatch):
+        """业务库掉线退避到 30 分钟后，库回来了但巡检超时：间隔要回到 60 秒，不能一直停在 30 分钟（2026-12-28 停了一夜）。"""
+        db_down = PodctlError("connection failed: the database system is in recovery mode")
+        timed_out = PodctlTimeout("podctl tick 超时（30 秒）")
+        outcomes = [db_down] * 6 + [timed_out] * 2 + [{"skipped": True}]
+        bridge = _FakeBridge({})
+        host = _Host(store, bridge)
+        delays: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            delays.append(delay)
+            if len(delays) > len(outcomes):
+                raise asyncio.CancelledError
+            bridge.responses[("tick", "--auto")] = outcomes[len(delays) - 1]
+
+        monkeypatch.setattr(pod_cards, "asyncio", SimpleNamespace(sleep=fake_sleep, get_running_loop=asyncio.get_running_loop, CancelledError=asyncio.CancelledError))
+        with pytest.raises(asyncio.CancelledError):
+            _run(host._pod_timer_loop())
+        assert delays == [60, 120, 240, 480, 960, 1800, 1800, 60, 60, 60]
+        assert len(bridge.calls) == len(outcomes)
 
     def test_channel_lifecycle_drives_the_timer(self, tmp_path, monkeypatch):
         from app.channels.feishu import FeishuChannel

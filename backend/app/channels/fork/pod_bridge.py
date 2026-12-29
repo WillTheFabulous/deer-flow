@@ -1,7 +1,8 @@
 """调用 pod-blanket 引擎（``podctl``）的薄封装：渠道只拿视图 JSON 渲染卡片，人工决定原样转交引擎。
 
 podctl 自己定位数据目录（``$DEER_FLOW_HOME/pod-blanket``）、读 secrets.env；这里只负责定位脚本、
-限时运行、解析 JSON。引擎的业务错误（退出码非 0 或输出带 ``error``）转成 :class:`PodctlError`。
+限时运行、解析 JSON。引擎的业务错误（退出码非 0 或输出带 ``error``）转成 :class:`PodctlError`，
+没在时限内跑完被杀掉的是它的子类 :class:`PodctlTimeout`。
 """
 
 from __future__ import annotations
@@ -22,6 +23,10 @@ _ERROR_CHARS = 300
 
 class PodctlError(RuntimeError):
     pass
+
+
+class PodctlTimeout(PodctlError):
+    """podctl 没在时限内跑完、已被杀掉：这一次没做完，不代表引擎或业务库坏了。"""
 
 
 def podctl_path() -> Path:
@@ -63,7 +68,7 @@ class PodBridge:
         except TimeoutError:
             proc.kill()
             await proc.wait()
-            raise PodctlError(f"podctl {args[0] if args else ''} 超时（{self.timeout:g} 秒）") from None
+            raise PodctlTimeout(f"podctl {args[0] if args else ''} 超时（{self.timeout:g} 秒）") from None
         try:
             data = json.loads(stdout.decode("utf-8") or "null")
         except ValueError:
