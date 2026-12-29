@@ -414,11 +414,13 @@ def test_rug_tick_waits_out_the_grace_then_queues_rug_stores_only(home, fake, se
     assert rid in fake.view_records(blanket_id, "3店已选")
     assert rid in fake.view_records(blanket_id, RUG_BOARD) and other not in fake.view_records(blanket_id, RUG_BOARD)
     assert rid in fake.view_records(blanket_id, "地毯已选中") and rid not in fake.view_records(blanket_id, "地毯待选")
-    # 毛毯这边定了 3店：「毛毯已选」写上，那张图也进「3店地毯已选」
-    stores.choose(ctx, dropped, ["s3"], by=BY)
+    # 毛毯这边勾 3店、到点定了：那张图在「3店地毯已选」里（看毛毯店的勾），卡片上的「毛毯已选」由表格同步写上
+    _tick(ctx, fake, other, COL3)
+    _due(ctx)
+    assert candidate_stores.process_pending(ctx)["selected"] == [dropped]
     candidates.sync(ctx)
     assert fake.bitable_records[other][rug_tables.MIRROR_FIELD] == "3店"
-    assert other in fake.view_records(blanket_id, RUG_BOARD)
+    assert other in fake.view_records(blanket_id, RUG_BOARD) and not fake.bitable_records[other].get(RUG_COL)
     assert not rug_tables.has_work(ctx)
     with feishu.Client(ctx) as api:
         info = feishu_table.base(ctx)
@@ -497,7 +499,8 @@ def test_unticking_rug_stores_follows_the_blanket_rules(home, fake, seed_image, 
     for record in (ra, rb):
         assert fake.bitable_records[record][rug_tables.STATE_FIELD] == candidates.STATE_REJECTED
         assert fake.bitable_records[record][RUG_COL] is False
-    assert "rug" not in _tick(ctx, fake, ra, RUG_COL)
+    # 没选中的再勾：和没选过的一样（2026-12-29；这里没有犹豫期，当场定）
+    assert _tick(ctx, fake, ra, RUG_COL)["rug"]["stores"]["selected"] == [a]
     _blanket_untouched(ctx, [a, b, c])
 
 
@@ -631,6 +634,190 @@ def test_poll_picks_up_missed_rug_ticks_and_accept(home, fake, seed_image, monke
     assert candidates.delete_rows(ctx, everything, seeds=["S01"])["rug"]["tables"] == 0
     assert rug_tables.table_of(ctx, "S01") is None and ctx.db.scalar("SELECT COUNT(*) FROM rug_rows") == 0
     assert blanket_id not in fake.bitable_tables
+
+
+# ---------------------------------------------------------------- 毛毯勾上马上进「N店地毯已选」（2026-12-29）
+
+
+def _key_field(fake, table_id: str) -> dict:
+    return next(f for f in fake.bitable_tables[table_id]["fields"] if f["field_name"] == rug_tables.RUG_KEY_FIELD)
+
+
+def _old_key(fake, table_id: str) -> str:
+    """12-29 以前的「地毯店铺键」：地毯店的勾 + 「毛毯已选」标签。"""
+    fields = [fake._field_view(i, f) for i, f in enumerate(fake.bitable_tables[table_id]["fields"])]
+    return views.key_formula(
+        table_id, fields, state_field=rug_tables.STATE_FIELD, columns=(RUG_COL,), mirror=rug_tables.MIRROR_FIELD
+    )
+
+
+def test_blanket_tick_shows_in_the_rug_board_right_away(home, fake, seed_image, monkeypatch) -> None:
+    """L1 / L2 / L3：勾了毛毯 3店，不等表格同步，这一行就在「3店地毯已选」里、地毯没勾；取消马上没有；表顶行、套图行不进。"""
+    ctx, calls = _setup(home, fake, seed_image, monkeypatch)
+    blanket_id = _blanket_table(ctx)
+    a, b, other = _pending_assets(ctx)[:3]
+    ra, rb, ro = (_blanket_record(ctx, x) for x in (a, b, other))
+    assert fake.view_records(blanket_id, RUG_BOARD) == []
+    _tick(ctx, fake, ra, COL3)
+    _tick(ctx, fake, ro, COL4)
+    assert fake.view_records(blanket_id, RUG_BOARD) == [ra]
+    assert not fake.bitable_records[ra].get(RUG_COL) and not fake.bitable_records[ra].get(rug_tables.MIRROR_FIELD)
+    assert ra not in fake.view_records(blanket_id, "地毯已选中")
+    assert not ctx.db.scalar("SELECT COUNT(*) FROM rug_tick_pending") and calls == []
+    # 人在那里勾上地毯：照常进地毯的犹豫期
+    assert _tick(ctx, fake, ra, RUG_COL)["rug"]["stores"]["pending"] == [a]
+    # 取消毛毯：地毯勾着的留着，没勾的马上没有
+    _tick(ctx, fake, rb, COL3)
+    assert set(fake.view_records(blanket_id, RUG_BOARD)) == {ra, rb}
+    _tick(ctx, fake, ra, COL3, on=False)
+    _tick(ctx, fake, rb, COL3, on=False)
+    assert fake.view_records(blanket_id, RUG_BOARD) == [ra]
+    # 表顶行、套图行上有毛毯店的勾（选款结果是空的）：不进
+    fake.bitable_records[_accept_record(ctx, candidates.KIND_ACCEPT)][COL3] = True
+    fake.bitable_records["recScene"] = {"素材": "套图 · 测试", COL3: True}
+    fake.bitable_record_tables["recScene"] = blanket_id
+    assert fake.view_records(blanket_id, RUG_BOARD) == [ra]
+
+
+def test_existing_tables_only_get_the_new_key_formula(home, fake, seed_image, monkeypatch) -> None:
+    """L4 / L5：12-29 以前加好地毯列的候选表和模板：只重写「地毯店铺键」一个公式，视图、筛选、卡片都不动，第二轮不再写。"""
+    ctx, calls = _setup(home, fake, seed_image, monkeypatch)
+    blanket_id = _blanket_table(ctx)
+    tpl = books.template(ctx)
+    template_id = tpl["tables"]["candidate"]["table_id"]
+    for table_id in (blanket_id, template_id):
+        _key_field(fake, table_id)["property"]["formula_expression"] = _old_key(fake, table_id)
+    meta = rug_tables._meta(ctx)
+    meta.pop("keyed", None)
+    # 新一周的表格是整本复制的：里面那张「候选表模板」带着地毯的列，但没登记过（books.ensure_book 只 mark_mirrored）
+    meta["columns"].pop(template_id)
+    rug_tables._save_meta(ctx, meta)
+    tpl["tables"]["candidate"]["rug_mirror"] = 2
+    books._save_template(ctx, tpl)
+    ra = _blanket_record(ctx, _pending_assets(ctx)[0])
+    fake.bitable_records[ra][COL3] = True
+    assert ra not in fake.view_records(blanket_id, RUG_BOARD)
+    shape = {t: json.dumps(fake.bitable_views[t], sort_keys=True, ensure_ascii=False) for t in (blanket_id, template_id)}
+    assert rug_tables.has_work(ctx) and rug_tables.status(ctx)["keys_pending"] == 1
+    sent = len(fake.bitable_calls)
+    feishu_table.sync(ctx)
+    out = candidates.sync(ctx)
+    assert out["rug"] == {"keys": 1}
+    for table_id in (blanket_id, template_id):
+        writes = [(method, api) for method, api in fake.bitable_calls[sent:] if method != "GET" and f"/{table_id}/" in api]
+        assert [(method, "/fields/" in api) for method, api in writes] == [("PUT", True)]
+        assert json.dumps(fake.bitable_views[table_id], sort_keys=True, ensure_ascii=False) == shape[table_id]
+        # 地毯店、毛毯店的勾都在公式里（各看各的结果列）
+        names = _names(fake, table_id)
+        formula = _key_field(fake, table_id)["property"]["formula_expression"]
+        for column in (RUG_COL, COL3, COL4, rug_tables.STATE_FIELD, candidates.STATE_FIELD):
+            assert f"$field[fld{names.index(column)}]" in formula, column
+        assert f"$field[fld{names.index(rug_tables.MIRROR_FIELD)}]" not in formula
+    assert books.template(ctx)["tables"]["candidate"]["rug_mirror"] == rug_tables.MIRROR_VERSION
+    assert ra in fake.view_records(blanket_id, RUG_BOARD)
+    assert rug_tables.status(ctx)["keys_pending"] == 0
+    sent = len(fake.bitable_calls)
+    feishu_table.sync(ctx)
+    candidates.sync(ctx)
+    assert not [call for call in fake.bitable_calls[sent:] if call[0] != "GET"]
+    assert not rug_tables.has_work(ctx)
+
+
+def test_new_blanket_store_joins_the_rug_key(home, fake, seed_image, monkeypatch) -> None:
+    """L6：后来加了一家毛毯店：候选表补上这一列以后，「地毯店铺键」跟着重写。"""
+    ctx, calls = _setup(home, fake, seed_image, monkeypatch)
+    blanket_id = _blanket_table(ctx)
+    extra = {**STORES[0], "key": "s5", "label": "5店", "name": "新店", "prefix": "WMT", "shop_id": "v2_shop5"}
+    set_config(
+        home,
+        "temu.stores",
+        [*({**s, "brand": "MIANDUDU", "brand_id": BRAND_ID} for s in (*STORES, extra)), RUG_STORE],
+    )
+    ctx = reopen(home)
+    candidates.sync(ctx)
+    candidates.sync(ctx)
+    index = _names(fake, blanket_id).index("5店 新店")
+    assert f"$field[fld{index}]" in _key_field(fake, blanket_id)["property"]["formula_expression"]
+    assert not rug_tables.has_work(ctx)
+
+
+def test_row_not_linked_yet_is_linked_when_its_rug_store_is_ticked(home, fake, seed_image, monkeypatch) -> None:
+    """L7：表格同步还没登记的新行勾了地毯店：事件当场登记、「地毯结果」当场写待选、照常进犹豫期；巡检、选款完成也认。"""
+    ctx, calls = _setup(home, fake, seed_image, monkeypatch)
+    blanket_id = _blanket_table(ctx)
+    a, b, c = _pending_assets(ctx)[:3]
+    records = {x: _blanket_record(ctx, x) for x in (a, b, c)}
+
+    def unlink(*assets: str) -> None:
+        for asset_id in assets:
+            with ctx.db.tx() as conn:
+                conn.execute("DELETE FROM rug_rows WHERE asset_id = ?", (asset_id,))
+            fake.bitable_records[records[asset_id]].pop(rug_tables.STATE_FIELD, None)
+
+    unlink(a, b, c)
+    out = _tick(ctx, fake, records[a], RUG_COL)
+    assert out["rug"]["stores"]["pending"] == [a]
+    assert _rug_record(ctx, a) == records[a] and _rug_record(ctx, b) is None
+    assert fake.bitable_records[records[a]][rug_tables.STATE_FIELD] == candidates.STATE_PENDING
+    assert records[a] in fake.view_records(blanket_id, "地毯已选中")
+    # 事件漏了：巡检整张读的时候认
+    fake.bitable_records[records[b]][RUG_COL] = True
+    fake.bitable_modifiers[records[b]] = "ou_picker"
+    with ctx.db.tx() as conn:
+        ctx.db.del_meta(conn, candidate_stores.TICKS_META)
+    assert candidate_stores.poll(ctx)["rug"]["S01"]["selected"] == [b]
+    assert _rug_record(ctx, b) == records[b]
+    # 点「▶ 地毯选款完成」时还没登记的：勾了的当场定，没勾的留到下次
+    unlink(c)
+    fake.bitable_records[records[c]][RUG_COL] = True
+    out = _tick(ctx, fake, _accept_record(ctx), RUG_COL)["rug"]["accept"]
+    assert sorted(out["approved"]) == sorted([a, c]) and out["rejected"] == []
+    assert [call[1] for call in calls] == [b, *sorted([a, c])]
+    candidates.sync(ctx)
+    assert not rug_tables.has_work(ctx)
+
+
+def test_rejected_rug_can_be_ticked_again(home, fake, seed_image, monkeypatch) -> None:
+    """L8 / L9：地毯没选中的行再勾，和没选过的一样走犹豫期，表格同步不清这个勾；程序写的、还没清掉的勾不算人新勾的。"""
+    ctx, calls = _setup(home, fake, seed_image, monkeypatch)
+    a, b, c = _pending_assets(ctx)[:3]
+    ra, rb, rc = (_rug_record(ctx, x) for x in (a, b, c))
+    old = iso(utcnow() - dt.timedelta(minutes=candidates.FRESH_MINUTES + 1))
+    with ctx.db.tx() as conn:
+        conn.execute("UPDATE rug_rows SET synced_at = ?", (old,))
+    accept = _accept_record(ctx)
+    assert {a, b, c} <= set(_tick(ctx, fake, accept, RUG_COL)["rug"]["accept"]["rejected"])
+    # 「没选中」还没写进表，人又勾了 a：进犹豫期；表格同步写别的行，不清 a 的勾
+    assert _tick(ctx, fake, ra, RUG_COL)["rug"]["stores"]["pending"] == [a]
+    candidates.sync(ctx)
+    assert fake.bitable_records[ra][RUG_COL] is True
+    assert fake.bitable_records[rb][rug_tables.STATE_FIELD] == candidates.STATE_REJECTED
+    # 写过「没选中」以后再勾 b：一样
+    assert _tick(ctx, fake, rb, RUG_COL)["rug"]["stores"]["pending"] == [b]
+    assert calls == []
+    _due(ctx)
+    assert sorted(candidate_stores.process_pending(ctx)["rug"]["selected"]) == sorted([a, b])
+    assert sorted(call[:4] for call in calls) == sorted(("queue", x, ["s3rug"], BY) for x in (a, b))
+    candidates.sync(ctx)
+    for record in (ra, rb):
+        cells = fake.bitable_records[record]
+        assert cells[rug_tables.STATE_FIELD] == candidates.STATE_APPROVED and cells[RUG_COL] is True
+    # 犹豫期里点「▶ 地毯选款完成」：当场定
+    _tick(ctx, fake, rc, RUG_COL)
+    out = _tick(ctx, fake, accept, RUG_COL)["rug"]["accept"]
+    assert out["approved"] == [c] and out["rejected"] == []
+    assert not ctx.db.scalar("SELECT COUNT(*) FROM rug_tick_pending")
+    # 撤掉以后、程序写的勾还没清：同一行别的改动和巡检都不能把它改回选中
+    candidates.sync(ctx)
+    calls.clear()
+    rug_canvas.cancel(ctx, a, by=BY, reason="测试")
+    assert "rug" not in _event(ctx, _blanket_table(ctx), ra)
+    with ctx.db.tx() as conn:
+        ctx.db.del_meta(conn, candidate_stores.TICKS_META)
+    candidate_stores.poll(ctx)
+    assert [call[0] for call in calls] == ["cancel"]
+    candidates.sync(ctx)
+    assert fake.bitable_records[ra][rug_tables.STATE_FIELD] == candidates.STATE_REJECTED and fake.bitable_records[ra][RUG_COL] is False
 
 
 # ---------------------------------------------------------------- 迁移 12-19 起单独建的地毯表
