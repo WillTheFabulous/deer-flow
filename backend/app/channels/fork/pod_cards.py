@@ -53,7 +53,7 @@ from pathlib import Path
 from typing import Any
 
 from app.channels.fork.manager import CARD_ACTION_SOURCE, session_display_title
-from app.channels.fork.pod_bridge import PodBridge, PodctlError, podctl_path
+from app.channels.fork.pod_bridge import PodBridge, PodctlError, PodctlTimeout, podctl_path
 from app.channels.message_bus import OutboundMessage, ResolvedAttachment
 
 logger = logging.getLogger(__name__)
@@ -1660,6 +1660,12 @@ class PodCardsMixin:
             await asyncio.sleep(delay)
             try:
                 result = await self._pod().run("tick", "--auto")
+            except PodctlTimeout as exc:
+                # 超时不退避。引擎约 10 分钟巡检一次（起跑时先记下时刻），那一跳常常超过时限被杀；下一分钟只剩每分钟
+                # 那段，很快就完。间隔一旦退避得比巡检还长，每次醒来都赶上巡检、又超时，就再也回不到每分钟一次
+                delay = POD_TIMER_INTERVAL_SECONDS
+                logger.warning("[Pod] auto tick timed out, retry in %ss: %s", delay, exc)
+                continue
             except Exception as exc:
                 # 引擎出错时退避，免得每分钟刷一遍同样的错误
                 delay = min(delay * 2, POD_TIMER_MAX_BACKOFF_SECONDS)
