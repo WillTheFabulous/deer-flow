@@ -168,9 +168,11 @@ FIELDS_VERSION = 6
 DATA_NOT_CHANGE = 1254606
 # 「选中」「选款结果」和店铺列的说明（candidates.help 记每张表改到哪一版）：2 = 2026-10-30 去掉「选中的先出套图」、
 # 勾店铺 5 分钟后自动走、「选款完成」随时能点；3 = 2026-11-03 店铺列写明取消勾去店、全去掉改没选中；
-# 4 = 2026-11-04 店铺列写明勾上马上出现在「已选中」「N店已选」
+# 4 = 2026-11-04 店铺列写明勾上马上出现在「已选中」「N店已选」；
+# 5 = 2026-12-30 「定制款」写明勾了就直接发布（只有带定制三列的表要改，见 _sync_help）
 HELP_META_KEY = "candidates.help"
-HELP_VERSION = 4
+HELP_VERSION = 5
+HELP_BEFORE_CUSTOM = 4
 HELP_TABLES_PER_SYNC = 10
 
 # 按钮行（表最上面）：在它的「选中」打勾 = 点了这个按钮。2026-10-30 起只留「选款完成」（随时能点，是标记）；
@@ -1828,24 +1830,35 @@ def _help_texts(ctx: Ctx, table_id: str) -> dict[str, str]:
     texts = {CHECK_FIELD: CHECK_HELP, STATE_FIELD: STATE_HELP}
     for name in candidate_stores.present(ctx, table_id):
         texts[name] = candidate_stores.STORE_HELP
+    if custom_marks.has_columns(ctx, table_id):
+        texts[custom_marks.YES_FIELD] = custom_marks.YES_HELP
     return texts
 
 
 def _sync_help(
     ctx: Ctx, api: feishu.Client, info: dict[str, Any], errors: list[dict[str, str]]
 ) -> int:
-    """候选表的「选中」「选款结果」和店铺列说明跟上 HELP_VERSION（模板复制来的表、之前建的表都在这里改一次）；
-    列还没跟上的表等 _sync_fields 改好再说；说明已经是这样的列不再写。每次同步最多改 HELP_TABLES_PER_SYNC 张，
-    失败记次数、满上限不再试。返回改了几张。"""
+    """候选表的「选中」「选款结果」、店铺列和「定制款」的说明跟上 HELP_VERSION（模板复制来的表、之前建的表都在这里改一次）；
+    列还没跟上的表等 _sync_fields 改好再说；说明已经是这样的列不再写。每次同步最多改 HELP_TABLES_PER_SYNC 张，新建的表先改
+    （人正在里面选款），失败记次数、满上限不再试。版本 5 只改了「定制款」：已经是版本 4、又没有这一列的表直接算改好，不读飞书。
+    返回改了几张。"""
     meta = loads(ctx.db.get_meta(HELP_META_KEY), None) or {}
     done: dict[str, int] = meta.get("done") or {}
     attempts: dict[str, int] = meta.get("attempts") or {}
     fields_meta = _fields_meta(ctx)
+    tables = ctx.db.q(
+        "SELECT seed_id, table_id FROM candidate_tables ORDER BY created_at DESC, seed_id DESC"
+    )
+    custom = custom_marks.tables(ctx)
+    settled = [
+        r["table_id"]
+        for r in tables
+        if done.get(r["table_id"]) == HELP_BEFORE_CUSTOM and r["table_id"] not in custom
+    ]
+    done.update(dict.fromkeys(settled, HELP_VERSION))
     todo = [
         dict(r)
-        for r in ctx.db.q(
-            "SELECT seed_id, table_id FROM candidate_tables ORDER BY seed_id"
-        )
+        for r in tables
         if done.get(r["table_id"]) != HELP_VERSION
         and _fields_current(fields_meta, r["table_id"])
         and int(attempts.get(r["table_id"], 0)) < feishu_table.MAX_ATTEMPTS
@@ -1892,7 +1905,7 @@ def _sync_help(
         attempts.pop(table_id, None)
         fixed += 1
         lease.take(ctx, feishu_table.LEASE_KEY, feishu_table.LEASE_SECONDS)
-    if todo:
+    if todo or settled:
         with ctx.db.tx() as conn:
             ctx.db.set_meta(
                 conn, HELP_META_KEY, dumps({"done": done, "attempts": attempts})

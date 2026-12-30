@@ -1737,7 +1737,7 @@ def _temu_custom(ctx: Ctx, args: argparse.Namespace) -> dict[str, Any]:
         if not mooya_listing.enabled(ctx):
             raise StageError("上架引擎不在 mooya（temu.engine），没有积压可放")
         if args.limit is None and not args.code:
-            raise StageError("写上放几款（--limit）或哪几款（--code）：每款都要人在妙手打开「定制品」，别一次全放")
+            raise StageError("写上放几款（--limit）或哪几款（--code）：放出去就直接发布，每款还要人在 Temu 填定制信息，别一次全放")
         return mooya_listing.release_custom(
             ctx,
             store_key=stores.resolve(ctx, args.store).key,
@@ -2444,7 +2444,7 @@ def build_parser() -> argparse.ArgumentParser:
     tmcuse.add_argument("mark", choices=["yes", "no", "clear"])
     tmcuse.add_argument("asset_ids", nargs="+")
     tmcuse.add_argument("--by", required=True)
-    tmcut = tmcus.add_parser("todo", help="现在要人处理的定制款：等定是不是、等在妙手打开「定制品」、已发布还要在 Temu 填的")
+    tmcut = tmcus.add_parser("todo", help="现在要人处理的定制款：等定是不是、等在妙手打开「定制品」（接口写不了开关时才有）、已发布还要在 Temu 填的")
     tmcut.add_argument("--notify", action="store_true", help="现在就发一张到推送群（平时每天 temu.custom.daily_at 发一次）")
     tmcul = tmcus.add_parser("backlog", help="停在「定制款」失败的单（店没开定制发布时判成定制的）")
     tmcul.add_argument("--store", help="只看这家店（2店 / 店名 / key）")
