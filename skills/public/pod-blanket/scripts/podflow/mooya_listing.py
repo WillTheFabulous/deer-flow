@@ -768,7 +768,8 @@ def release_custom(
     ctx: Ctx, *, store_key: str, limit: int | None = None, codes: list[str] | None = None, by: str, dry_run: bool = False
 ) -> dict[str, Any]:
     """把一家店停在「定制款」失败的放一批（店在 mooya 开了定制发布之后）：标过的按标的走，没标的 mooya 会停在「定制待确认」等人定
-    （开着 auto 时带上程序猜的）。codes 只放这几款；limit 最多几款（先交的先放）。每款都要人在妙手打开「定制品」，一次别放太多。"""
+    （开着 auto 时带上程序猜的）。codes 只放这几款；limit 最多几款（先交的先放）。放出去就直接发布，每款还要人在 Temu 填定制信息，一次别放太多；
+    人已经在妙手手工建了箱的不要放，会重复。"""
     todo = [b for b in custom_backlog(ctx, store_key=store_key) if codes is None or b["code"] in set(codes)]
     if limit is not None:
         todo = todo[: max(0, limit)]

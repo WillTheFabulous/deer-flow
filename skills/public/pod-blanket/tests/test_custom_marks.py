@@ -17,6 +17,7 @@ from podflow import (
     candidates,
     cli,
     custom_marks,
+    feishu,
     feishu_table,
     label2d,
     maintenance,
@@ -290,6 +291,69 @@ def test_program_writes_are_not_a_person(home, fake, seed_image) -> None:
     )
     assert got == note
     assert _human(ctx, named) is None
+
+
+def _help_state(ctx, table_id: str, version: int) -> None:
+    with ctx.db.tx() as conn:
+        ctx.db.set_meta(conn, candidates.HELP_META_KEY, dumps({"done": {table_id: version}, "attempts": {}}))
+
+
+def _sync_help(ctx, fake, table_id: str) -> tuple[int, list]:
+    """只跑改列说明那一步：（改了几张, 这张表的列被读 / 写了几次）。"""
+    before, errors = len(fake.bitable_calls), []
+    with feishu.Client(ctx) as api:
+        fixed = candidates._sync_help(ctx, api, feishu_table.base(ctx), errors)
+    assert errors == []
+    done = loads(ctx.db.get_meta(candidates.HELP_META_KEY), {})["done"]
+    assert done[table_id] == candidates.HELP_VERSION
+    return fixed, [c for c in fake.bitable_calls[before:] if f"/tables/{table_id}/fields" in c[1]]
+
+
+def test_tick_help_says_it_publishes_and_reaches_existing_tables(home, fake, seed_image) -> None:
+    """勾「定制款」= 直接发布：已经建好的表也要把这一列的说明改成现在的。"""
+    assert "直接发布" in custom_marks.YES_HELP and "打开" not in custom_marks.YES_HELP
+    ctx, *_ = _ready(home, fake, seed_image)
+    table_id = candidates.table_info(ctx, "S01")["table_id"]
+    field = next(f for f in fake.bitable_tables[table_id]["fields"] if f["field_name"] == YES_FIELD)
+    field["description"] = {"disable_sync": True, "text": "旧说明"}
+    _help_state(ctx, table_id, candidates.HELP_BEFORE_CUSTOM)
+    fixed, calls = _sync_help(ctx, fake, table_id)
+    now = next(f for f in fake.bitable_tables[table_id]["fields"] if f["field_name"] == YES_FIELD)
+    assert now["description"]["text"] == custom_marks.YES_HELP and now["type"] == 7
+    # 只写变了的那一列；改过的不再读
+    assert fixed == 1 and [c[0] for c in calls] == ["GET", "PUT"]
+    assert _sync_help(ctx, fake, table_id) == (0, [])
+
+
+def test_newest_table_gets_the_new_help_first(home, fake, seed_image, monkeypatch) -> None:
+    """每次只改几张：人正在选款的新表先改，不排在老表后面。"""
+    ctx, *_ = _ready(home, fake, seed_image)
+    table_id = candidates.table_info(ctx, "S01")["table_id"]
+    # 再放一张更早建的表（飞书里没有它，读到就会报错）
+    with ctx.db.tx() as conn:
+        for table, changes in (
+            ("seeds", {"seed_id": "S99", "sha256": "other"}),
+            ("candidate_tables", {"seed_id": "S99", "table_id": "tblOlder", "created_at": "2026-01-01T00:00:00+00:00"}),
+        ):
+            row = dict(ctx.db.q1(f"SELECT * FROM {table} WHERE seed_id = 'S01'"))
+            row.update({k: v for k, v in changes.items() if k in row})
+            conn.execute(f"INSERT INTO {table}({', '.join(row)}) VALUES({', '.join('?' * len(row))})", tuple(row.values()))
+    monkeypatch.setattr(candidates, "HELP_TABLES_PER_SYNC", 1)
+    monkeypatch.setattr(candidates, "_fields_current", lambda meta, table_id: True)
+    _help_state(ctx, table_id, candidates.HELP_BEFORE_CUSTOM)
+    fixed, calls = _sync_help(ctx, fake, table_id)
+    assert fixed == 1 and calls
+
+
+def test_tables_without_the_columns_are_not_read_for_the_new_help(home, fake, seed_image) -> None:
+    ctx, *_ = _ready(home, fake, seed_image, marks=False)
+    table_id = candidates.table_info(ctx, "S01")["table_id"]
+    _help_state(ctx, table_id, candidates.HELP_BEFORE_CUSTOM)
+    assert _sync_help(ctx, fake, table_id) == (0, [])
+    # 更早的版本还是要看：别的列的说明可能也旧了
+    _help_state(ctx, table_id, candidates.HELP_BEFORE_CUSTOM - 1)
+    fixed, calls = _sync_help(ctx, fake, table_id)
+    assert fixed == 1 and calls
 
 
 def test_poll_catches_missed_ticks_and_keeps_command_line_marks(home, fake, seed_image, capsys) -> None:

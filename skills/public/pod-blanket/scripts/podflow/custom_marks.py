@@ -47,7 +47,8 @@ HINT_HELP = (
     "看一眼：是就勾「定制款」，不是就勾「不是定制」。空着 = 程序没看出来，不代表一定不是。"
 )
 YES_HELP = (
-    "按定制款卖就勾上（买家下单时能换名字 / 文字的那种）：按定制价上架，上架前要人在妙手把「定制品」打开，发布后在 Temu 填定制信息。"
+    "按定制款卖就勾上（买家下单时能换名字 / 文字的那种）。勾了就算同意：这家店开了定制发布的，套图出完按定制价直接发布到 Temu，"
+    "中间不再问，发布后改不回普通款，还要人在 Temu 填定制信息；别再手工上这一款，会重复。没开的店照旧要人手工上。"
     "随时能勾，已经建进妙手以后再改不算；取消勾算撤回。只勾它不算选中；套图行上的勾不算。"
 )
 NO_HELP = (
@@ -400,8 +401,13 @@ def _save_meta(ctx: Ctx, meta: dict[str, Any]) -> None:
         ctx.db.set_meta(conn, TABLES_META_KEY, dumps(meta))
 
 
+def tables(ctx: Ctx) -> frozenset[str]:
+    """带这三列的候选表（和候选表模板）。"""
+    return frozenset(_meta(ctx).get("done") or [])
+
+
 def has_columns(ctx: Ctx, table_id: str | None) -> bool:
-    return bool(table_id) and table_id in set(_meta(ctx).get("done") or [])
+    return bool(table_id) and table_id in tables(ctx)
 
 
 def columns(ctx: Ctx | None, table_id: str) -> tuple[str, ...]:
