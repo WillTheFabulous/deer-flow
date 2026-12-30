@@ -40,6 +40,9 @@
   或另一品类已选这家店的款都在里面；卡片在这家店的勾（和 beside）后面再放标签（Layout.mirror）。地毯那一套画册（「地毯待选」
   「地毯已选中」「N店地毯已选」）由 ensure_galleries 按名字建，毛毯这边按先后分名字时跳过「地毯…」。没有 key_field 的 Layout
   （没要地毯的任务）照旧按勾选框筛。
+  2026-12-29 起「地毯店铺键」不接「毛毯已选」标签，改成直接看同一行上毛毯店的勾（Layout.mirror_stores / mirror_state：
+  `IF(AND(NOT(ISBLANK(选款结果)),毛毯 N店列),"N店 ","")`）：标签要等表格同步写，勾上马上就算（飞书探针：勾上 / 取消几秒内
+  画册跟上，已有的公式列原地改、按它筛的画册不受影响）。
 - 选中的款（视图版本 2，2026-10-30 用户定）：从左到右是表格「全部」（第一个，不筛选，「不上了」的款只在这里）、画册
   「看图」、表格「待上架」（上架状态是待上架、上架失败或为空）、「上架中」「已上架」；「看图」和「待上架」一样筛。新建的表
   建表时就这样建；之前那一套（第一个表格「待上架」+ 画册「看图」+ 表格「已上架」「全部」）在表格同步时就地改：先删掉后面的
@@ -365,6 +368,8 @@ class Layout:
     「已选中」照旧按选款结果筛（「N店已选」都直接按勾选框筛）。
     key_field / mirror：有地毯表的任务的候选表（rug_tables）：公式列「店铺键」（按 stores 和 mirror 的第一列算，
     key_formula）和程序写的镜像列；给了 key_field 时「N店已选」按它筛（key_conditions），卡片再放 mirror。
+    mirror_stores / mirror_state：另一品类在同一行上的店铺列和它的结果列：给了就直接看那边的勾（当场就有），店铺键不再接
+    mirror 那一列标签（要等表格同步写）；卡片照旧放 mirror。
     """
 
     front: tuple[str, ...]
@@ -380,6 +385,8 @@ class Layout:
     picks: tuple[str, ...] = ()
     key_field: str | None = None
     mirror: tuple[str, ...] = ()
+    mirror_stores: tuple[str, ...] = ()
+    mirror_state: str | None = None
 
     def boards(self) -> tuple[tuple[str, ...] | None, ...]:
         """候选表三个画册（CANDIDATE_BOARDS 的先后）各自的卡片字段。"""
@@ -519,19 +526,22 @@ def key_formula(
     state_field: str,
     columns: tuple[str, ...],
     mirror: str | None = None,
+    mirror_stores: tuple[str, ...] = (),
+    mirror_state: str | None = None,
 ) -> str:
     """「店铺键」的公式（2026-12-18 飞书探针实测）：选款结果不为空（候选行）且这家店勾着 → 「N店 」，几家店连起来，最后接上
-    镜像列（另一品类已选的店，程序写的「1店 3店」）；套图行、表顶几行的选款结果是空的，算出来是空。表里还没有的列不算。"""
+    镜像列（另一品类已选的店，程序写的「1店 3店」）；套图行、表顶几行的选款结果是空的，算出来是空。表里还没有的列不算。
+    mirror_stores / mirror_state：另一品类的店铺列和它的结果列，同样「结果不为空且勾着」才算（不等程序写镜像列）。"""
     by_name = {f["field_name"]: f for f in fields}
 
     def ref(name: str) -> str:
         return f"bitable::$table[{table_id}].$field[{by_name[name]['field_id']}]"
 
-    state = ref(state_field)
     parts = [
-        f'IF(AND(NOT(ISBLANK({state})),{ref(c)}),"{store_label(c)} ","")'
-        for c in columns
-        if c in by_name
+        f'IF(AND(NOT(ISBLANK({ref(state)})),{ref(c)}),"{store_label(c)} ","")'
+        for state, names in ((state_field, columns), (mirror_state, mirror_stores))
+        for c in names
+        if c in by_name and state in by_name
     ]
     if mirror and mirror in by_name:
         parts.append(ref(mirror))
@@ -593,7 +603,9 @@ def ensure_pick_field(
             fields,
             state_field=state_field,
             columns=layout.stores,
-            mirror=layout.mirror[0] if layout.mirror else None,
+            mirror=layout.mirror[0] if layout.mirror and not layout.mirror_stores else None,
+            mirror_stores=layout.mirror_stores,
+            mirror_state=layout.mirror_state,
         )
         fields = _ensure_formula(api, info, table_id, fields, layout.key_field, want, KEY_HELP)
     return fields
