@@ -46,7 +46,9 @@ extensions_config.json
 coverage.xml
 coverage/
 .deer-flow/
-.claude/
+.claude/*
+!.claude/rules/
+!.claude/settings.json
 skills/custom/*
 logs/
 log/
